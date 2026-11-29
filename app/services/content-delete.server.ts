@@ -63,7 +63,10 @@ export async function purgeContentFromCache(
     // The stale-translation gate's per-resource primary baseline — polymorphic
     // and FK-less like ContentTranslation, so nothing else would remove it.
     counts.primaryDigestBaseline = (
-      await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: gid } })
+      await tx.primaryDigestBaseline.deleteMany({
+        // ...and the featured alt's own baseline row, `<gid>#featuredAlt`.
+        where: { shop, resourceId: { in: [gid, `${gid}#featuredAlt`] } },
+      })
     ).count;
     // …and so is its row on the auto-translation retry list.
     counts.autoTranslateRetry = (
@@ -114,10 +117,14 @@ export async function purgeContentFromCache(
               await tx.seoKeywordAssignment.deleteMany({ where: { shop, resourceId: { in: ids } } })
             ).count;
             counts.articleBaselines = (
-              await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: ids } } })
+              await tx.primaryDigestBaseline.deleteMany({
+                where: { shop, resourceId: { in: [...ids, ...ids.map((id) => `${id}#featuredAlt`)] } },
+              })
             ).count;
             counts.articleRetries = (
-              await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: ids } } })
+              await tx.autoTranslateRetry.deleteMany({
+                where: { shop, resourceId: { in: [...ids, ...ids.map((id) => `${id}#featuredAlt`)] } },
+              })
             ).count;
           }
           counts.article = (await tx.article.deleteMany({ where: { shop, blogId: gid } })).count;
