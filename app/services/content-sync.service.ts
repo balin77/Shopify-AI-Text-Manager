@@ -345,10 +345,11 @@ export class ContentSyncService {
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: collectionId },
+        // ...and the featured alt's own row (`<id>#featuredAlt`).
+        where: { shop: this.shop, resourceId: { in: [collectionId, `${collectionId}#featuredAlt`] } },
       }),
       db.autoTranslateRetry.deleteMany({
-        where: { shop: this.shop, resourceId: collectionId },
+        where: { shop: this.shop, resourceId: { in: [collectionId, `${collectionId}#featuredAlt`] } },
       }),
       db.collection.deleteMany({
         where: { shop: this.shop, id: collectionId },
@@ -524,10 +525,11 @@ export class ContentSyncService {
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: articleId },
+        // ...and the featured alt's own row (`<id>#featuredAlt`).
+        where: { shop: this.shop, resourceId: { in: [articleId, `${articleId}#featuredAlt`] } },
       }),
       db.autoTranslateRetry.deleteMany({
-        where: { shop: this.shop, resourceId: articleId },
+        where: { shop: this.shop, resourceId: { in: [articleId, `${articleId}#featuredAlt`] } },
       }),
       db.article.deleteMany({
         where: { shop: this.shop, id: articleId },
@@ -1063,11 +1065,12 @@ export class ContentSyncService {
             where: { shop: this.shop, resourceType: "Article", resourceId: { in: staleIds } },
           });
           // FK-less like the translations (CLAUDE.md, PrimaryDigestBaseline).
+          const withAlt = [...staleIds, ...staleIds.map((id: string) => `${id}#featuredAlt`)];
           await tx.primaryDigestBaseline.deleteMany({
-            where: { shop: this.shop, resourceId: { in: staleIds } },
+            where: { shop: this.shop, resourceId: { in: withAlt } },
           });
           await tx.autoTranslateRetry.deleteMany({
-            where: { shop: this.shop, resourceId: { in: staleIds } },
+            where: { shop: this.shop, resourceId: { in: withAlt } },
           });
         }
         return { deleted: del.count };

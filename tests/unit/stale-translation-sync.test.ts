@@ -3907,6 +3907,37 @@ describe("featured-image alt of a collection / article reconciled from outside (
     ]);
   });
 
+  it("a second overlapping webhook LOSES the claim on the alt's row and translates nothing (first entrance included)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    db.primaryDigestBaseline.updateMany.mockResolvedValue({ count: 0 });
+    const parent = `gid://shopify/Collection/${++nextProductId}6`;
+
+    const result = await run(
+      {
+        client: imageHolding({ de: ["alt"], fr: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      parent,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.retranslating).toBe(0);
+    expect(shopify.registerCalls).toEqual([]);
+    expect((db.primaryDigestBaseline.updateMany.mock.calls[0] as any[])[0].where).toMatchObject({
+      resourceId: `${parent}#featuredAlt`,
+    });
+  });
+
+  it("the daily-limit report counts the alt under its own id", async () => {
+    policy.autoTranslateDailyLimit = 1;
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 1 });
+    const parent = `gid://shopify/Collection/${++nextProductId}7`;
+    await run({}, parent);
+    await awaitDetachedRetranslations();
+    expect(JSON.stringify(db.$queryRaw.mock.calls)).toContain(`${parent}#featuredAlt`);
+  });
+
   it("without a primary locale nothing is translated and nothing is written", async () => {
     db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
     const result = await run({ sourceLocale: undefined });

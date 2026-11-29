@@ -1857,7 +1857,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       baseline.skipWrite = true;
       await deferToRetryList(stale.filter((entry) => entry.baselineFill));
       stale = stale.filter((entry) => !entry.baselineFill);
-      await reportFirstFillRefused(shop, resourceId, baseline.db, dailyLimit);
+      await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
     }
     // MANAGED AI is asked before the brake spends anything. Everything below
     // is irreversible for this move — a unit of the daily limit, the claim that
@@ -1906,13 +1906,17 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         );
       }
     }
-    if (stale.some((entry) => entry.baselineFill)) {
+    // A featured alt claims on EVERY proven move, first entrance included: its
+    // row is the only evidence it has, and two overlapping webhooks of one
+    // admin save would otherwise both refresh/fill the same locales. The loser
+    // drops everything (the winner's run is translating the same keys).
+    if (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0)) {
       const won = await claimPrimaryBaseline(shop, resourceId, primaryContent, baseline);
       if (!won) {
-        stale = stale.filter((entry) => !entry.baselineFill);
-      } else {
+        stale = surface ? [] : stale.filter((entry) => !entry.baselineFill);
+      } else if (stale.some((entry) => entry.baselineFill)) {
         const granted =
-          dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, resourceId, baseline.db, dailyLimit);
+          dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, retryId, baseline.db, dailyLimit);
         if (granted !== "granted") {
           // The claim already advanced the row; the final write puts the held
           // keys back to their ORIGINAL digests.
@@ -1920,7 +1924,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           if (granted === "spent") await deferToRetryList(stale.filter((entry) => entry.baselineFill));
           stale = stale.filter((entry) => !entry.baselineFill);
           if (granted === "spent" && dailyLimit !== null) {
-            await reportFirstFillRefused(shop, resourceId, baseline.db, dailyLimit);
+            await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
           }
         }
       }

@@ -2122,7 +2122,7 @@ export class ShopifyContentService {
       // very save as an outside edit and a shop that switches the
       // auto-translation on later has it replayed as fresh evidence.
       // Best-effort; a repaired save writes its baseline inside the repair.
-      if (featuredAltChanged && !repairFeaturedAlt && foreignLocales.length > 0) {
+      if (featuredAltChanged && !repairFeaturedAlt) {
         try {
           const imageId = featuredImageId ?? (await this.fetchFeaturedImageResourceId(
             resourceId,
