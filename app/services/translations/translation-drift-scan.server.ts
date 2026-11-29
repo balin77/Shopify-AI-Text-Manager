@@ -340,6 +340,25 @@ export async function scanTranslationDrift(params: {
     result.failedTypes.push(...values.failedTypes);
     result.truncatedTypes.push(...values.truncatedTypes);
     queriedTypes.push(...values.queriedTypes);
+    standDown = standDown || values.managedStandDown;
+
+    // The images' alt texts (Paket 5): its own pass, because it pages thousands
+    // of one-key nodes with a cursor that continues across nights, and hands
+    // over per PRODUCT - none of which the type sweeps above can express.
+    const { scanMediaImages } = await import("./translation-drift-media-sweep.server");
+    const media = await scanMediaImages({
+      gateway,
+      shop,
+      foreignLocales,
+      primaryLocale: params.primaryLocale,
+      baselineOnly: params.baselineOnly,
+      standDown,
+    });
+    result.changed += media.changed;
+    result.handed += media.handed;
+    result.failedTypes.push(...media.failedTypes);
+    result.truncatedTypes.push(...media.truncatedTypes);
+    queriedTypes.push(...media.queriedTypes);
   }
 
   // Logged whenever a type was actually QUERIED, not only when something was

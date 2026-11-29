@@ -55,7 +55,8 @@
  * Files API use) fires `products/update` for the product that shows the file.
  * `productUpdateMedia` is relied on to. Where it does not, nothing is lost - the
  * alt is simply not seen by this entrance, and the nightly sweep over
- * MEDIA_IMAGE (a later package) is what catches it. This module is written so
+ * MEDIA_IMAGE (translation-drift-media-sweep.server.ts, which hands over to this
+ * very function) is what catches it. This module is written so
  * that a negative answer costs nothing.
  *
  * Never throws: the sync that calls it has already written its cache.
@@ -81,6 +82,7 @@ import {
   mediaAltLockId,
 } from "./translation-locks.shared";
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import { libraryAltRepairShape } from "./library-alt-repair.server";
 import { enqueueTranslationRetry } from "./translation-retry.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
 
@@ -110,6 +112,18 @@ export interface ExternalAltParams {
   /** Locales whose GLOBAL read failed: nobody saw them, so they are not "empty". */
   unreadLocales: readonly string[];
   primaryLocale: string;
+  /**
+   * The medium is a media-LIBRARY file (no `ProductImage` row; the nightly
+   * MEDIA_IMAGE sweep decided it with `isLibraryOnlyMedia`), not a product
+   * image. Exactly ONE medium per call, and `productId` / `productTitle` are
+   * then the medium's own GID / file name: the unit of the daily limit, the
+   * Task row's title and the claim keys. The repair target is the library
+   * repair's (`libraryAltRepairShape`: resource type MediaImage, the
+   * `ContentTranslation` mirror, the file's own GID as its lock), and a product
+   * lock or shield never applies - there is no product. Everything else - rule
+   * one, the brake, the claim, `neverPurge`, `onUndelivered` - is the same code.
+   */
+  library?: boolean;
 }
 
 export interface ExternalAltResult {
@@ -118,6 +132,10 @@ export interface ExternalAltResult {
   /** Detached runs started (one per medium). */
   started: number;
   taskIds: string[];
+  /** The managed AI refused (budget, consent, kill switch): shop-wide, the caller's other units would be refused too. */
+  managedStandDown?: boolean;
+  /** The merchant's daily limit refused the unit (nothing was started, the fills are on the retry list). */
+  limitRefused?: boolean;
 }
 
 const NONE: ExternalAltResult = { moved: 0, started: 0, taskIds: [] };
@@ -138,11 +156,17 @@ export async function reconcileExternalAltChanges(params: ExternalAltParams): Pr
 
 async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   const { shop, productId, foreignLocales } = params;
+  const lib = params.library === true;
   if (params.content.size === 0) return NONE;
+  if (lib && params.content.size !== 1) return NONE;
 
   // A save of OURS is in flight for the whole product: stand down without
-  // touching any baseline (that save writes its own digests).
-  if (isTranslationRecentlySaved(altTextLockId(productId)) || isTranslationRecentlySaved(altTextSyncShieldId(productId))) {
+  // touching any baseline (that save writes its own digests). A library file
+  // has no product: its own GID is the only key (`standDown` below).
+  if (
+    !lib &&
+    (isTranslationRecentlySaved(altTextLockId(productId)) || isTranslationRecentlySaved(altTextSyncShieldId(productId)))
+  ) {
     return NONE;
   }
 
@@ -152,7 +176,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   // and the sync preserves such a row for five minutes) and media with a repair
   // lock on them: not ours to prove, and their baseline is not ours to write.
   let recentlyOwn = new Set<string>();
-  try {
+  if (!lib) try {
     const rows = (await db.productImage.findMany({
       where: { productId, mediaId: { in: [...params.content.keys()] } },
       select: { mediaId: true, altTextModifiedAt: true },
@@ -169,7 +193,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   }
   const standDown = (mediaId: string) =>
     recentlyOwn.has(mediaId) ||
-    isTranslationRecentlySaved(mediaAltLockId(productId, mediaId)) ||
+    (!lib && isTranslationRecentlySaved(mediaAltLockId(productId, mediaId))) ||
     isTranslationRecentlySaved(mediaId) ||
     isTranslationRecentlySaved(marketLayerLockId(mediaId));
 
@@ -284,19 +308,27 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     }
   }
 
+  // A library file's target is the library repair's shape (one definition,
+  // including the prompt context), not a second copy of it.
+  const libShape = lib ? libraryAltRepairShape(mirror, params.primaryLocale) : null;
   const repairTarget = (mediaIds: readonly string[]) => ({
     client: params.client,
     shop,
     resourceId: productId,
-    resourceType: "Product",
+    resourceType: libShape ? libShape.resourceType : "Product",
     contentKind: "product" as const,
     resourceTitle: params.productTitle || productId,
     // A PRIVATE run key plus each image's own key (M1): a later save of ANOTHER
     // image of this product never aborts the run, a later save of one of ITS
-    // images supersedes just that image's entries.
-    ...altRepairLocks(productId, mediaIds),
+    // images supersedes just that image's entries. A library file is its own
+    // unit: its GID is the lock, as in the library repair.
+    ...(lib
+      ? { lockId: productId, alsoMark: [] as string[], entryLockOf: undefined }
+      : altRepairLocks(productId, mediaIds)),
     mirror,
-    translateAs: { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
+    translateAs: libShape
+      ? libShape.translateAs
+      : { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
     recheckBeforeWrite: true,
     // This entrance sees a digest move, not the merchant's intent: it never
     // deletes - not for an AI failure, not for a re-check that cannot answer.
@@ -358,7 +390,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     // as they are (the move stays provable at the next event).
     await deferFills("limit");
     await reportFirstFillRefused(shop, productId, db, dailyLimit);
-    return { ...NONE, moved: moved.length };
+    return { ...NONE, moved: moved.length, limitRefused: true };
   }
 
   const standTarget = { ...repairTarget(moved.map((m) => m.mediaId)) };
@@ -367,7 +399,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     await deferManagedRefusal(standTarget, fills, refusal, "limit", db);
     await recordManagedStandDown(standTarget, refusal);
     // A stand-down settles nothing: no baseline write at all.
-    return { ...NONE, moved: moved.length };
+    return { ...NONE, moved: moved.length, managedStandDown: true };
   }
 
   // SHOPIFY is asked whether the targets are still untranslated / still
@@ -448,14 +480,14 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
         await deferFills("limit");
         await reportFirstFillRefused(shop, productId, db, dailyLimit);
       }
-      return { ...NONE, moved: moved.length };
+      return { ...NONE, moved: moved.length, ...(granted === "spent" ? { limitRefused: true } : {}) };
     }
   }
 
   // ONE detached run for the product's images: one AI request per language
   // batch for all of them, one Task row. Per-image locks keep it from being
   // aborted by a save of another image (see `repairTarget`).
-  markTranslationSaved(altTextSyncShieldId(productId));
+  if (!lib) markTranslationSaved(altTextSyncShieldId(productId));
   // ALLOWLIST: an override is purged only where Shopify itself reports it
   // `outdated: true` (positive proof), and never in a market whose read failed
   // (a row of that layer is a stale mirror row, not evidence).
@@ -517,7 +549,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
           db,
         );
       }
-      return { ...NONE, moved: moved.length };
+      return { ...NONE, moved: moved.length, managedStandDown: true };
     }
     if (outcome.retranslating > 0) {
       result.started++;
@@ -548,8 +580,13 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
 }
 
 async function targetParts(params: ExternalAltParams) {
-  const { productImageAltMirror } = await import("./stale-translation-sync.server");
+  const { productImageAltMirror, contentTranslationMirror } = await import("./stale-translation-sync.server");
   const gateway =
     params.client instanceof ShopifyApiGateway ? params.client : new ShopifyApiGateway(params.client, params.shop);
-  return { gateway, mirror: productImageAltMirror(params.shop, params.productId) };
+  return {
+    gateway,
+    mirror: params.library
+      ? contentTranslationMirror(params.shop)
+      : productImageAltMirror(params.shop, params.productId),
+  };
 }
