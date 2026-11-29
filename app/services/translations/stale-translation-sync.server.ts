@@ -1072,10 +1072,12 @@ async function digestHoldEnabled(shop: string): Promise<boolean> {
 }
 
 /**
- * `client`: pass the TRANSACTION the rewrite runs in, so the digests are read
- * in the same snapshot the upsert follows (a repair that writes a row between
- * a read outside and the upsert would otherwise be overwritten by the held
- * digest it never saw).
+ * `client`: pass the TRANSACTION the rewrite runs in, so the read sits right
+ * next to the upserts. That narrows the window rather than closing it: under
+ * READ COMMITTED nothing is locked, so a repair that writes a row between the
+ * read and the upsert still has its new digest replaced by the held one. The
+ * cost is one more look (the repair's row is `outdated: false`, so the next
+ * minute's sync advances it), never a wrong write.
  */
 export async function loadDigestsToHold(
   shop: string,

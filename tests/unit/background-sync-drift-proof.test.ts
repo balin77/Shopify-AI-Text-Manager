@@ -22,7 +22,7 @@ interface Row {
 }
 
 const { store, settings, fetched, db } = vi.hoisted(() => {
-  const store = { rows: [] as any[] };
+  const store = { rows: [] as any[], baselines: [] as any[], retries: [] as any[] };
   const settings = { autoTranslateExternalChanges: true, subscriptionPlan: "max" as string };
   const fetched = { translations: [] as any[] };
   const idOf = (r: any) => [r.shop, r.resourceId, r.key, r.locale, r.marketId ?? ""].join("|");
@@ -73,8 +73,9 @@ const { store, settings, fetched, db } = vi.hoisted(() => {
     shopPolicy: { upsert: async () => ({}) },
     article: { upsert: async () => ({}) },
     aISettings: { findUnique: async () => ({ ...settings }) },
+    autoTranslateRetry: { findMany: async () => store.retries.map((r: any) => ({ ...r })) },
     primaryDigestBaseline: {
-      findMany: async () => [],
+      findMany: async () => store.baselines.map((b: any) => ({ ...b })),
       createMany: async () => ({ count: 0 }),
       updateMany: async () => ({ count: 0 }),
     },
@@ -154,6 +155,8 @@ function fetchedDe(outdated: boolean) {
 }
 
 beforeEach(() => {
+  store.baselines = [];
+  store.retries = [];
   clearDigestHoldPolicyCache();
   settings.autoTranslateExternalChanges = true;
   settings.subscriptionPlan = "max";
@@ -241,55 +244,127 @@ describe("holdProvenMoveDigests", () => {
   });
 });
 
-describe("the hold is released once the sweep has acted", () => {
-  it("a handed-over page is not handed over again the next night", async () => {
+function pageNode(id: string, digests: { title?: string; body?: string }, locale = "l0") {
+  return {
+    resourceId: id,
+    translatableContent: [
+      ...(digests.title ? [{ key: "title", value: "T", digest: digests.title }] : []),
+      ...(digests.body ? [{ key: "body_html", value: "B", digest: digests.body }] : []),
+    ],
+    [locale]: [
+      { key: "title", value: "Ueber uns", outdated: true },
+      { key: "body_html", value: "Ueber", outdated: true },
+    ],
+  };
+}
+
+function nodesGateway(nodes: any[]) {
+  return {
+    graphql: async (query: string) =>
+      ({
+        json: async () => ({
+          data: {
+            translatableResources: {
+              edges: (/resourceType: PAGE/.test(query) ? nodes : []).map((node) => ({ node })),
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        }),
+      }) as unknown as Response,
+  } as any;
+}
+
+describe("handover bookkeeping of the sweep", () => {
+  const sweep = (reconcile: any, gateway = sweepGateway(true)) =>
+    scanTranslationDrift({ gateway, shop: SHOP, foreignLocales: ["de"], reconcile, translateHandles: false });
+
+  it("never advances a row digest for an entry it handed over (a run that fails later keeps the proof)", async () => {
     seed(OLD);
     fetchedDe(true);
     await backgroundSyncRuns();
-    expect(store.rows[0].digest).toBe(OLD);
-
+    // started a re-translation; the detached run then fails without purging
     const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
-    const run = () =>
-      scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
-    expect((await run()).handed).toBe(1);
-    expect(store.rows[0].digest).toBe(NEW);
-    expect((await run()).handed).toBe(0);
+    expect((await sweep(reconcile)).handed).toBe(1);
+    expect(store.rows[0].digest).toBe(OLD);
+  });
+
+  it("a move that was already handed over is not handed over again (the baseline is the stamp)", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    const reconcile = vi.fn(async () => {
+      // what the real reconciliation does after it decided
+      store.baselines = [{ resourceId: PAGE, digests: { title: NEW } }];
+      return { removed: 0, retranslating: 1 };
+    });
+    expect((await sweep(reconcile)).handed).toBe(1);
+    expect((await sweep(reconcile)).handed).toBe(0);
     expect(reconcile).toHaveBeenCalledTimes(1);
   });
 
-  it("a managed stand-down advances nothing and ends the sweep", async () => {
+  it("an OPEN retry row keeps the resource in the sweep", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    store.baselines = [{ resourceId: PAGE, digests: { title: NEW } }];
+    store.retries = [{ resourceId: PAGE, status: "pending" }];
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
+    expect((await sweep(reconcile)).handed).toBe(1);
+  });
+
+  it("a managed stand-down advances nothing", async () => {
     seed(OLD);
     fetchedDe(true);
     await backgroundSyncRuns();
     const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 0, startFailed: true, managedStandDown: "budget" }));
-    const first = await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
-    expect(first.handed).toBe(1);
+    expect((await sweep(reconcile)).handed).toBe(1);
     expect(store.rows[0].digest).toBe(OLD);
-    // the proof is still there for the night the budget is back
-    const second = await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
-    expect(second.handed).toBe(1);
+    expect((await sweep(reconcile)).handed).toBe(1);
   });
 
-  it("a reconciliation that did nothing keeps the proof", async () => {
+  it("after a stand-down a resource that only needs REMOVALS is still repaired, and the stood-down one spends no slot", async () => {
+    const P1 = "gid://shopify/Page/1";
+    const P2 = "gid://shopify/Page/2";
+    store.rows = [
+      { shop: SHOP, resourceId: P1, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "a", digest: OLD },
+      // P2: its title was CLEARED in the admin (no entry any more) -> purge, no AI
+      { shop: SHOP, resourceId: P2, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "b", digest: OLD },
+    ];
+    const nodes = [pageNode(P1, { title: NEW, body: NEW }), pageNode(P2, { body: NEW })];
+    const reconcile = vi.fn(async (params: any) =>
+      params.resourceId === P1
+        ? { removed: 0, retranslating: 0, startFailed: true, managedStandDown: "budget" }
+        : { removed: 1, retranslating: 0 },
+    );
+    const result = await sweep(reconcile, nodesGateway(nodes));
+    expect(reconcile.mock.calls.map((c: any) => c[0].resourceId)).toEqual([P1, P2]);
+    expect(result.handed).toBe(2);
+  });
+
+  it("after a stand-down a second resource with something to translate is left alone", async () => {
+    const P1 = "gid://shopify/Page/1";
+    const P2 = "gid://shopify/Page/2";
+    store.rows = [P1, P2].map((id) => ({ shop: SHOP, resourceId: id, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "a", digest: OLD }));
+    const nodes = [pageNode(P1, { title: NEW, body: NEW }), pageNode(P2, { title: NEW, body: NEW })];
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 0, startFailed: true, managedStandDown: "budget" }));
+    const result = await sweep(reconcile, nodesGateway(nodes));
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(result.handed).toBe(1);
+  });
+
+  it("a baseline-only sweep advances held digests, cleared keys included", async () => {
+    store.rows = [
+      { shop: SHOP, resourceId: PAGE, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "a", digest: OLD },
+      { shop: SHOP, resourceId: PAGE, resourceType: "Page", key: "body_html", locale: "de", marketId: "", value: "b", digest: OLD },
+    ];
+    // body_html was cleared: no entry in translatableContent
+    const gw = nodesGateway([pageNode(PAGE, { title: NEW })]);
+    await scanTranslationDrift({ gateway: gw, shop: SHOP, foreignLocales: ["de"], baselineOnly: true });
+    expect(store.rows.map((r: any) => r.digest)).toEqual([NEW, null]);
+  });
+
+  it("the conditional advance never overwrites a digest a repair wrote meanwhile", async () => {
     seed(OLD);
-    fetchedDe(true);
-    await backgroundSyncRuns();
-    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 0 }));
-    await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
-    expect(store.rows[0].digest).toBe(OLD);
-  });
-
-  it("a baseline-only sweep advances held digests so a move seen while the switch was off is not replayed", async () => {
-    seed(OLD);
-    await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], baselineOnly: true });
-    expect(store.rows[0].digest).toBe(NEW);
-  });
-
-  it("never overwrites a digest a repair wrote meanwhile", async () => {
-    seed("digest-written-by-repair");
-    const reconcile = vi.fn(async () => ({ removed: 1, retranslating: 0 }));
-    // previous digest read by the sweep is the stored one, so craft a stale read:
-    store.rows[0].digest = OLD;
     const gw = sweepGateway(true);
     const wrapped = {
       graphql: async (...a: any[]) => {
@@ -298,7 +373,7 @@ describe("the hold is released once the sweep has acted", () => {
         return r;
       },
     } as any;
-    await scanTranslationDrift({ gateway: wrapped, shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    await scanTranslationDrift({ gateway: wrapped, shop: SHOP, foreignLocales: ["de"], baselineOnly: true });
     expect(store.rows[0].digest).toBe("digest-written-by-repair");
   });
 });

@@ -174,7 +174,7 @@ export async function scanTranslationDrift(params: {
   const { db } = await import("../../db.server");
   const sync = await import("./stale-translation-sync.server");
   const reconcile = params.reconcile ?? sync.reconcileStaleTranslations;
-  const { digestBaselineKey, findStaleTranslations, nextPrimaryDigestBaseline } = await import(
+  const { digestBaselineKey, findStaleTranslations, nextPrimaryDigestBaseline, classifyStaleTranslation } = await import(
     "./stale-translations.shared"
   );
   // One policy read per sweep, and only where a handover is possible at all.
@@ -195,13 +195,14 @@ export async function scanTranslationDrift(params: {
   const perType = Math.max(1, Math.ceil(MAX_DRIFT_HANDOVERS / SCANNED_TYPES.length));
   /** Types this sweep really asked Shopify about — see the log at the end. */
   const queriedTypes: string[] = [];
-  /** A managed-AI stand-down is shop-wide (budget, consent, kill switch): every
-   *  further handover would be refused the same way, and would also take the
-   *  slots of the resources that stood down first, so the sweep ends there. */
+  /** A managed-AI stand-down is shop-wide (budget, consent, kill switch): from
+   *  then on a resource with anything to TRANSLATE would be refused the same
+   *  way, so it is left alone and does not spend a handover slot — but the
+   *  sweep goes on, because a resource that needs only REMOVALS involves no AI
+   *  call, and its baseline still has to be written. */
   let standDown = false;
 
   for (const type of SCANNED_TYPES) {
-    if (standDown) break;
 
     // The mirror's whole baseline for this type, in ONE query. Keyed by
     // resource, then by `digestBaselineKey(locale, key)` — the exact shape
@@ -259,9 +260,24 @@ export async function scanTranslationDrift(params: {
     // No shortcut for a type with no mirror rows any more — see point 2 of the
     // header: the primary baseline has something to learn about every resource.
 
+    // Resources whose retry row is still OPEN: work the retry list owns and has
+    // not finished, so the sweep keeps handing them over. `null` = unreadable,
+    // which is treated as "every resource has one" — the old behaviour.
+    let openRetries: Set<string> | null;
+    try {
+      const rows = await db.autoTranslateRetry.findMany({
+        where: { shop, resourceType: type.mirror, status: { in: ["pending", "running"] } },
+        select: { resourceId: true },
+        take: MAX_BASELINE_ROWS,
+      });
+      openRetries = new Set(rows.map((row: { resourceId: string }) => row.resourceId));
+    } catch {
+      openRetries = null;
+    }
+
     try {
       queriedTypes.push(type.shopify);
-      await scanType(type, baseline, primaryBaselines);
+      await scanType(type, baseline, primaryBaselines, openRetries);
     } catch (error: unknown) {
       result.failedTypes.push(type.shopify);
       logger.warn("[DriftScan] Sweep failed for a type — its resources stay unchecked", {
@@ -294,6 +310,7 @@ export async function scanTranslationDrift(params: {
     type: (typeof SCANNED_TYPES)[number],
     baseline: Map<string, Record<string, string | null>>,
     primaryBaselines: Map<string, Record<string, string>>,
+    openRetries: Set<string> | null,
   ): Promise<void> {
     let cursor: string | null = null;
     let handedHere = 0;
@@ -349,7 +366,7 @@ export async function scanTranslationDrift(params: {
             translations.flatMap((row) => {
               const from = previousDigests[digestBaselineKey(row.locale, row.key)];
               const to = primaryContent[row.key]?.digest ?? null;
-              return from && to && from !== to ? [{ locale: row.locale, key: row.key, from, to }] : [];
+              return from && from !== to ? [{ locale: row.locale, key: row.key, from, to }] : [];
             }),
           );
           continue;
@@ -367,7 +384,7 @@ export async function scanTranslationDrift(params: {
         //
         // `reconcileStaleTranslations` remains the authority and runs the gate
         // again; this only decides what is worth asking it about.
-        const staleEntries =
+        const allStale =
           findStaleTranslations(translations, primaryContent, previousDigests, {
             fillLocales: foreignLocales,
             previousPrimaryDigests: previousPrimary,
@@ -377,6 +394,25 @@ export async function scanTranslationDrift(params: {
             // always refuses (a handover slot spent on nothing).
             translateHandles: translateHandles && type.mirror !== "Blog",
           });
+        // A move that was ALREADY handed over: the reconciliation advances the
+        // primary baseline after it decided, so a baseline equal to today's
+        // digest means this very text was handed over before. The background
+        // sync keeps holding the row digest of whatever that run left standing
+        // (a decision that deliberately kept an entry, a failed run) and
+        // Shopify keeps saying `outdated`, so without this the same resource
+        // would take a handover slot every night and, with enough of them,
+        // starve the rest of its type. What a run could not DELIVER is not
+        // dropped: it is on the retry list, and an OPEN retry row keeps the
+        // resource in the sweep (the sync is not the one to give up on it).
+        // No baseline entry for a key, or an unreadable retry list, is "do not
+        // know" and hands the resource over exactly as before.
+        const staleEntries =
+          openRetries === null || openRetries.has(node.resourceId)
+            ? allStale
+            : allStale.filter((entry) => {
+                const seen = previousPrimary[entry.key];
+                return !(seen && entry.digest && seen === entry.digest);
+              });
         if (staleEntries.length === 0) {
           // Nothing to repair: record what we saw, so the NEXT move of this
           // resource is provable. Only where it changed — see the header.
@@ -384,6 +420,19 @@ export async function scanTranslationDrift(params: {
           if (next) {
             pendingBaselines.push({ resourceId: node.resourceId, digests: next, exists: primaryBaselines.has(node.resourceId) });
           }
+          continue;
+        }
+
+        // After a managed stand-down only a resource with NOTHING to translate
+        // is handed over (removals involve no AI call and are never refused).
+        // The others are left exactly as they are — baseline included — and do
+        // not spend a slot, so they are first in line when the budget returns.
+        if (
+          standDown &&
+          staleEntries.some(
+            (entry) => classifyStaleTranslation(entry, true, { translateHandles: translateHandles && type.mirror !== "Blog" }) === "retranslate",
+          )
+        ) {
           continue;
         }
 
@@ -418,29 +467,13 @@ export async function scanTranslationDrift(params: {
           foreignLocales,
         });
         if (outcome?.managedStandDown) {
-          // Nothing was touched and nothing may be advanced: the move must stay
-          // provable for the night the budget is back, and it is first in line
-          // then (paging always starts at the top).
+          // Nothing was touched; the proof stays where it is for the night the
+          // budget is back. No row digest is ever advanced for a handed-over
+          // entry: a successful register mirrors the new digest, a confirmed
+          // removal deletes the row (Shopify then stops reporting `outdated`
+          // and the background sync advances by itself), and advancing here
+          // would erase the proof of a run that fails afterwards.
           standDown = true;
-          await flushBaselines();
-          return;
-        }
-        // The background sync HOLDS a proven row's digest (holdProvenMoveDigests)
-        // because only this sweep consumes it. Once the reconciliation has acted
-        // on the entry — a removal confirmed, or a re-translation started (its
-        // failures go to the fallback purge or the retry list, exactly as for a
-        // webhook, whose sync advances the digest before it reconciles) — the
-        // proof has been used, and keeping it would hand the same page over
-        // every night. A reconciliation that did nothing (a throw, a merchant
-        // save in flight, a start failure) keeps it for the next look.
-        if (outcome && !outcome.startFailed && (outcome.removed > 0 || outcome.retranslating > 0)) {
-          await advanceRowDigests(
-            node.resourceId,
-            staleEntries.flatMap((entry) => {
-              const from = previousDigests[digestBaselineKey(entry.locale, entry.key)];
-              return entry.filled || !from ? [] : [{ locale: entry.locale, key: entry.key, from, to: entry.digest ?? null }];
-            }),
-          );
         }
       }
       await flushBaselines();
