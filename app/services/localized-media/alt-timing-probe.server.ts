@@ -39,13 +39,25 @@ type Graphql = (query: string, opts?: { variables?: Record<string, unknown> }) =
 const MARKER = " [timing-probe]";
 
 type ProbeDb = {
-  productImage: { updateMany: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown> };
+  productImage: {
+    updateMany: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown>;
+    findMany?: (args: Record<string, unknown>) => Promise<Array<{ id: string; altTextModifiedAt: Date | null }>>;
+    update?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown>;
+  };
+  mediaLibraryImage?: { updateMany: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown> };
   webhookLog?: {
     findMany: (args: Record<string, unknown>) => Promise<Array<{ topic: string; createdAt: Date; processed: boolean; error: string | null }>>;
   };
 };
 
 let probeRunning = false;
+// End of the last run's restore (this process): a second run too soon would make
+// the webhook window of this run overlap with the restore webhook of the last.
+let lastRestoreAtMs: number | null = null;
+export const MIN_PAUSE_BETWEEN_RUNS_MS = 90_000;
+export const WEBHOOK_WINDOW_S = 60;
+const LOOKBACK_S = 120;
+export function resetAltTimingStateForTests() { lastRestoreAtMs = null; probeRunning = false; }
 
 // Prose stays out of the documents (CLAUDE.md: #graphql literals are sent verbatim).
 const CANDIDATES = `#graphql
@@ -102,8 +114,9 @@ async function call<T>(graphql: Graphql, query: string, variables: Record<string
 }
 
 interface Candidate { productId: string; mediaId: string; alt: string | null }
+interface Leftover { productId: string; mediaId: string; original: string }
 
-async function pickCandidate(graphql: Graphql): Promise<Candidate | null> {
+async function pickCandidate(graphql: Graphql, leftovers: Leftover[]): Promise<Candidate | null> {
   const data = await call<{
     products: { nodes: Array<{
       id: string;
@@ -119,6 +132,16 @@ async function pickCandidate(graphql: Graphql): Promise<Candidate | null> {
       if (e.f) taken.add(e.f);
     }
   }
+  // A leftover marker means an earlier run died (redeploy, crash) before it
+  // restored: the original is encoded in front of the marker.
+  for (const p of products) {
+    for (const m of p.media?.nodes ?? []) {
+      const a = m.alt ?? "";
+      if (m.mediaContentType === "IMAGE" && a.endsWith(MARKER)) {
+        leftovers.push({ productId: p.id, mediaId: m.id, original: a.slice(0, a.length - MARKER.length) });
+      }
+    }
+  }
   // The task asks for an image WITH an alt text: an empty one gives no
   // translatable `alt` key to compare against.
   for (const p of products) {
@@ -126,7 +149,8 @@ async function pickCandidate(graphql: Graphql): Promise<Candidate | null> {
     for (const m of p.media?.nodes ?? []) {
       if (m.mediaContentType !== "IMAGE" || m.status !== "READY" || taken.has(m.id)) continue;
       const alt = m.alt ?? "";
-      if (!alt.trim() || alt.endsWith(MARKER)) continue;
+      // An alt that is not trimmed would come back normalised and read as a failed restore.
+      if (!alt.trim() || alt !== alt.trim() || alt.endsWith(MARKER)) continue;
       return { productId: p.id, mediaId: m.id, alt };
     }
   }
@@ -176,6 +200,7 @@ export interface AltTimingOpts {
 function emptyReport(phase: AltTimingPhase): AltTimingReport {
   return {
     phase, ranAt: new Date().toISOString(), productId: null, mediaId: null, originalAlt: null, markerAlt: null,
+    previousRestoreSentAt: lastRestoreAtMs ? new Date(lastRestoreAtMs).toISOString() : null, recovered: [],
     baselineDigest: null, baselineValue: null, writeSentAt: null, writeConfirmed: false, samples: [],
     firstValueNewS: null, firstDigestNewS: null, restoreSentAt: null, restoreConfirmed: false, restoreFailed: false,
     verdict: [], error: null,
@@ -187,6 +212,14 @@ export async function runAltTimingProbe(graphql: Graphql, phase: AltTimingPhase,
     const r = emptyReport(phase);
     r.error = "already running";
     r.verdict = ["INCONCLUSIVE: the alt-timing probe is already running; wait for it to finish."];
+    return r;
+  }
+  const t = (opts.now ?? (() => Date.now()))();
+  if (lastRestoreAtMs !== null && t - lastRestoreAtMs < MIN_PAUSE_BETWEEN_RUNS_MS) {
+    const r = emptyReport(phase);
+    const wait = Math.ceil((MIN_PAUSE_BETWEEN_RUNS_MS - (t - lastRestoreAtMs)) / 1000);
+    r.error = "too soon after the last run";
+    r.verdict = [`INCONCLUSIVE: the last run ended less than 90 s ago, its restore would disturb this run's webhook window. Wait ${wait} more seconds.`];
     return r;
   }
   probeRunning = true;
@@ -216,9 +249,20 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
     }
   };
 
+  const priorStamps: Array<{ id: string; at: Date | null }> = [];
   let candidate: Candidate | null = null;
+  const leftovers: Leftover[] = [];
   try {
-    candidate = await pickCandidate(graphql);
+    candidate = await pickCandidate(graphql, leftovers);
+    for (const l of leftovers) {
+      try {
+        const ok = await writeAlt(graphql, "fileUpdate", l.productId, l.mediaId, l.original);
+        report.recovered.push(`${l.mediaId}: ${ok ? "restored to" : "COULD NOT be restored, set by hand to"} ${JSON.stringify(l.original)}`);
+        if (ok) await cacheUpdate(l.mediaId, { altText: l.original + MARKER }, { altText: l.original });
+      } catch (error) {
+        report.recovered.push(`${l.mediaId}: recovery threw (${error instanceof Error ? error.message : String(error)}), set by hand to ${JSON.stringify(l.original)}`);
+      }
+    }
   } catch (error) {
     report.error = `candidate lookup failed: ${error instanceof Error ? error.message : String(error)}`;
   }
@@ -241,6 +285,16 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
 
     // Shield the cached row: the write may fire products/update, whose sync
     // would adopt the marker (altTextModifiedAt keeps it off for 5 min).
+    try {
+      cacheDb ??= (await import("~/db.server")).db as unknown as ProbeDb;
+      const rows = await cacheDb.productImage.findMany?.({
+        where: { mediaId: candidate.mediaId, ...(opts.shop ? { product: { shop: opts.shop } } : {}) },
+        select: { id: true, altTextModifiedAt: true },
+      });
+      for (const r of rows ?? []) priorStamps.push({ id: r.id, at: r.altTextModifiedAt });
+    } catch (error) {
+      logger.warn("[alt-timing-probe] could not read prior stamps", { error: error instanceof Error ? error.message : String(error) });
+    }
     await cacheUpdate(candidate.mediaId, {}, { altTextModifiedAt: new Date() });
 
     touched = true;
@@ -296,12 +350,35 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
           report.restoreConfirmed = (st.mediaAlt ?? "") === originalAlt;
         } catch { /* reported below */ }
       }
+      lastRestoreAtMs = now();
       await cacheUpdate(candidate.mediaId, { altText: report.markerAlt }, { altText: originalAlt });
+      // The library cache may have adopted the marker too.
+      try {
+        cacheDb ??= (await import("~/db.server")).db as unknown as ProbeDb;
+        await cacheDb.mediaLibraryImage?.updateMany({
+          where: { id: candidate.mediaId, ...(opts.shop ? { shop: opts.shop } : {}), altText: report.markerAlt },
+          data: { altText: originalAlt },
+        });
+      } catch (error) {
+        logger.warn("[alt-timing-probe] library cache restore failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+      // Put the shield stamp back to what it was before the probe, but only after a
+      // confirmed restore (the 5-min shield must outlive an unconfirmed one).
+      if (report.restoreConfirmed) {
+        for (const st of priorStamps) {
+          try {
+            await cacheDb?.productImage.update?.({ where: { id: st.id }, data: { altTextModifiedAt: st.at } });
+          } catch (error) {
+            logger.warn("[alt-timing-probe] stamp reset failed", { error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      }
       report.restoreFailed = !report.restoreConfirmed;
     }
   }
 
   report.verdict = computeTimingVerdict(report);
+  for (const note of report.recovered) report.verdict.push(`RECOVERED a leftover marker from an interrupted run: ${note}`);
   if (report.restoreFailed) {
     report.verdict.unshift(
       `RESTORE FAILED: set the alt of ${report.mediaId} (product ${report.productId}) back by hand to exactly: ${JSON.stringify(report.originalAlt)}`,
@@ -315,11 +392,23 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
  * write) and `to`. `restoreSentAt` splits attributable rows from ambiguous ones.
  */
 export async function checkAltWebhooks(
-  args: { shop: string; productId: string; from: Date; restoreSentAt: Date | null; windowS?: number },
+  args: { shop: string; productId: string; from: Date; restoreSentAt: Date | null; phase?: string; previousRestoreSentAt?: Date | null; windowS?: number; now?: () => number },
   db?: ProbeDb,
 ): Promise<WebhookCheckReport> {
   const conn = db ?? ((await import("~/db.server")).db as unknown as ProbeDb);
-  const to = new Date(args.from.getTime() + (args.windowS ?? 60) * 1000);
+  const to = new Date(args.from.getTime() + (args.windowS ?? WEBHOOK_WINDOW_S) * 1000);
+  const nowMs = (args.now ?? (() => Date.now()))();
+  const pending = nowMs < to.getTime();
+  // Anything for this product just BEFORE the window (another edit, the previous
+  // run's restore) would read as this run's webhook.
+  const before = (await conn.webhookLog!.findMany({
+    where: { shop: args.shop, productId: args.productId, createdAt: { gte: new Date(args.from.getTime() - LOOKBACK_S * 1000), lt: args.from } },
+    orderBy: { createdAt: "asc" },
+  })) ?? [];
+  let contaminationReason: string | undefined;
+  if (before.length > 0) contaminationReason = `${before.length} webhook row(s) for this product in the ${LOOKBACK_S} s before the write (another edit or an earlier probe run)`;
+  else if (args.previousRestoreSentAt && args.from.getTime() - args.previousRestoreSentAt.getTime() < 60_000) contaminationReason = "the previous run's restore was sent less than 60 s before this run's write";
+  const contaminated = !!contaminationReason;
   const rows = (await conn.webhookLog!.findMany({
     where: { shop: args.shop, productId: args.productId, createdAt: { gte: args.from, lte: to } },
     orderBy: { createdAt: "asc" },
@@ -338,7 +427,10 @@ export async function checkAltWebhooks(
     windowTo: to.toISOString(),
     restoreSentAt: args.restoreSentAt?.toISOString() ?? null,
     rows: views,
-    verdict: computeWebhookVerdict(views),
+    phase: args.phase ?? "",
+    pending,
+    contaminated,
+    verdict: computeWebhookVerdict(views, { phase: args.phase, pending, contaminated, contaminationReason, waitUntil: to.toISOString() }),
   };
 }
 
@@ -357,7 +449,16 @@ export async function runAltTimingProbeRoute({
     if (!shop || !/^gid:\/\/shopify\/Product\/\d+$/.test(productId) || Number.isNaN(from.getTime())) {
       return json({ error: "productId and writeSentAt required." }, { status: 400 });
     }
-    return json({ webhooks: await checkAltWebhooks({ shop, productId, from, restoreSentAt: restore && !Number.isNaN(restore.getTime()) ? restore : null }) });
+    const prev = formData?.get("previousRestoreSentAt");
+    const prevDate = prev ? new Date(String(prev)) : null;
+    return json({
+      webhooks: await checkAltWebhooks({
+        shop, productId, from,
+        restoreSentAt: restore && !Number.isNaN(restore.getTime()) ? restore : null,
+        previousRestoreSentAt: prevDate && !Number.isNaN(prevDate.getTime()) ? prevDate : null,
+        phase: String(formData?.get("writer") ?? ""),
+      }),
+    });
   }
   if (phase !== "fileUpdate" && phase !== "productUpdateMedia") {
     return json({ error: "phase must be fileUpdate, productUpdateMedia or webhooks." }, { status: 400 });

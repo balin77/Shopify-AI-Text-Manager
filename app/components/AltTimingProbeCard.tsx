@@ -3,7 +3,7 @@
  * api.translation-probe.tsx with `kind=altTiming`. Three buttons: two writers
  * (each ~35 s, alt restored afterwards) and the webhook check.
  */
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Banner, BlockStack, Button, Card, InlineStack, Text } from "@shopify/polaris";
 import type { AltTimingReport, WebhookCheckReport } from "../services/localized-media/alt-timing-probe.shared";
 import { appFetch } from "../utils/app-fetch";
@@ -13,6 +13,11 @@ export function AltTimingProbeCard() {
   const [report, setReport] = useState<AltTimingReport | null>(null);
   const [hooks, setHooks] = useState<WebhookCheckReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const post = useCallback(async (fields: Record<string, string>, label: string) => {
     setLoading(label);
@@ -33,7 +38,9 @@ export function AltTimingProbeCard() {
     }
   }, []);
 
-  const canCheck = !!report?.productId && !!report.writeSentAt;
+  const windowEnd = report?.writeSentAt ? new Date(report.writeSentAt).getTime() + 60_000 : 0;
+  const secondsLeft = Math.max(0, Math.ceil((windowEnd - nowMs) / 1000));
+  const canCheck = !!report?.productId && !!report.writeSentAt && secondsLeft === 0;
 
   return (
     <Card>
@@ -44,7 +51,9 @@ export function AltTimingProbeCard() {
           many seconds translatableResource shows the new alt value and digest. Each run takes about 35 s,
           sets ONE image alt to its current alt plus &quot; [timing-probe]&quot; and restores it. Run
           fileUpdate first, then click &quot;Check webhooks&quot; (it reads the webhook log of the 60 s
-          after the write). Then optionally productUpdateMedia.
+          after the write and unlocks when that window is over). Wait at least 90 s between runs. If a run was
+          cut off by a redeploy, the next run finds the leftover &quot; [timing-probe]&quot; suffix and puts the
+          original alt back by itself. Then optionally productUpdateMedia.
         </Text>
         <InlineStack gap="200">
           <Button onClick={() => post({ phase: "fileUpdate", confirm: "true" }, "fileUpdate")} loading={loading === "fileUpdate"} disabled={!!loading}>
@@ -56,11 +65,13 @@ export function AltTimingProbeCard() {
               productId: report.productId!,
               writeSentAt: report.writeSentAt!,
               restoreSentAt: report.restoreSentAt ?? "",
+              previousRestoreSentAt: report.previousRestoreSentAt ?? "",
+              writer: report.phase,
             }, "webhooks")}
             loading={loading === "webhooks"}
             disabled={!!loading || !canCheck}
           >
-            2. Check webhooks of last run
+            {secondsLeft > 0 && report ? `2. Check webhooks (wait ${secondsLeft} s)` : "2. Check webhooks of last run"}
           </Button>
           <Button onClick={() => post({ phase: "productUpdateMedia", confirm: "true" }, "productUpdateMedia")} loading={loading === "productUpdateMedia"} disabled={!!loading}>
             3. Run productUpdateMedia

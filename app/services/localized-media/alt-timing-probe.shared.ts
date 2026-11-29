@@ -39,6 +39,8 @@ export interface AltTimingReport {
   firstValueNewS: number | null;
   firstDigestNewS: number | null;
   restoreSentAt: string | null;
+  previousRestoreSentAt: string | null;
+  recovered: string[];
   restoreConfirmed: boolean;
   restoreFailed: boolean;
   verdict: string[];
@@ -55,6 +57,9 @@ export interface WebhookRowView {
 }
 
 export interface WebhookCheckReport {
+  phase: string;
+  pending: boolean;
+  contaminated: boolean;
   productId: string;
   windowFrom: string;
   windowTo: string;
@@ -91,14 +96,29 @@ export function computeTimingVerdict(r: Pick<AltTimingReport, "phase" | "writeCo
   return out;
 }
 
-export function computeWebhookVerdict(rows: WebhookRowView[]): string[] {
-  const updates = rows.filter((x) => x.topic === "products/update");
+/** Webhook topics are stored lowercased with a slash, but tolerate PRODUCTS_UPDATE too. */
+export function normalizeTopic(topic: string): string {
+  return topic.toLowerCase().replace("_", "/");
+}
+
+export function computeWebhookVerdict(
+  rows: WebhookRowView[],
+  ctx: { phase?: string; pending?: boolean; contaminated?: boolean; contaminationReason?: string; waitUntil?: string } = {},
+): string[] {
+  const w = ctx.phase ? ` (writer: ${ctx.phase})` : "";
+  if (ctx.contaminated) {
+    return [`UNCLEAR (contaminated)${w}: ${ctx.contaminationReason ?? "another products/update or an earlier probe run is too close before this window"}. Wait a few minutes and repeat the run.`];
+  }
+  const updates = rows.filter((x) => normalizeTopic(x.topic) === "products/update");
   const before = updates.filter((x) => x.beforeRestore);
   if (before.length > 0) {
-    return [`ANSWER: YES - ${before.length} products/update arrived for this product BEFORE the restore was sent, first at ${Math.min(...before.map((x) => x.secondsAfterWrite))} s after the write. The alt write fires the webhook.`];
+    return [`ANSWER${w}: YES - ${before.length} products/update arrived for this product BEFORE the restore was sent, first at ${Math.min(...before.map((x) => x.secondsAfterWrite))} s after the write. The alt write fires the webhook.`];
   }
   if (updates.length > 0) {
-    return [`UNCLEAR: ${updates.length} products/update arrived only after the restore was sent (first at ${Math.min(...updates.map((x) => x.secondsAfterWrite))} s). It may come from the restore, not the first write. Re-run the check later or repeat the measurement.`];
+    return [`UNCLEAR${w}: ${updates.length} products/update arrived only after the restore was sent (first at ${Math.min(...updates.map((x) => x.secondsAfterWrite))} s). It may come from the restore, not the first write. Re-run the check later or repeat the measurement.`];
   }
-  return ["ANSWER: NO products/update row for this product in the window. The webhook may also not have reached this app (dev tunnel) - confirm with a manual edit that products/update rows show up at all."];
+  if (ctx.pending) {
+    return [`WAIT${w}: the 60 s window is not over yet (until ${ctx.waitUntil ?? "?"}); no products/update has arrived so far. This is provisional - click again after the window.`];
+  }
+  return ["ANSWER"+w+": NO products/update row for this product in the window. The webhook may also not have reached this app (dev tunnel) - confirm with a manual edit that products/update rows show up at all."];
 }
