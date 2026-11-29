@@ -4051,11 +4051,29 @@ export async function repairStaleTranslations(
           // undelivered, including entries dropped one by one mid-run.
           await notifyUndelivered(
             target,
-            retranslate.filter((entry) => !outcome.registered.includes(entry)),
+            retranslate.filter(
+              (entry) => !outcome.registered.includes(entry) && !(outcome.alreadyDelivered ?? []).includes(entry),
+            ),
             "superseded",
           );
-        } else if (outcome.failed.length > 0) {
-          await notifyUndelivered(target, outcome.failed, "notDelivered");
+        } else {
+          if (outcome.failed.length > 0) await notifyUndelivered(target, outcome.failed, "notDelivered");
+          // Entries dropped ONE BY ONE because a later save claimed their own
+          // resource are in none of the run's lists (not registered, not
+          // failed, not "already delivered"): they are undelivered too, or a
+          // claim over them would never be handed back. They are NOT put on
+          // the retry list - the newer save owns them.
+          const accounted = new Set<StaleTranslation>([
+            ...outcome.registered,
+            ...outcome.failed,
+            ...(outcome.kept ?? []),
+            ...(outcome.alreadyDelivered ?? []),
+          ]);
+          await notifyUndelivered(
+            target,
+            retranslate.filter((entry) => !accounted.has(entry)),
+            "superseded",
+          );
         }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
@@ -4856,6 +4874,9 @@ interface RetranslateOutcome {
   /** Undelivered `handle` entries, which are deliberately NOT purged. Reported
    *  for the log; see the list's note inside the run. */
   kept?: StaleTranslation[];
+  /** Entries the pre-register re-check found delivered by somebody else: owed
+   *  nothing, and NOT undelivered (never reported to `onUndelivered`). */
+  alreadyDelivered?: StaleTranslation[];
   /**
    * The run could not START (a DB error on the settings read or the Task row).
    * NOT the same as "the AI failed": the entries are untouched and the fallback
@@ -5668,7 +5689,7 @@ async function runRetranslation(
     }
   }
 
-  return { registered, failed, kept: keptHandles };
+  return { registered, failed, kept: keptHandles, alreadyDelivered };
 }
 
 /**

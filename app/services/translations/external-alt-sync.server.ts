@@ -66,7 +66,6 @@ import { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import type { ShopifyGraphQLClient } from "../sync-types";
 import { isTranslationRecentlySaved, markTranslationSaved } from "../../utils/translation-save-lock.server";
 import {
-  advanceMediaAltBaselines,
   claimBaselineDigests,
   isMediaImageGid,
   loadMediaAltBaselines,
@@ -204,7 +203,16 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
 
   /** Record what was SEEN for these media (the move is handed over or owed nothing). */
   const advance = async (list: ReadonlyArray<{ mediaId: string; digest: string }>) => {
-    await advanceMediaAltBaselines(shop, list, db);
+    // Compare-and-swap from the digest this look READ, never a blind upsert: a
+    // newer digest recorded meanwhile (an in-app save) must survive. A row that
+    // vanished is a create-only seed.
+    for (const item of list) {
+      const previous = baselines.get(item.mediaId);
+      if (previous === undefined) await seedMediaAltBaselines(shop, [item], db);
+      else if (previous !== item.digest) {
+        await claimBaselineDigests(shop, item.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: item.digest }, db);
+      }
+    }
   };
 
   // The switch is OFF: a change seen now must not be replayed as fresh evidence

@@ -1908,6 +1908,54 @@ describe("a group spanning several resources (sub-resources)", () => {
         expect(shopify.removeCalls).toEqual([]);
       });
 
+      it("an entry dropped because ITS image was claimed is reported as `superseded` (per entry, not only run-wide)", async () => {
+        const product = `${PRODUCT}-m1c`;
+        primary[MEDIA2] = { alt: { value: "Alt zwei", digest: NEW } };
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA, MEDIA2]);
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(locks.entryLockOf(MEDIA));
+          return values.map((v) => `${v}!`);
+        });
+        const calls: Array<{ ids: string[]; reason: string }> = [];
+        await repairStaleTranslations(
+          target({
+            resourceId: product,
+            ...locks,
+            mirror: productImageAltMirror(SHOP, product),
+            onUndelivered: async (entries: any[], reason: string) => {
+              calls.push({ ids: entries.map((e) => e.resourceId), reason });
+            },
+          }) as never,
+          [altEntry(MEDIA, "fr"), altEntry(MEDIA2, "fr")],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerTargets).toEqual([MEDIA2]);
+        expect(calls).toEqual([{ ids: [MEDIA], reason: "superseded" }]);
+      });
+
+      it("an entry the re-check found delivered by somebody else is NOT reported as undelivered", async () => {
+        translated = { fr: [MEDIA] };
+        const calls: string[] = [];
+        await repairStaleTranslations(
+          target({
+            ...altRepairLocks(PRODUCT, [MEDIA]),
+            recheckBeforeWrite: true,
+            onUndelivered: async (_e: any[], reason: string) => {
+              calls.push(reason);
+            },
+          }) as never,
+          [altEntry(MEDIA, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        expect(calls).toEqual([]);
+      });
+
       it("M1: a hand-written foreign alt of ONE image (its bare id) no longer aborts the others", async () => {
         const product = `${PRODUCT}-m1b`;
         primary[MEDIA2] = { alt: { value: "Alt zwei", digest: NEW } };

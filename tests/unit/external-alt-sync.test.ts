@@ -220,8 +220,13 @@ describe("a moved digest", () => {
       }),
     );
     expect(repairs).toEqual([]);
-    expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ update: { digests: { alt: "D-new" } } }),
+    // CAS from the digest this look READ, never a blind upsert.
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ resourceId: M1, digests: { equals: { alt: "D-old" } } }),
+        data: { digests: { alt: "D-new" } },
+      }),
     );
     expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
   });
@@ -260,8 +265,13 @@ describe("a moved digest", () => {
     policy.autoTranslateExternalChanges = false;
     await reconcileExternalAltChanges(params());
     expect(repairs).toEqual([]);
-    expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ update: { digests: { alt: "D-new" } } }),
+    // CAS from the digest this look READ, never a blind upsert.
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ resourceId: M1, digests: { equals: { alt: "D-old" } } }),
+        data: { digests: { alt: "D-new" } },
+      }),
     );
   });
 });
