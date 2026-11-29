@@ -1283,6 +1283,7 @@ export const en: Translation = {
     autoTranslateDailyLimitPlaceholder: "No limit",
     autoTranslateDailyLimitInvalid: "A whole number of at least 1 — or empty for no limit.",
     autoTranslateRetrySummary: "Retry list: {pending} waiting, {exhausted} failed for good.",
+    autoTranslateRetryAltSuffix: "(alt text)",
     autoTranslateRetryErrors: {
       not_delivered: "The AI translation did not come through.",
       could_not_start: "The translation run could not start.",

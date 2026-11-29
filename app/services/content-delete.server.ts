@@ -67,7 +67,10 @@ export async function purgeContentFromCache(
     ).count;
     // …and so is its row on the auto-translation retry list.
     counts.autoTranslateRetry = (
-      await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: gid } })
+      await tx.autoTranslateRetry.deleteMany({
+        // ...and the parent's featured-alt row, whose id is `<gid>#featuredAlt`.
+        where: { shop, OR: [{ resourceId: gid }, { resourceId: `${gid}#featuredAlt` }] },
+      })
     ).count;
 
     switch (resource) {

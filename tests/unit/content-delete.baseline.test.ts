@@ -47,9 +47,10 @@ describe("purgeContentFromCache — the primary digest baseline", () => {
     });
     // …and its row on the auto-translation retry list, or the nightly retry
     // would try to translate a resource that no longer exists.
+    // (the resource's own row and its featured-alt row `<gid>#featuredAlt`)
     expect(calls.find((c) => c.model === "autoTranslateRetry")?.where).toEqual({
       shop: SHOP,
-      resourceId: "gid://shopify/Page/1",
+      OR: [{ resourceId: "gid://shopify/Page/1" }, { resourceId: "gid://shopify/Page/1#featuredAlt" }],
     });
     expect(calls.find((c) => c.model === "contentTranslation")?.where).toEqual({
       shop: SHOP,

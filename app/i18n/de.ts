@@ -1284,6 +1284,7 @@ export const de = {
     autoTranslateDailyLimitPlaceholder: "Keine Grenze",
     autoTranslateDailyLimitInvalid: "Eine ganze Zahl ab 1 — oder leer für keine Grenze.",
     autoTranslateRetrySummary: "Wiederholungsliste: {pending} wartend, {exhausted} endgültig fehlgeschlagen.",
+    autoTranslateRetryAltSuffix: "(Alt-Text)",
     autoTranslateRetryErrors: {
       not_delivered: "Die KI-Übersetzung kam nicht zustande.",
       could_not_start: "Der Übersetzungslauf konnte nicht starten.",

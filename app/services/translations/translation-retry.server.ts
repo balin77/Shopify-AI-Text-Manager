@@ -27,12 +27,18 @@
  *    shows it: work that is given up on is REPORTED, never deleted silently.
  *  - A new failure of the same resource resets the count. It describes a newer
  *    text, and the two attempts belong to that text.
- *  - Content surfaces only (Product, Collection, Page, Article, Blog,
- *    ShopPolicy — the resource's own `translatableResource`). The other
- *    surfaces the repair covers (metafields, option values, alt texts, theme
- *    content, menus, metaobject fields) carry a mirror, a lock and a prompt
- *    shape that are not serialisable into a row; a failure there keeps its old
- *    behaviour (the Task row, and the next change event). Stated, not hidden.
+ *  - Content surfaces (Product, Collection, Page, Article, Blog, ShopPolicy —
+ *    the resource's own `translatableResource`) AND the three ALT-TEXT
+ *    surfaces: a product medium and a library file (row id = the MediaImage
+ *    GID) and a collection's/article's featured image (row id =
+ *    `<parent GID>#featuredAlt`). One row per Shopify resource, pairs
+ *    `(alt, locale)`; the mirror, the lock and the value prompt are REBUILT at
+ *    retry time from the id (ProductImage row present => product mirror, else
+ *    the library mirror). The other surfaces the repair covers (metafields,
+ *    option values, theme content, menus, metaobject fields) carry a mirror, a
+ *    lock and a prompt shape that are not serialisable into a row; a failure
+ *    there keeps its old behaviour (the Task row, and the next change event).
+ *    Stated, not hidden.
  */
 
 import { logger } from "../../utils/logger.server";
@@ -83,6 +89,12 @@ export const RETRYABLE_RESOURCE_TYPES: ReadonlySet<string> = new Set([
   "Article",
   "Blog",
   "ShopPolicy",
+  // ALT-TEXT rows (one row per Shopify resource, see `retryAutoTranslation`):
+  // a product/library medium's alt is a row on the MediaImage GID; a
+  // collection's/article's featured alt rides on `<parent GID>#featuredAlt`
+  // with the PARENT's type, because its own GID cannot be derived from the
+  // parent. The pairs are always key "alt".
+  "MediaImage",
 ]);
 
 export type RetryReason = "limit" | "failed";

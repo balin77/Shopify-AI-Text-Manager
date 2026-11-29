@@ -800,22 +800,10 @@ export class ShopifyContentService {
     resourceId: string,
     resourceType: 'Collection' | 'Article',
   ): Promise<string | null> {
-    const fieldName = resourceType === 'Article' ? 'article' : 'collection';
-    const response = await this.admin.graphql(
-      `#graphql
-        query getFeaturedImageId($id: ID!) {
-          ${fieldName}(id: $id) {
-            image { id }
-          }
-        }`,
-      { variables: { id: resourceId } },
+    const { fetchFeaturedImageGid } = await import(
+      "../../app/services/translations/featured-image-id.server"
     );
-    const payload = await response.json() as {
-      data?: Record<string, { image?: { id?: string | null } | null } | null>;
-      errors?: Array<{ message: string }>;
-    };
-    if (payload.errors?.length) throw new Error(payload.errors[0].message);
-    return payload.data?.[fieldName]?.image?.id ?? null;
+    return fetchFeaturedImageGid(this.admin as never, resourceId, resourceType);
   }
 
   /**
