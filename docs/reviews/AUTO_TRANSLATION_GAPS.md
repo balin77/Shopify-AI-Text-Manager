@@ -322,3 +322,40 @@ Der ältere Block `blocks/variant-gallery.liquid` nimmt für alle Bilder `varian
 6. **Metaobjekte über den Webhook `metaobjects/update`.** Er existiert in 2026-07. **Unklar:** ob `read_metaobjects` in den Scopes steht; sonst ist eine neue Zustimmungsrunde nötig.
 7. **Theme-Inhalte und Menüs per Sweep.** Die Kommentare nennen sie schon als nächste Kandidaten.
 8. **`translatable_content/update` beobachten.** Sobald das Webhook stabil ist, ersetzt es die meisten Sonderwege.
+
+---
+
+## Stand nach Umsetzung (2026-11-30, Branch `claude/auto-translation-gaps`)
+
+Jedes Paket wurde von einem Sonnet-Agenten umgesetzt und von unabhängigen Opus-Agenten geprüft, bis kein kritischer Befund mehr übrig war. Danach folgte ein Gesamtreview in drei Teilen. Details stehen in `CLAUDE.md` (Invarianten) und in `docs/reference/KNOWN_ISSUES.md` (Reste).
+
+| Befund | Ergebnis |
+|---|---|
+| §4b Galerie zeigt deutsche Alt-Texte | **Behoben (nicht am Shop gemessen).** Auf Fremdsprachen-Seiten nimmt die Variantengalerie den Alt-Text des gleichen Mediums aus `product.media`. Das Hauptbild bekommt seinen eigenen Alt-Text. Ohne Treffer bleibt der bisherige Text, nie ein leerer. Eine Diagnose im App-Embed (Schalter „Alt text diagnosis“, standardmässig aus) zeigt die IDs und die Alt-Texte. Sie kann auch prüfen, ob ein übersetztes JSON-Metafeld im Storefront ankommt. Mitbehoben: Die im Bildmanager gewählte Reihenfolge der Galerie wurde im Storefront nie angewendet. Für Bibliotheksdateien, die nicht in `product.media` liegen, braucht es eine Entscheidung des Owners. |
+| H1 Bibliotheksbilder nur gelöscht | **Behoben.** Mit automatischer Übersetzung übersetzt die App sie neu, über dieselbe Reparatur wie der Bulk-Editor. |
+| H2 Alt-Läufe nie wiederholt | **Behoben.** Was nicht geliefert wird, kommt auf die Retry-Liste. Das gilt für Produktbild, Bibliotheksdatei und Featured-Alt. Fehlschläge bei Optionen, Metaobjekten, Theme und Menüs melden sich als Task, oder der Claim wird zurückgenommen. |
+| H3 Produkt-Editor überspringt die Reparatur | **Behoben.** Die Reparatur läuft für jeden bestätigten Alt-Text, auch wenn das Produkt-Update scheitert. |
+| M1 Zweites Speichern bricht den ersten Lauf ab | **Behoben.** Es gibt jetzt eine Sperre pro Medium. |
+| M2 Rücklesen scheitert oder die Reparatur wirft | **Behoben.** Die Arbeit kommt auf die Retry-Liste oder erzeugt einen sichtbaren Task. |
+| M3 Verzögertes Zurücklesen | **Teilweise.** `expectedValue` wird überall übergeben, und ein abgelehnter Eintrag kommt auf die Retry-Liste. Die Wartezeit von rund 4 s bleibt unverändert, denn M-b ist nicht gemessen. |
+| M4 Shop-Sprachen nicht lesbar | **Behoben.** Die Sprachen werden zweimal gelesen, danach geht die Arbeit mit allen Sprachen auf die Retry-Liste. Rest: Sub-Ressourcen- und Theme-Speichern lesen weiterhin nur einmal. |
+| M5 Bild ohne Cache-Zeile | **Behoben** im Produkt-Editor. Bei Bildmanager, SKU-Generator und Vorlagen bleibt ein Rest. |
+| M6 Bulk löscht nur Sprachen mit Spiegel | **Behoben.** Gelöscht wird jetzt in allen Fremdsprachen, mit Echo und Auswertung der Fehler. |
+| M7 Deckel 25 Gruppen | **Unverändert.** Das ist bewusst so, die Meldung bleibt. |
+| M8 „Übernehmen & übersetzen“ | **Weitgehend behoben.** Die übrigen Sprachen und Markt-Overrides werden bereinigt, aber nur, wenn der neue Alt-Text bei Shopify bestätigt ist. Reste stehen in KNOWN_ISSUES. |
+| M9 Bulk-Invalidierung hing am Cache | **Behoben.** |
+| L1 Vorlagen-Fehler mitten in der Schleife | **Behoben.** |
+| L2 Bibliotheks-Erkennung uneinheitlich | **Behoben, mit umgekehrter Regel.** Jede Verwendung ausser „product“ gilt als Bibliothek. Der Owner muss das bestätigen. |
+| L3 Bild unter mehreren Produkten | **Behoben.** |
+| L4 Echo fehlt beim Bildmanager-Speichern | **Behoben.** |
+| L5 Markt-Overrides | **Verbessert.** Sie werden nur gelöscht, wo Shopify sie als veraltet meldet, und nie in einem Markt, dessen Lesung fehlschlug. |
+| F-A Hintergrund-Sync verbraucht die Beweise | **Behoben.** Bewiesene Änderungen werden gehalten. Der Sweep verteilt Wiederholungen nur in der Reihenfolge und versteckt keine. |
+| §4 Stufe 1: externe Produktbild-Alts über `products/update` | **Umgesetzt (M-a nicht gemessen).** Es gibt eine Basislinie pro Bild. Die Funktion füllt nur leere Sprachen und frischt nur auf, was Shopify als veraltet meldet. Sie löscht nie. Es gelten Bremse und Tageslimit, unmittelbar vor dem Schreiben wird noch einmal geprüft. |
+| §4 Stufe 2: Drift-Sweep `MEDIA_IMAGE` | **Umgesetzt.** Er läuft nachts über alle Bilder. Der Cursor wird über mehrere Nächte fortgesetzt. Pro Nacht gilt ein Deckel aus dem Tageslimit, sonst 40 Einheiten. |
+| §5.5 / Paket 7.1 Optionen, Optionswerte, Metafelder | **Umgesetzt** über `products/update`, nach demselben Muster und mit `neverPurge`. |
+| Paket 7.2 Featured-Alt von aussen | **Umgesetzt.** Kollektionen laufen über den Webhook, Artikel nur beim Neuladen. |
+| Paket 7.3 Metaobjekte | **Umgesetzt im Sweep.** Der Webhook `metaobjects/update` ist nicht eingetragen, das entscheidet der Owner. |
+| Paket 7.4 Menüs, Theme | **Umgesetzt im Sweep.** Nur das Haupttheme wird geprüft. Bild-Einstellungen bleiben unberührt. Pro Übergabe gilt eine Obergrenze von 60 Keys. |
+| Paket 7.5 Filter, Shop | **Umgesetzt.** Der Shopname wird nie angefasst. Abschaltbar über `TRANSLATION_DRIFT_VALUE_SURFACES_DISABLED`. |
+| Paket 7.6 `translatable_content/update` | **Nicht abonniert.** Ein Live-Schema-Test (`SHOPIFY_SCHEMA_CHECK=1`) meldet, sobald es das Thema gibt. Der Schema-Proxy war aus der Sandbox nicht erreichbar. |
+| Messung M-a / M-b | **Gebaut, nicht ausgeführt.** Settings → Probes → Translation, Karte „Alt write: webhook and translatable-resource timing“ (nur im Dev-Build). |
