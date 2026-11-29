@@ -514,6 +514,12 @@ export async function action({ request }: ActionFunctionArgs) {
     const { runImageStampProbeRoute } = await import("../services/localized-media/image-stamp-probe.server");
     return runImageStampProbeRoute({ admin, formData, shop: session.shop });
   }
+  // `kind=altTiming`: M-a/M-b, does an alt write fire products/update and how
+  // fast does translatableResource follow it?
+  if (formData?.get("kind") === "altTiming") {
+    const { runAltTimingProbeRoute } = await import("../services/localized-media/alt-timing-probe.server");
+    return runAltTimingProbeRoute({ admin, formData, shop: session.shop });
+  }
   const wantsWriteTest = formData?.get("writeTest") === "true";
 
   logger.info("[TRANSLATION-PROBE] Starting", { context: "TranslationProbe", shop: session.shop, writeTest: wantsWriteTest });
