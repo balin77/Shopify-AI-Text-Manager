@@ -2484,8 +2484,6 @@ export const de = {
         "Der KI-Schlüssel, mit dem dieser Auftrag eingereicht wurde, ist nicht mehr hinterlegt, deshalb konnte das Ergebnis nicht abgeholt werden. Hinterlegen Sie den Schlüssel erneut und starten Sie den Lauf noch einmal.",
       translationsNoneUsable:
         "Die automatische Neuübersetzung hat keine verwendbare Übersetzung geliefert.",
-      translationsRunNotStarted:
-        "Die automatische Übersetzung konnte nicht starten. {count} veraltete Übersetzung(en) wurden entfernt, damit kein veralteter Text im Shop stehen bleibt. Übersetze erneut, um sie wieder zu füllen.",
       managedAiBudgetExceeded:
         "Das in deinem Plan enthaltene KI-Volumen ist für diesen Zeitraum aufgebraucht. Es wurde nichts geändert — deine Übersetzungen sind unverändert geblieben.",
       managedAiTasterExhausted:

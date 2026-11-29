@@ -2481,8 +2481,6 @@ export const en: Translation = {
       aiKeyMissing:
         "The AI key this job was submitted with is no longer stored, so the result could not be collected. Add the key again and start the run again.",
       translationsNoneUsable: "The automatic re-translation produced no usable translation.",
-      translationsRunNotStarted:
-        "The automatic translation could not start. {count} outdated translation(s) were removed so that no outdated text stays on the storefront; translate again to refill them.",
       managedAiBudgetExceeded:
         "The AI volume included in your plan is used up for this period. Nothing was changed — your translations were left as they are.",
       managedAiTasterExhausted:

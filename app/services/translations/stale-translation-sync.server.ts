@@ -46,6 +46,7 @@
 
 import { backgroundAdmin } from "~/utils/offline-admin.server";
 import { randomUUID } from "node:crypto";
+import { featuredAltLockId, mediaAltLockId, altTextSyncShieldId } from "./translation-locks.shared";
 import { logger } from "../../utils/logger.server";
 import {
   markTranslationSaved,
@@ -2904,30 +2905,33 @@ export async function managedRepairRefusal(
  * Never throws.
  */
 async function deferManagedRefusal(
-  target: Pick<RepairTarget, "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror">,
+  target: Pick<
+    RepairTarget,
+    "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
   entries: readonly StaleTranslation[],
   refusal: string,
   reason: "limit" | "failed" = "failed",
   dbClient?: typeof import("../../db.server").db | null,
 ): Promise<void> {
-  const pairs = entries
-    .filter((entry) => entry.key !== "handle")
-    .map((entry) => ({ key: entry.key, locale: entry.locale }));
-  if (pairs.length === 0 || !retryableTarget(target, entries)) return;
-  await enqueueTranslationRetry(
-    {
-      shop: target.shop,
-      resourceId: target.resourceId,
-      resourceType: target.resourceType,
-      contentKind: target.contentKind,
-      ...(target.resourceTitle ? { resourceTitle: target.resourceTitle } : {}),
-      pairs,
-      reason,
-      error: managedRefusalRetryError(refusal),
-      preserveAttempts: true,
-    },
-    dbClient,
-  );
+  for (const scope of retryScopesOf(target, entries.filter((entry) => entry.key !== "handle"))) {
+    const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+    if (pairs.length === 0) continue;
+    await enqueueTranslationRetry(
+      {
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(scope.resourceTitle ? { resourceTitle: scope.resourceTitle } : {}),
+        pairs,
+        reason,
+        error: managedRefusalRetryError(refusal),
+        preserveAttempts: true,
+      },
+      dbClient,
+    );
+  }
 }
 
 /**
@@ -3307,6 +3311,11 @@ async function repairStaleTranslations(
           taskId!,
           handleContexts,
         );
+        // Asked ONCE, right after the run, BEFORE this run marks its own
+        // registrations below: the mark is a claim like a merchant's, and a run
+        // that delivered part of its entries read its own mark as "the merchant
+        // wrote since" and dropped the rest from the retry list.
+        const superseded = supersededByMerchant();
         // Entries the AI path could not deliver still have to lose their
         // stale translation — a failed automation must never leave the old
         // text on the storefront. UNLESS the merchant edited this resource's
@@ -3318,7 +3327,7 @@ async function repairStaleTranslations(
           mayPurge &&
           !outcome.startFailed &&
           outcome.failed.length > 0 &&
-          !supersededByMerchant()
+          !superseded
         ) {
           await purgeStaleEntries(runGateway, target, mirror, outcome.failed);
         }
@@ -3338,7 +3347,7 @@ async function repairStaleTranslations(
               postponed: true,
               error: managedRefusalRetryError(outcome.managedRefusal),
             });
-          } else if (!supersededByMerchant()) {
+          } else if (!superseded) {
             await deferManagedRefusal(target, retranslate, outcome.managedRefusal);
           }
           return;
@@ -3349,28 +3358,9 @@ async function repairStaleTranslations(
         await recordUndelivered(
           target,
           retranslate,
-          supersededByMerchant() ? [] : outcome.startFailed ? retranslate : outcome.failed,
+          superseded ? [] : outcome.startFailed ? retranslate : outcome.failed,
           outcome.startFailed ? "could_not_start" : outcome.failed.length > 0 ? "not_delivered" : undefined,
         );
-        // A target the retry list cannot rebuild (alt texts, sub-resources,
-        // metaobject fields, theme keys, menus: own mirror / value prompt) has
-        // no second chance, so a run that never started must not leave the
-        // stale translation live - see `removeWhereRunCouldNotStart`.
-        if (
-          outcome.startFailed &&
-          mayPurge &&
-          !retryableTarget(target, retranslate) &&
-          !supersededByMerchant()
-        ) {
-          const removedAfterStartFailure = await removeWhereRunCouldNotStart(
-            runGateway,
-            target,
-            mirror,
-            retranslate,
-            taskId!,
-          );
-          if (removedAfterStartFailure > 0) markTranslationSaved(lockId);
-        }
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
           context: "StaleTranslations",
@@ -3379,16 +3369,6 @@ async function repairStaleTranslations(
           error: error instanceof Error ? error.message : String(error),
         });
         await recordUndelivered(target, retranslate, retranslate, "run_failed");
-        if (mayPurge && !retryableTarget(target, retranslate) && !supersededByMerchant()) {
-          const removedAfterThrow = await removeWhereRunCouldNotStart(
-            runGateway,
-            target,
-            mirror,
-            retranslate,
-            taskId!,
-          );
-          if (removedAfterThrow > 0) markTranslationSaved(lockId);
-        }
       }
     };
 
@@ -3434,7 +3414,8 @@ async function repairStaleTranslations(
 /**
  * Is this repair one the retry list can reproduce on its own? The resource's
  * OWN translatable fields on a content type — no private mirror, no value
- * prompt, no entries on other resources. Everything else keeps its previous
+ * prompt, no entries on other resources. The ALT-TEXT surfaces are the other
+ * reproducible shape (`altRetryKind`); everything else keeps its previous
  * behaviour on failure (see translation-retry.server.ts).
  */
 function retryableTarget(
@@ -3449,80 +3430,93 @@ function retryableTarget(
   );
 }
 
+/** The suffix of a featured-alt retry row's id (same spelling as the lock). */
+const FEATURED_ALT_SUFFIX = "#featuredAlt";
+
 /**
- * H2 (AUTO_TRANSLATION_GAPS): a run for a target the retry list CANNOT rebuild
- * (a product/featured/library alt text, an option, metafield, metaobject
- * field, theme key or menu title; each needs its own mirror and value prompt)
- * that never started (setup threw: no usable AI key, a DB error on the Task
- * row) or threw as a whole used to leave the OLD translation live for good:
- * these surfaces have no webhook and no sweep, and nothing was on any list.
- *
- * Variant B was chosen over teaching the retry list the alt targets: a retry
- * row addresses ONE resource with (key, locale) pairs, while an alt run spans
- * several MediaImage GIDs under a product, three different mirrors and an
- * `expectedValue` per medium, so a faithful rebuild needs a pair-format or
- * schema change and a second copy of every caller's target construction.
- * Instead the run falls back to what `failed` entries already get when the AI
- * runs but cannot deliver: the echo-verified removal, so no text that no
- * longer exists stays on the storefront. The caller asks `mayPurge` and the
- * merchant-save claim first. NEVER reached for a managed-AI refusal (that
- * returns before and deletes nothing), and handles on content surfaces are
- * left standing. A FILL (`filled`) has nothing to remove and stays empty until
- * the text moves again - said on the Task row, never silent.
- *
- * Residual, stated: `startFailed` cannot tell "no key" from a database blink;
- * on the latter the removal is confirmed on Shopify and the local mirror row
- * may stay until the next sync corrects it.
- *
- * Returns the number of removed pairs; never throws.
+ * Which ALT-TEXT surface a repair is, when it is one the retry list rebuilds:
+ *  - "featured": a collection's/article's featured-image alt (its lock is
+ *    `featuredAltLockId(parent)` — the one fingerprint the bulk editor and the
+ *    others share);
+ *  - "media": a product medium (target = the product, entries on MediaImage
+ *    GIDs under key `alt`) or a library file (target = the MediaImage itself).
+ * Anything else is null.
  */
-async function removeWhereRunCouldNotStart(
-  gateway: ShopifyApiGateway,
-  target: RepairTarget,
-  mirror: TranslationMirror,
+function altRetryKind(
+  target: Pick<RepairTarget, "resourceId" | "resourceType" | "translateAs" | "mirror" | "lockId">,
   entries: readonly StaleTranslation[],
-  taskId: string,
-): Promise<number> {
-  let removed = 0;
-  try {
-    const removable = entries.filter((entry) => target.translateAs || entry.key !== "handle");
-    if (removable.length > 0) removed = await purgeStaleEntries(gateway, target, mirror, removable);
-  } catch (error: unknown) {
-    logger.warn("[StaleTranslations] Removal after a run that could not start failed", {
-      context: "StaleTranslations",
-      shop: target.shop,
-      resourceId: target.resourceId,
-      error: error instanceof Error ? error.message : String(error),
-    });
+): "featured" | "media" | null {
+  if (!target.translateAs || !target.mirror || entries.length === 0) return null;
+  if (!entries.every((entry) => entry.key === "alt")) return null;
+  if (
+    (target.resourceType === "Collection" || target.resourceType === "Article") &&
+    target.lockId === featuredAltLockId(target.resourceId)
+  ) {
+    return "featured";
   }
-  // Visible on the Tasks tab, under the id the page's watcher may already hold.
-  try {
-    const { db } = await import("../../db.server");
-    const { getTaskExpirationDate } = await import("../../config/constants");
-    const error = `translations_run_not_started:${removed}`;
-    await db.task.upsert({
-      where: { id: taskId },
-      create: {
-        id: taskId,
-        shop: target.shop,
-        type: "translation",
-        status: "completed_with_errors",
-        resourceType: target.taskResourceType ?? target.contentKind,
+  if (target.resourceType === "MediaImage") return "media";
+  if (target.resourceType === "Product" && entries.every((entry) => entry.resourceType === "MediaImage" && !!entry.resourceId)) {
+    return "media";
+  }
+  return null;
+}
+
+interface RetryScope {
+  /** The retry row's id (one row per Shopify resource). */
+  resourceId: string;
+  resourceType: string;
+  contentKind: RepairTarget["contentKind"];
+  resourceTitle?: string;
+  entries: StaleTranslation[];
+}
+
+/** The retry rows a repair's entries belong on — [] where it cannot be retried. */
+function retryScopesOf(
+  target: Pick<
+    RepairTarget,
+    "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+): RetryScope[] {
+  const alt = altRetryKind(target, entries);
+  // An alt row is listed in the settings card by its owner's name plus "(alt)":
+  // several rows of one product (one per medium) must not read as duplicates.
+  const withTitle = (scope: RetryScope): RetryScope => {
+    const base = target.resourceTitle || (alt ? target.resourceId : "");
+    if (!base) return scope;
+    return { ...scope, resourceTitle: alt ? `${base} (alt)` : base };
+  };
+  if (alt === "featured") {
+    return [
+      withTitle({
+        resourceId: `${target.resourceId}${FEATURED_ALT_SUFFIX}`,
+        resourceType: target.resourceType,
+        contentKind: target.contentKind,
+        entries: [...entries],
+      }),
+    ];
+  }
+  if (alt === "media") {
+    const byMedia = new Map<string, StaleTranslation[]>();
+    for (const entry of entries) {
+      const id = entry.resourceId ?? target.resourceId;
+      byMedia.set(id, [...(byMedia.get(id) ?? []), entry]);
+    }
+    return [...byMedia].map(([resourceId, list]) =>
+      withTitle({ resourceId, resourceType: "MediaImage", contentKind: "product", entries: list }),
+    );
+  }
+  if (retryableTarget(target, entries)) {
+    return [
+      withTitle({
         resourceId: target.resourceId,
-        resourceTitle: target.resourceTitle || target.resourceId,
-        fieldType: "autoTranslateExternalChange",
-        progress: 100,
-        total: entries.length,
-        error,
-        completedAt: new Date(),
-        expiresAt: getTaskExpirationDate(),
-      },
-      update: { status: "completed_with_errors", error, completedAt: new Date() },
-    });
-  } catch {
-    // Bookkeeping only.
+        resourceType: target.resourceType,
+        contentKind: target.contentKind,
+        entries: [...entries],
+      }),
+    ];
   }
-  return removed;
+  return [];
 }
 
 /**
@@ -3551,26 +3545,31 @@ async function recordUndelivered(
       });
       return;
     }
-    if (!retryableTarget(target, handed)) return;
-    // What this run DID deliver is owed nothing any more — including on a row
-    // an earlier failure left behind (an exhausted one included).
-    const undeliveredIds = new Set(pairs.map((pair) => `${pair.locale}\u0000${pair.key}`));
-    await removeDeliveredRetryPairs(
-      target.shop,
-      target.resourceId,
-      handedPairs.filter((pair) => !undeliveredIds.has(`${pair.locale}\u0000${pair.key}`)),
+    const undeliveredByScope = new Map(
+      retryScopesOf(target, undelivered).map((scope) => [scope.resourceId, scope] as const),
     );
-    if (pairs.length === 0) return;
-    await enqueueTranslationRetry({
-      shop: target.shop,
-      resourceId: target.resourceId,
-      resourceType: target.resourceType,
-      contentKind: target.contentKind,
-      ...(target.resourceTitle ? { resourceTitle: target.resourceTitle } : {}),
-      pairs,
-      reason: "failed",
-      ...(error ? { error } : {}),
-    });
+    for (const scope of retryScopesOf(target, handed)) {
+      // What this run DID deliver is owed nothing any more — including on a row
+      // an earlier failure left behind (an exhausted one included).
+      const here = toPairs(undeliveredByScope.get(scope.resourceId)?.entries ?? []);
+      const undeliveredIds = new Set(here.map((pair) => `${pair.locale}\u0000${pair.key}`));
+      await removeDeliveredRetryPairs(
+        target.shop,
+        scope.resourceId,
+        toPairs(scope.entries).filter((pair) => !undeliveredIds.has(`${pair.locale}\u0000${pair.key}`)),
+      );
+      if (here.length === 0) continue;
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(scope.resourceTitle ? { resourceTitle: scope.resourceTitle } : {}),
+        pairs: here,
+        reason: "failed",
+        ...(error ? { error } : {}),
+      });
+    }
   } catch (err: unknown) {
     logger.warn("[StaleTranslations] Could not record undelivered translations", {
       context: "StaleTranslations",
@@ -3639,17 +3638,39 @@ export async function retryAutoTranslation(params: {
     });
     return "postponed" as const;
   };
-  if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${resourceId}`)) return postpone();
-  if (isTranslationRecentlySaved(resourceId)) return postpone();
+  // An ALT-TEXT row (a product/library medium, a featured image) is rebuilt
+  // from its id: which resource the run is KEYED and LOCKED under is the
+  // owner's (the product, the parent), never the row's own id.
+  const altRow = params.resourceId.endsWith(FEATURED_ALT_SUFFIX) || params.resourceType === "MediaImage";
+  const alt = altRow ? await resolveAltRetryTarget(params) : null;
+  if (altRow && !alt) {
+    // The medium / image / parent is gone: nothing is owed to something that
+    // no longer exists.
+    await settleTranslationRetry(retryId, { handed: params.pairs, remaining: [] });
+    return "settled";
+  }
+  const flightId = alt?.target.resourceId ?? resourceId;
+  const savedKey = alt?.target.lockId ?? flightId;
+  if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${flightId}`)) return postpone();
+  if (isTranslationRecentlySaved(savedKey)) return postpone();
 
   const policy = await loadTranslationChangePolicy(shop);
   if (!policy.autoTranslateExternalChanges) return postpone();
+  if (alt) {
+    // The source language of the value prompt: the shop's primary locale. An
+    // unreadable list is a failed attempt (thrown), never a guess.
+    const { fetchShopLocales } = await import("../sync-utils");
+    const gw = gatewayFor(params.client, shop);
+    const primary = (await fetchShopLocales(gw.graphql.bind(gw))).find((l) => l.primary)?.locale;
+    if (!primary) throw new Error("primary locale not readable");
+    alt.target.translateAs = { kind: "values", context: "image alt texts", sourceLocale: primary };
+  }
 
   const locales = [...new Set(params.pairs.map((pair) => pair.locale))];
   const gateway = gatewayFor(params.client, shop);
   const variableDefs = locales.map((_, i) => `$loc${i}: String!`).join(", ");
   const selections = locales.map((_, i) => `l${i}: translations(locale: $loc${i}) { key value }`).join("\n");
-  const variables: Record<string, unknown> = { id: resourceId };
+  const variables: Record<string, unknown> = { id: alt?.readId ?? resourceId };
   locales.forEach((locale, i) => {
     variables[`loc${i}`] = locale;
   });
@@ -3705,7 +3726,12 @@ export async function retryAutoTranslation(params: {
       filled: true,
       baselineFill: true,
     };
-    if (classifyStaleTranslation(entry, true) !== "retranslate") continue;
+    if (alt) {
+      // The value surface addresses the MediaImage / image GID the text lives on.
+      entry.resourceId = alt.readId;
+      entry.resourceType = "MediaImage";
+    }
+    if (classifyStaleTranslation(entry, true, { anyKey: !!alt }) !== "retranslate") continue;
     entries.push(entry);
   }
   if (entries.length === 0) {
@@ -3743,7 +3769,8 @@ export async function retryAutoTranslation(params: {
   // The retry list owns this move from here: advance the held baseline for the
   // keys it retries, or the next change event proves the move again beside it.
   const retriedKeys = new Set(entries.map((entry) => entry.key));
-  const previousBaseline = await loadPrimaryDigestBaseline(shop, resourceId);
+  // Alt rows have no primary baseline (no detection ever reads one for them).
+  const previousBaseline = alt ? null : await loadPrimaryDigestBaseline(shop, resourceId);
   if (previousBaseline !== null) {
     await persistPrimaryDigestBaseline(
       shop,
@@ -3754,8 +3781,20 @@ export async function retryAutoTranslation(params: {
     );
   }
 
+  if (alt) {
+    // The alt repairs mark the product sync's shield; so does their retry.
+    if (alt.syncShieldId) markTranslationSaved(alt.syncShieldId);
+  }
   const result = await repairStaleTranslations(
-    await withHandleResolver(
+    alt
+      ? {
+          ...alt.target,
+          client: params.client,
+          shop,
+          retryId,
+          retryHanded: params.pairs,
+        }
+      : await withHandleResolver(
       {
         client: params.client,
         shop,
@@ -3782,6 +3821,92 @@ export async function retryAutoTranslation(params: {
     return "settled";
   }
   return "started";
+}
+
+interface AltRetryResolved {
+  /** The repair target (without client / shop / retry fields and the prompt). */
+  target: Omit<RepairTarget, "client" | "shop"> & { translateAs?: RepairTarget["translateAs"] };
+  /** The Shopify resource the alt text lives on (MediaImage / CollectionImage / ArticleImage). */
+  readId: string;
+  syncShieldId?: string;
+}
+
+/**
+ * Rebuild the repair target of an ALT-TEXT retry row from its id — the same
+ * target the original callers build (product-alt-repair.server.ts for a product
+ * medium, the bulk editor's library group, the featured-alt group), minus the
+ * parts a retry never has (market keys, `expectedValue`: the primary alt is
+ * read fresh from Shopify right after).
+ *
+ *  - A MediaImage with a ProductImage row in the shop => the product mirror,
+ *    resolved fresh from (product, media), under `mediaAltLockId`.
+ *  - A MediaImage with no such row but a library cache row => the library
+ *    mirror (`ContentTranslation("MediaImage")`), the medium its own lock.
+ *  - `<parent>#featuredAlt` => the featured mirror, `featuredAltLockId`, the
+ *    image GID read off the parent (never derivable from it).
+ * Returns null when the thing is gone (the row is then owed nothing). Throws
+ * when Shopify or the database cannot answer — the caller counts a failed
+ * attempt.
+ */
+async function resolveAltRetryTarget(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  resourceId: string;
+  resourceType: string;
+  contentKind: RepairTarget["contentKind"];
+  resourceTitle?: string;
+}): Promise<AltRetryResolved | null> {
+  const { shop } = params;
+  const { db } = await import("../../db.server");
+  if (params.resourceId.endsWith(FEATURED_ALT_SUFFIX)) {
+    const parentId = params.resourceId.slice(0, -FEATURED_ALT_SUFFIX.length);
+    if (params.resourceType !== "Collection" && params.resourceType !== "Article") return null;
+    const { fetchFeaturedImageGid } = await import("./featured-image-id.server");
+    const imageId = await fetchFeaturedImageGid(params.client as never, parentId, params.resourceType);
+    if (!imageId) return null;
+    return {
+      readId: imageId,
+      target: {
+        resourceId: parentId,
+        resourceType: params.resourceType,
+        contentKind: params.contentKind,
+        lockId: featuredAltLockId(parentId),
+        mirror: featuredImageAltMirror(shop, parentId, params.resourceType),
+        ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
+      },
+    };
+  }
+  const mediaId = params.resourceId;
+  const image = await db.productImage.findFirst({
+    where: { mediaId, product: { shop } },
+    select: { productId: true, product: { select: { title: true } } },
+  });
+  if (image) {
+    return {
+      readId: mediaId,
+      syncShieldId: altTextSyncShieldId(image.productId),
+      target: {
+        resourceId: image.productId,
+        resourceType: "Product",
+        contentKind: "product",
+        resourceTitle: params.resourceTitle || image.product?.title || image.productId,
+        lockId: mediaAltLockId(image.productId, mediaId),
+        mirror: productImageAltMirror(shop, image.productId),
+      },
+    };
+  }
+  const library = await db.mediaLibraryImage.findFirst({ where: { id: mediaId, shop }, select: { id: true } });
+  if (!library) return null;
+  return {
+    readId: mediaId,
+    target: {
+      resourceId: mediaId,
+      resourceType: "MediaImage",
+      contentKind: "product",
+      ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
+      mirror: contentTranslationMirror(shop),
+    },
+  };
 }
 
 // ─── Purge ────────────────────────────────────────────────────────────────
