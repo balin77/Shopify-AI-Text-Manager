@@ -344,6 +344,10 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
     // product's field cache for 30 s. The run watches each sub-resource GID it
     // writes, and the options & metafields card marks those on every save.
     lockId: subResourceExternalRunLockId(productId),
+    // A PRIMARY save of the card (it purges or repairs and marks the sync shield,
+    // not the GIDs) must supersede this run too: the shield is watched by no
+    // other repair, so asking for it here aborts nothing else.
+    entryLockOf: () => subResourceSyncShieldId(productId),
     // The default mirror: ContentTranslation rows on each sub-resource's own GID.
     translateAs: { kind: "values" as const, context: "product options and metafield values", sourceLocale: params.primaryLocale },
     recheckBeforeWrite: true,

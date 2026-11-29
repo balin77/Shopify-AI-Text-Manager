@@ -215,6 +215,11 @@ describe("a moved digest", () => {
     expect(repairs[0].scope.keysByResource.get(OPT)).toEqual(new Set(["name"]));
   });
 
+  it("the run also watches the card's sync shield, so a primary card save supersedes it", async () => {
+    await reconcileExternalSubResourceChanges(params());
+    expect(repairs[0].target.entryLockOf(OPT)).toBe(subResourceSyncShieldId(PRODUCT));
+  });
+
   it("refreshes an EXISTING translation only when Shopify flags it outdated", async () => {
     states.byLocale = { en: { [OPT]: { value: "Old", outdated: true } } };
     await reconcileExternalSubResourceChanges(
