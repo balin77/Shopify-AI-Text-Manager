@@ -89,6 +89,7 @@ import {
 } from "./translation-retry.server";
 import {
   claimBaselineDigests,
+  rollbackBaselineClaim as rollbackBaselineDigests,
   advanceMediaAltBaselines,
   loadMediaAltBaselines,
   seedMediaAltBaselines,
@@ -137,22 +138,9 @@ export async function rollbackBaselineClaim(params: {
   claimed: Readonly<Record<string, string>>;
   db?: typeof import("../../db.server").db | null;
 }): Promise<boolean> {
-  try {
-    const db = params.db ?? (await import("../../db.server")).db;
-    const { count } = await db.primaryDigestBaseline.updateMany({
-      where: { shop: params.shop, resourceId: params.baselineId, digests: { equals: params.claimed } },
-      data: { digests: params.previous },
-    });
-    return count === 1;
-  } catch (error: unknown) {
-    logger.warn("[StaleTranslations] Could not hand the baseline claim back", {
-      context: "StaleTranslations",
-      shop: params.shop,
-      resourceId: params.baselineId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
-  }
+  // ONE implementation of the compare-and-swap: the leaf module's (shared with
+  // the alt baselines); this is only the object-shaped spelling of it.
+  return rollbackBaselineDigests(params.shop, params.baselineId, params.claimed, params.previous, params.db);
 }
 
 export interface RepairTarget {
