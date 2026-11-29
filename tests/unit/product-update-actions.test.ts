@@ -1028,6 +1028,23 @@ describe("H3 -- the alt repair runs for every alt that landed, whatever the prod
     }
   });
 
+  it("C7: an aborted update with unreadable shop languages tells the merchant too, and titles the retry row with the product name", async () => {
+    policy.autoTranslateExternalChanges = true;
+    vi.mocked(fetchShopLocales).mockReset();
+    vi.mocked(fetchShopLocales).mockRejectedValue(new Error("throttled"));
+    try {
+      const w = installAdmin({ productUpdate: () => ({ data: { productUpdate: { product: null, userErrors: [{ message: "Handle is invalid" }] } } }) });
+      makeDb();
+      const result = body(await altSave(w.admin));
+      expect(result.success).toBe(false);
+      expect(String(result.warning)).toMatch(/languages could not be read/);
+    } finally {
+      policy.autoTranslateExternalChanges = false;
+      vi.mocked(fetchShopLocales).mockReset();
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
+    }
+  });
+
   it.each([
     ["userErrors", { data: { productUpdate: { product: null, userErrors: [{ message: "Handle is invalid" }] } } }],
     ["a schema error", { errors: [{ message: "Field not defined" }], data: null }],

@@ -405,7 +405,7 @@ export const guideEs: GuideCopy = {
         },
         {
           heading: "Tus dos opciones",
-          paragraphs: ["La eliminación abarca todos los idiomas de su tienda (también los aún no publicados) y funciona igual en el editor masivo, incluso para traducciones creadas directamente en Shopify o con otra app. En un texto alternativo que aplique con «Aceptar y traducir», los idiomas que no se volvieron a traducir y las anulaciones por mercado se limpian según el mismo ajuste.", "En Ajustes → Instrucciones de IA → Traducciones:"],
+          paragraphs: ["La eliminación abarca todos los idiomas de tu tienda (también los aún no publicados) y funciona igual en el editor masivo, incluso para traducciones que creaste directamente en Shopify o con otra app. En un texto alternativo que apliques con «Aceptar y traducir», los idiomas que no se volvieron a traducir y las anulaciones por mercado se limpian según el mismo ajuste.", "En Ajustes → Instrucciones de IA → Traducciones:"],
           list: [
             "Borrar traducciones al cambiar (por defecto: activado) — se elimina la traducción desactualizada. La tienda muestra entonces el texto original en ese idioma hasta que vuelvas a traducir.",
             "Retraducir automáticamente (plan Max) — la IA traduce el texto nuevo a todos los idiomas publicados, incluso a los que nunca tuvieron ese campo. Esta opción sustituye al borrado.",
@@ -414,7 +414,7 @@ export const guideEs: GuideCopy = {
         {
           heading: "También con cambios fuera de la app",
           paragraphs: [
-            "Si editas textos en el panel de Shopify, con otra app o mediante una importación, la app lo detecta: en productos y colecciones al instante mediante las notificaciones de Shopify; en páginas, artículos, blogs, políticas, entradas de metaobjetos, menús de navegación, textos del tema, filtros de la tienda y los metatextos de tu tienda mediante una comprobación diaria. Las traducciones se tratan entonces según tu ajuste. La comprobación diaria deja aparte lo que no debe reescribirse automáticamente: las imágenes y los vídeos que elegiste por idioma en el tema, los enlaces, los textos de sistema de Shopify y el nombre de tu tienda. La primera comprobación solo anota los textos actuales y no traduce nada; los cambios se detectan a partir de la segunda comprobación.",
+            "Si editas textos en el panel de Shopify, con otra app o mediante una importación, la app lo detecta: en productos y colecciones al instante mediante las notificaciones de Shopify; en páginas, artículos, blogs, políticas y entradas de metaobjetos mediante una comprobación diaria. Para los menús de navegación, los textos del tema, los filtros de la tienda y los metatextos de tu tienda, la comprobación diaria es nueva y aún no está probada en todas las tiendas; tras un cambio en el panel de Shopify, comprueba por si acaso que las traducciones se hayan actualizado. Las traducciones se tratan entonces según tu ajuste. La comprobación diaria deja aparte lo que no debe reescribirse automáticamente: las imágenes y los vídeos que elegiste por idioma en el tema, los enlaces, los textos de sistema de Shopify y el nombre de tu tienda. La primera comprobación solo anota los textos actuales y no traduce nada; los cambios se detectan a partir de la segunda comprobación.",
             "El texto alternativo de la imagen de una colección se detecta igual: si lo cambias en el panel de Shopify y la traducción automática está activada, la app lo traduce a los idiomas en los que aún falta y actualiza las traducciones que Shopify marca como desactualizadas. En la imagen de un artículo ocurre en cuanto vuelves a cargar el artículo en la app. La primera comprobación solo anota el estado actual y todavía no traduce nada; un texto alternativo que vacías en el panel de Shopify no se detecta.",
             "Las traducciones automáticas se ejecutan como tarea en segundo plano. Si mientras tanto guardas tú una traducción, prevalece tu versión.",
           ],
@@ -744,7 +744,7 @@ export const guideEs: GuideCopy = {
           paragraphs: [
             "Para que los visitantes vean las galerías por variante, activa el app embed «Galería de variantes» en el editor de temas. Adopta los ajustes de la galería de tu tema. Si aparecen dos galerías superpuestas, introduce en el embed el selector CSS de la galería de tu tema.",
             "En otro idioma, la galería por variante de la tienda prefiere el texto alternativo traducido de las imágenes propias del producto cuando está disponible; si no, el texto alternativo se queda como estaba. Para la imagen principal de una variante se usa, si es posible, su propio texto alternativo; si no, el título de la variante. Las imágenes que solo están en tu biblioteca de archivos siguen mostrando el texto alternativo de tu idioma principal.",
-            "El orden de las imágenes en la tienda sigue tu disposición en el gestor de imágenes; los enlaces y los modelos 3D aparecen en su posición entre las imágenes.",
+            "El orden de las imágenes en la tienda debería seguir tu disposición en el gestor de imágenes; los enlaces y los modelos 3D deberían aparecer en su posición entre las imágenes. Depende también de tu tema, así que echa un vistazo a tu tienda tras un cambio.",
           ],
         },
       ],

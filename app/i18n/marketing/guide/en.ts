@@ -414,7 +414,7 @@ export const guideEn: GuideCopy = {
         {
           heading: "Changes outside the app, too",
           paragraphs: [
-            "If you edit text in the Shopify admin, with another app or through an import, the app notices: for products and collections immediately through Shopify's notifications, for pages, articles, blogs, policies, metaobject entries, navigation menus, theme texts, storefront filters and your shop's meta texts through a daily check. The translations are then handled according to your setting. The daily check stays away from what must not be rewritten automatically: pictures and videos you chose per language in the theme, links, Shopify's own system texts, and your shop name. The very first check only notes the current texts and translates nothing; changes are picked up from the second check on.",
+            "If you edit text in the Shopify admin, with another app or through an import, the app notices: for products and collections immediately through Shopify's notifications, for pages, articles, blogs, policies and metaobject entries through a daily check. For navigation menus, theme texts, storefront filters and your shop's meta texts the daily check is new and not yet proven in every shop; after a change in the Shopify admin, check to be safe that the translations followed. The translations are then handled according to your setting. The daily check stays away from what must not be rewritten automatically: pictures and videos you chose per language in the theme, links, Shopify's own system texts, and your shop name. The very first check only notes the current texts and translates nothing; changes are picked up from the second check on.",
             "The alt text of a collection image is recognised the same way: if you change it in the Shopify admin and automatic translation is on, the app translates it into the languages where it is still missing and refreshes translations that Shopify reports as outdated. For an article image this happens as soon as you reload the article in the app. The first check only notes the current state and translates nothing yet; an alt text that you clear in the Shopify admin is not recognised.",
             "Automatic translations run as a background task. If you save a translation yourself in the meantime, your version wins.",
           ],
@@ -744,7 +744,7 @@ export const guideEn: GuideCopy = {
           paragraphs: [
             "For visitors to see the variant galleries, switch on the “Variant gallery” app embed in the theme editor. It adopts your theme gallery's settings. If two galleries appear on top of each other, enter your theme gallery's CSS selector in the embed.",
             "In another language, the variant gallery in the shop prefers the translated alt text from the product's own images where it is available; otherwise the alt text stays as it was. For a variant's main image its own alt text is used where possible, otherwise the variant title. Images that exist only in your file library still show the alt text of your main language.",
-            "The order of the images in the shop follows your arrangement in the image manager; links and 3D models appear at their position between the images.",
+            "The order of the images in the shop should follow your arrangement in the image manager; links and 3D models should appear at their position between the images. This also depends on your theme, so take a quick look at your shop after a change.",
           ],
         },
       ],

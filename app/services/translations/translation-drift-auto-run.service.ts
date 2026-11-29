@@ -96,6 +96,16 @@ export class TranslationDriftAutoRunService {
   private static instance: TranslationDriftAutoRunService;
   private intervalId: NodeJS.Timeout | null = null;
   private isRunning = false;
+  /** Overlap guard: a tick can outlast the interval (slow shops, a retry list). */
+  private ticking = false;
+  /**
+   * Shops whose BASELINE-ONLY night did not finish cleanly (a type failed). They
+   * stay unstamped so the next pass is baseline-only again, and this map keeps
+   * them out of the due query until their next window, so they neither run
+   * hourly nor starve the other shops of the per-tick cap. Process-local: a
+   * restart only brings the retry forward (a baseline-only pass starts no AI).
+   */
+  private baselineRetryAfter = new Map<string, number>();
 
   private constructor() {}
 
@@ -155,7 +165,16 @@ export class TranslationDriftAutoRunService {
   /** One sweep over the due shops. Public so tests can drive it directly. */
   async tick(now: Date = new Date()): Promise<TranslationDriftTickStats> {
     const stats: TranslationDriftTickStats = { candidates: 0, handed: 0, errored: 0, incomplete: 0, retried: 0 };
+    if (this.ticking) return stats;
+    this.ticking = true;
+    try {
+      return await this.runTick(now, stats);
+    } finally {
+      this.ticking = false;
+    }
+  }
 
+  private async runTick(now: Date, stats: TranslationDriftTickStats): Promise<TranslationDriftTickStats> {
     const shops = await this.findDueShops(now);
     stats.candidates = shops.length;
     if (shops.length === 0) return stats;
@@ -172,6 +191,7 @@ export class TranslationDriftAutoRunService {
       // other path stamps, including a failure — an unstamped shop wins the due
       // query forever and would be swept on every tick.
       let stampThisShop = true;
+      let preStamped = false;
       try {
         const admin = await createAdminClientFromShop(settings.shop);
         // CLAUDE.md's rule is "never gate on a failed lookup, and do not catch
@@ -216,6 +236,17 @@ export class TranslationDriftAutoRunService {
         const baselineOnly =
           !settings.lastTranslationScanAt ||
           now.getTime() - settings.lastTranslationScanAt.getTime() > STALE_SWEEP_AFTER_MS;
+        // Stamp BEFORE the sweep, so a sweep that crashes the process (or
+        // outlasts the tick) is not started again on every following tick. Not
+        // for a baseline-only shop: there a crash must leave the old stamp, or
+        // the next night would be a NORMAL sweep against baselines of a time
+        // nobody was watching (the replay this mode exists to prevent). The
+        // mode itself was decided from the stamp read above, so stamping now
+        // does not change it.
+        if (!baselineOnly) {
+          await this.stamp(settings.shop, now);
+          preStamped = true;
+        }
         const result = await scanTranslationDrift({
           gateway: new ShopifyApiGateway(admin as never, settings.shop),
           shop: settings.shop,
@@ -247,6 +278,15 @@ export class TranslationDriftAutoRunService {
             error: err instanceof Error ? err.message : String(err),
           });
         }
+        if (baselineOnly && result.failedTypes.length > 0) {
+          // The references were not all re-recorded: a normal sweep tomorrow
+          // would compare against old digests. Leave the stamp as it was (still
+          // stale, so the next pass is baseline-only again) and retry in a day.
+          stampThisShop = false;
+          this.baselineRetryAfter.set(settings.shop, now.getTime() + DUE_AFTER_MS);
+        } else {
+          this.baselineRetryAfter.delete(settings.shop);
+        }
         if (result.failedTypes.length > 0 || result.truncatedTypes.length > 0) {
           stats.incomplete++;
           logger.warn(`[TranslationDrift] Sweep incomplete for ${settings.shop}`, {
@@ -267,7 +307,7 @@ export class TranslationDriftAutoRunService {
           error: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        if (stampThisShop) await this.stamp(settings.shop, now);
+        if (stampThisShop && !preStamped) await this.stamp(settings.shop, now);
       }
     }
 
@@ -284,8 +324,13 @@ export class TranslationDriftAutoRunService {
    */
   private async findDueShops(now: Date) {
     const dueBefore = new Date(now.getTime() - DUE_AFTER_MS);
+    for (const [shop, until] of this.baselineRetryAfter) {
+      if (until <= now.getTime()) this.baselineRetryAfter.delete(shop);
+    }
+    const backedOff = [...this.baselineRetryAfter.keys()];
     return db.aISettings.findMany({
       where: {
+        ...(backedOff.length > 0 ? { shop: { notIn: backedOff } } : {}),
         subscriptionPlan: { in: ENTITLED_PLANS },
         // Entitlement AND consent, both in the query: the column survives a
         // downgrade by design, so neither half may be assumed from the other.

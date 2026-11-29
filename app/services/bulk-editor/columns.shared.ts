@@ -1459,6 +1459,13 @@ const CLEARED_OPTION_VALUES_ESTIMATE = 10;
  * costs this much. */
 const PRIMARY_INVALIDATION_CALLS = 1;
 
+/** A sub-resource (option, option value, metafield) or a media alt that is
+ * invalidated ALSO records its own primary baseline, which READS the resource
+ * live once more (`recordOwnSubResourceBaselines` / `recordOwnMediaAltBaselines`),
+ * so each costs the removal plus that read. Conservative: charged for every
+ * such resource, whether or not auto-translate is on. */
+const SUB_RESOURCE_INVALIDATION_CALLS = PRIMARY_INVALIDATION_CALLS + 1;
+
 /** Shopify's documented metafieldsSet input limit (Plan §14). Lives here (not
  * apply.server.ts) because estimateCalls needs it client-side. */
 export const METAFIELDS_SET_CHUNK = 25;
@@ -2383,6 +2390,9 @@ export function estimateCalls(
           (columnId === "field.seoTitle" || columnId === "field.seoDescription") && value === "",
       );
       calls += 1 + (clearsSeo ? 1 : 0) + PRIMARY_INVALIDATION_CALLS;
+      // Several translatable keys in one removal may need the ONE second call
+      // (`removeAcrossLocalesResilient`), like every other row type.
+      if (entries.filter(([columnId]) => columnById.get(columnId)?.kind === "field").length > 1) calls += 1;
       continue;
     }
     if (group.rowType !== "product") {
@@ -2400,7 +2410,18 @@ export function estimateCalls(
       // ...and the row's own translatable fields invalidate once per resource
       // (+1 for the possible second call when several keys are carried).
       calls += PRIMARY_INVALIDATION_CALLS;
-      if (entries.filter(([columnId]) => columnById.get(columnId)?.kind === "field").length > 1) calls += 1;
+      // An image row's alt records its own baseline with one live read.
+      if (group.rowType === "image") calls += 1;
+      // Metaobject fields (kind "mofield") are invalidated like fields: several
+      // keys in one removal may need the ONE second call.
+      if (
+        entries.filter(([columnId]) => {
+          const kind = columnById.get(columnId)?.kind;
+          return kind === "field" || kind === "mofield";
+        }).length > 1
+      ) {
+        calls += 1;
+      }
       continue;
     }
     let base = 0;
@@ -2456,9 +2477,9 @@ export function estimateCalls(
       // call when Shopify names a refused key (removeAcrossLocalesResilient).
       (fieldCells > 1 ? 1 : 0) +
       base * PRIMARY_INVALIDATION_CALLS +
-      (metafieldSets + metafieldDeletes) * PRIMARY_INVALIDATION_CALLS +
-      optionInvalidations * PRIMARY_INVALIDATION_CALLS +
-      imageAlt * PRIMARY_INVALIDATION_CALLS;
+      (metafieldSets + metafieldDeletes) * SUB_RESOURCE_INVALIDATION_CALLS +
+      optionInvalidations * SUB_RESOURCE_INVALIDATION_CALLS +
+      imageAlt * SUB_RESOURCE_INVALIDATION_CALLS;
     calls +=
       base +
       Math.ceil(metafieldSets / METAFIELDS_SET_CHUNK) +

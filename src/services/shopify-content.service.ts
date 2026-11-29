@@ -1886,26 +1886,25 @@ export class ShopifyContentService {
       let shopLocalesUnreadable = false;
       let localesDeferred = false;
       if (needsForeignLocales) {
-        let lastLocaleError: unknown = null;
-        for (let attempt = 0; attempt < 2 && !foreignLocales.length && !shopLocalesUnreadable; attempt++) {
-          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 600));
-          try {
-            const { shopLocales } = await this.loadShopLocales();
-            if (!Array.isArray(shopLocales) || shopLocales.length === 0) throw new Error('empty shop locale list');
-            foreignLocales = shopLocales
-              .filter((l: { locale: string; primary: boolean; published: boolean }) => !l.primary)
-              .map((l: { locale: string }) => l.locale);
-            // A shop with only its primary locale answered fine: nothing to do.
-            if (foreignLocales.length === 0) break;
-          } catch (localeError: unknown) {
-            lastLocaleError = localeError;
-          }
-          if (attempt === 1 && lastLocaleError && foreignLocales.length === 0) shopLocalesUnreadable = true;
+        // ONE reader for every repair that needs the languages: two attempts, an
+        // empty list counts as a failed lookup. The reader seam keeps this
+        // service's own `loadShopLocales` (HTTP status check included).
+        const { readShopLocalesResilient } = await import(
+          '../../app/services/translations/shop-locales-resilient.server'
+        );
+        const readLocales = await readShopLocalesResilient(this.admin.graphql.bind(this.admin) as never, {
+          reader: (async () => (await this.loadShopLocales()).shopLocales) as never,
+        });
+        if (readLocales) {
+          foreignLocales = readLocales
+            .filter((l: { primary: boolean }) => !l.primary)
+            .map((l: { locale: string }) => l.locale);
+        } else {
+          shopLocalesUnreadable = true;
         }
         if (shopLocalesUnreadable) {
           loggers.translation('warn', '[updateContent] Could not load shop locales after a second try — translations not updated', {
             resourceId,
-            error: lastLocaleError instanceof Error ? lastLocaleError.message : String(lastLocaleError),
           });
           if (changePolicy?.autoTranslateExternalChanges) {
             const { deferToRetryAllLocales } = await import(

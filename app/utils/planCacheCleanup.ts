@@ -198,8 +198,13 @@ async function deleteProductsOverLimit(shop: string, maxProducts: number): Promi
 
   // Delete products (cascade will handle related data); the FK-less
   // stale-translation rows go with them, in one transaction.
+  // Baseline rows of the products' media and sub-resources are FK-less: read
+  // their ids before the cascade removes the cache rows that name them.
+  const ownedBaselineIds = await (
+    await import("../services/translations/sub-resource-baseline.server")
+  ).collectProductOwnedBaselineIds(db, shop, productIds);
   await db.$transaction(async (tx) => {
-    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: productIds } } });
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: [...productIds, ...ownedBaselineIds] } } });
     await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: productIds } } });
     await tx.product.deleteMany({
       where: {

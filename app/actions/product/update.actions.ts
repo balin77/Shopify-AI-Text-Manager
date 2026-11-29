@@ -284,11 +284,12 @@ export async function handleUpdateProduct(
       // when it did not, the repair runs here, for exactly the alts that landed.
       const altRepairState: { ran: boolean } = { ran: false };
       let abortedAltTaskIds: string[] = [];
+      let abortedAltWarning: string | undefined;
       try {
         response = await updatePrimaryProduct(gateway, db, productId, params, changedFields, savedAltTextIndices, context.session.shop, changedAttributeFields, options?.repairBudget, altRepairState);
       } finally {
         if (!altRepairState.ran && savedAltTextIndices.length > 0) {
-          abortedAltTaskIds = await repairAltsAfterAbortedPrimaryUpdate({
+          const aborted = await repairAltsAfterAbortedPrimaryUpdate({
             gateway,
             db,
             shop: context.session.shop,
@@ -296,13 +297,22 @@ export async function handleUpdateProduct(
             params,
             changedAltTextIndices: savedAltTextIndices,
           });
+          abortedAltTaskIds = aborted.taskIds;
+          abortedAltWarning = aborted.warning;
         }
       }
-      if (abortedAltTaskIds.length > 0) {
+      if (abortedAltTaskIds.length > 0 || abortedAltWarning) {
         const responseData = (await readDataPayload<Record<string, unknown>>(response)) ?? {};
         response = json(
           {
             ...responseData,
+            ...(abortedAltWarning
+              ? {
+                  warning: [responseData.warning, abortedAltWarning]
+                    .filter((part): part is string => typeof part === "string" && part.length > 0)
+                    .join(" "),
+                }
+              : {}),
             retranslationTaskIds: collectRetranslationTaskIds(
               [...(Array.isArray(responseData.retranslationTaskIds) ? (responseData.retranslationTaskIds as string[]) : []), ...abortedAltTaskIds],
             ),
@@ -1111,39 +1121,48 @@ async function repairAltsAfterAbortedPrimaryUpdate(args: {
   productId: string;
   params: UpdateProductParams;
   changedAltTextIndices: readonly number[];
-}): Promise<string[]> {
+}): Promise<{ taskIds: string[]; warning?: string }> {
   try {
     const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
     const policy = await loadTranslationChangePolicy(args.shop, args.db);
     const { readShopLocalesResilient } = await import("~/services/translations/shop-locales-resilient.server");
     const shopLocales = await readShopLocalesResilient(args.gateway.graphql.bind(args.gateway));
     if (!shopLocales) {
-      // M4: two reads failed - the changed alts go on the retry list.
+      // M4: two reads failed - the changed alts go on the retry list, titled
+      // with the product's name where the cache knows it.
+      const cached = await args.db.product
+        .findUnique({ where: { shop_id: { shop: args.shop, id: args.productId } }, select: { title: true } })
+        .catch(() => null);
       await deferProductRepairsAfterLocaleFailure({
         db: args.db,
         shop: args.shop,
         productId: args.productId,
-        title: args.productId,
+        title: cached?.title || args.productId,
         policy,
         changedFields: [],
         changedAltTextIndices: args.changedAltTextIndices,
         params: args.params,
       });
-      return [];
+      return {
+        taskIds: [],
+        warning: policy?.autoTranslateExternalChanges
+          ? "The image texts were saved, but the shop's languages could not be read, so their translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
+          : "The image texts were saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify - please save again.",
+      };
     }
     const foreignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);
     const primaryLocale = shopLocales.find((l) => l.primary)?.locale ?? "";
     const retranslate = altRepairRetranslates(policy, foreignLocales, primaryLocale);
     const purge = retranslate ? policy.purgeOnPrimaryChange : policy.purgeUnreconciledSurfaces;
-    if (!retranslate && !purge) return [];
+    if (!retranslate && !purge) return { taskIds: [] };
     const taskId = await repairPrimaryAltsOf({ ...args, policy, foreignLocales, primaryLocale });
-    return taskId ? [taskId] : [];
+    return { taskIds: taskId ? [taskId] : [] };
   } catch (error: unknown) {
     loggers.product("warn", "Alt-text translation repair after an aborted product update could not run", {
       productId: args.productId,
       error: error instanceof Error ? error.message : String(error),
     });
-    return [];
+    return { taskIds: [] };
   }
 }
 

@@ -62,10 +62,17 @@ export async function purgeContentFromCache(
     ).count;
     // The stale-translation gate's per-resource primary baseline — polymorphic
     // and FK-less like ContentTranslation, so nothing else would remove it.
+    // A product also owns the baseline rows of its media and sub-resources.
+    const ownedBaselineIds =
+      resource === "product"
+        ? await (
+            await import("./translations/sub-resource-baseline.server")
+          ).collectProductOwnedBaselineIds(tx as never, shop, [gid])
+        : [];
     counts.primaryDigestBaseline = (
       await tx.primaryDigestBaseline.deleteMany({
         // ...and the featured alt's own baseline row, `<gid>#featuredAlt`.
-        where: { shop, resourceId: { in: [gid, `${gid}#featuredAlt`] } },
+        where: { shop, resourceId: { in: [gid, `${gid}#featuredAlt`, ...ownedBaselineIds] } },
       })
     ).count;
     // …and so is its row on the auto-translation retry list.

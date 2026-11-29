@@ -4800,6 +4800,38 @@ describe("a VALUE surface on its own baseline (valueBaseline) — metaobject, me
       expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
     });
 
+    it("A1: a key held by the brake (existence unanswerable) does not blind the hand-back of the OTHER key's refresh", async () => {
+      // A is a refresh (flagged outdated), B a baseline fill whose existence
+      // check cannot be answered, so B is held: the claim wrote {A,B: NEW}, the
+      // follow-up write puts B back to OLD. The row now holds {A: NEW, B: OLD};
+      // the hand-back must compare against THAT, or it never matches and the
+      // undelivered refresh of A stays unprovable.
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { a: OLD, b: OLD } });
+      ai.translateValues = vi.fn(async () => {
+        throw new Error("provider down");
+      });
+      const client = {
+        graphql: vi.fn(async () => ({ json: async () => ({ data: { translatableResource: null } }) })),
+      } as never;
+
+      await reconcileStaleTranslations(
+        valueParams({
+          client,
+          foreignLocales: ["de"],
+          primaryContent: { a: { value: "A neu", digest: NEW }, b: { value: "B neu", digest: NEW } },
+          translations: [{ key: "a", value: "A alt", locale: "de", marketId: "", outdated: true }],
+        }),
+      );
+      await awaitDetachedRetranslations();
+
+      const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+      const held = calls.find((call) => call[0].data.digests.b === OLD && call[0].data.digests.a === NEW);
+      expect(held).toBeTruthy();
+      const back = calls.at(-1)![0];
+      expect(back.where.digests).toEqual({ equals: { a: NEW, b: OLD } });
+      expect(back.data.digests).toEqual({ a: OLD, b: OLD });
+    });
+
     it("a failed FILL alone hands the claim back too - no retry list serves these surfaces", async () => {
       db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { [KEY]: OLD } });
       ai.translateValues = vi.fn(async () => {
