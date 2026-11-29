@@ -11,7 +11,7 @@ import type { Prisma } from '@prisma/client';
 import { logger } from '~/utils/logger.server';
 import { isTranslationRecentlySaved } from '~/utils/translation-save-lock.server';
 import { featuredAltLockId, marketLayerLockId } from '~/services/translations/translation-locks.shared';
-import { translationForeignLocales } from '~/services/translations/stale-translations.shared';
+import { translationForeignLocales, holdProvenMoveDigests } from '~/services/translations/stale-translations.shared';
 import type { ShopifyGraphQLClient, ShopLocale, GraphQLEdge, ResolvedTranslation, ProgressCallback, PrimaryContentMap } from './sync-types';
 import type { MarketInfo } from '~/types/content-editor.types';
 import { fetchShopLocales, fetchAllTranslations, fetchShopMarkets, translationWriteScope } from './sync-utils';
@@ -389,7 +389,15 @@ export class ContentSyncService {
           )
         : {};
       const effectiveMarkets = markets.filter((m) => !failedMarketIds.has(m.id));
-      await this.saveArticleToDatabase(articleData, allTranslations, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales);
+      // A sync that does not reconcile must not consume the digest evidence the
+      // drift sweep compares against (articles have no webhook): the save holds
+      // proven rows' digests (holdProvenMoveDigests) inside its transaction.
+      // The featured image's alt rows come after the article's own and are not
+      // swept, so only the first `ownTranslations.length` rows are judged.
+      const holdDigests = options.reconcileTranslations
+        ? undefined
+        : { primaryContent, ownCount: ownTranslations.length };
+      await this.saveArticleToDatabase(articleData, allTranslations, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales, holdDigests);
 
       // 5. Stale-translation reconciliation (change events only) — best-effort.
       if (options.reconcileTranslations) {
@@ -687,7 +695,7 @@ export class ContentSyncService {
     logger.debug(`[ContentSync] ✓ Transaction completed successfully for collection ${collectionData.id}`);
   }
 
-  private async saveArticleToDatabase(articleData: ShopifyArticleData, translations: ResolvedTranslation[], forceSync = false, markets: MarketInfo[] = [], failedGlobalLocales?: ReadonlySet<string>, imageAltFailedLocales?: ReadonlySet<string>) {
+  private async saveArticleToDatabase(articleData: ShopifyArticleData, translations: ResolvedTranslation[], forceSync = false, markets: MarketInfo[] = [], failedGlobalLocales?: ReadonlySet<string>, imageAltFailedLocales?: ReadonlySet<string>, holdDigests?: { primaryContent: PrimaryContentMap; ownCount: number }) {
     const { db } = await import("../db.server");
 
     logger.debug(`[ContentSync] Saving article to database: ${articleData.id}`);
@@ -769,6 +777,26 @@ export class ContentSyncService {
       ) {
         logger.info(`[ContentSync] Skipping translation sync for article - recently saved by user`, { articleId: articleData.id });
       } else {
+        // Held digests (see holdDigests): read in THIS transaction, before the
+        // delete below removes the rows they live on.
+        let rowsToInsert = validTranslations;
+        if (holdDigests) {
+          const held = await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+            this.shop,
+            articleData.id,
+            "Article",
+            tx,
+          );
+          const own = new Set(translations.slice(0, holdDigests.ownCount));
+          const heldOwn = holdProvenMoveDigests(
+            validTranslations.filter((t) => own.has(t)),
+            held,
+            holdDigests.primaryContent,
+          );
+          const heldIter = heldOwn[Symbol.iterator]();
+          rowsToInsert = validTranslations.map((t) => (own.has(t) ? (heldIter.next().value as typeof t) : t));
+        }
+
         // Delete old translations — SCOPED to the layers this run actually
         // fetched (global + listed markets); see saveCollectionToDatabase.
         await tx.contentTranslation.deleteMany({
@@ -784,9 +812,9 @@ export class ContentSyncService {
         });
 
         // Insert new translations
-        if (validTranslations.length > 0) {
+        if (rowsToInsert.length > 0) {
           await tx.contentTranslation.createMany({
-            data: validTranslations.map(t => ({
+            data: rowsToInsert.map(t => ({
               shop: this.shop,
               resourceId: articleData.id,
               resourceType: "Article",

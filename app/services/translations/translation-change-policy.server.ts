@@ -121,7 +121,7 @@ function normalizeDailyLimit(value: number | null | undefined): number | null {
 }
 
 /** The historic, hard-coded behaviour — also the fail-open fallback. */
-const DEFAULT_POLICY: TranslationChangePolicy = {
+export const DEFAULT_POLICY: TranslationChangePolicy = {
   purgeOnPrimaryChange: true,
   purgeUnreconciledSurfaces: true,
   autoTranslateExternalChanges: false,

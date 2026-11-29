@@ -53,6 +53,8 @@ const { db, shopify, ai, policy } = vi.hoisted(() => {
     // state of every resource right after the deploy.
     primaryDigestBaseline: {
       findUnique: vi.fn(async (_args?: unknown): Promise<{ digests: unknown } | null> => null),
+      // The drift sweep's one baseline query per type.
+      findMany: vi.fn(async (_args?: unknown): Promise<any[]> => []),
       upsert: vi.fn(async (_args?: unknown) => ({})),
       // The compare-and-swap claim. Default: won.
       updateMany: vi.fn(async (_args?: unknown): Promise<{ count: number }> => ({ count: 1 })),
@@ -132,13 +134,15 @@ vi.mock("../../app/db.server", () => ({ db, default: db }));
 
 // The managed-AI gate's static decision. `null` = the real resolver (which, for
 // the fake settings above, answers BYO `noKey` — no stand-down).
-const gate = vi.hoisted(() => ({ refusal: null as null | string }));
+const gate = vi.hoisted(() => ({ refusal: null as null | string, pass: 0 }));
 vi.mock("../../app/services/ai/ai-credentials.server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../app/services/ai/ai-credentials.server")>();
   return {
     ...actual,
     resolveAiCredentials: vi.fn((args: Parameters<typeof actual.resolveAiCredentials>[0]) =>
-      gate.refusal ? ({ ok: false, reason: gate.refusal } as never) : actual.resolveAiCredentials(args),
+      gate.refusal && gate.pass-- <= 0
+        ? ({ ok: false, reason: gate.refusal } as never)
+        : actual.resolveAiCredentials(args),
     ),
   };
 });
@@ -366,6 +370,7 @@ beforeEach(() => {
   db.task.findFirst.mockResolvedValue(null);
   db.task.delete.mockClear();
   gate.refusal = null;
+  gate.pass = 0;
   db.primaryDigestBaseline.findUnique.mockReset();
   db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
   db.primaryDigestBaseline.upsert.mockClear();
@@ -3522,6 +3527,167 @@ describe("a MANAGED-AI stand-down never costs the retry list, the daily limit or
     expect(enqueued.update.attempts).toBeUndefined();
     expect(enqueued.update.lastError).toBe("managed_ai_refused:tasterExhausted");
     expect(db.task.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe("the primary baseline is evidence for the drift sweep — REAL reconciliation, then a sweep", () => {
+  const PAGE = "gid://shopify/Page/77";
+  const PAGE2 = "gid://shopify/Page/78";
+
+  /** A sweep over one PAGE node whose body moved (title unchanged), nothing translated. */
+  async function sweepOnce(id = PAGE) {
+    const { scanTranslationDrift } = await import("../../app/services/translations/translation-drift-scan.server");
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
+    const gateway = {
+      graphql: async (query: string) =>
+        ({
+          json: async () => ({
+            data: {
+              translatableResources: {
+                edges: /resourceType: PAGE/.test(query)
+                  ? [
+                      {
+                        node: {
+                          resourceId: id,
+                          translatableContent: [
+                            { key: "title", value: "T", digest: NEW },
+                            { key: "body_html", value: "B", digest: NEW },
+                          ],
+                          l0: [{ key: "title", value: null }, { key: "body_html", value: null }],
+                        },
+                      },
+                    ]
+                  : [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          }),
+        }) as unknown as Response,
+    } as never;
+    const result = await scanTranslationDrift({ gateway, shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as never, translateHandles: false });
+    return { result, reconcile };
+  }
+
+  it("K1: an app save of the TITLE does not record an admin edit of the BODY as seen", async () => {
+    policy.autoTranslateExternalChanges = true;
+    policy.purgeOnPrimaryChange = false;
+    db.contentTranslation.findMany.mockReset();
+    db.contentTranslation.findMany.mockResolvedValue([]);
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { title: OLD, body_html: OLD } });
+    const client = {
+      graphql: vi.fn(async (query: string, opts: { variables?: Record<string, unknown> }) => ({
+        ok: true,
+        json: async () =>
+          query.includes("stalePrimaryContent")
+            ? {
+                data: {
+                  translatableResourcesByIds: {
+                    edges: ((opts?.variables?.resourceIds as string[]) ?? []).map((resourceId) => ({
+                      node: {
+                        resourceId,
+                        // the body was ALSO edited in the Shopify admin: its digest moved too
+                        translatableContent: [
+                          { key: "title", value: "T", digest: NEW },
+                          { key: "body_html", value: "B", digest: NEW },
+                        ],
+                      },
+                    })),
+                  },
+                },
+              }
+            : { data: { translatableResourcesByIds: { edges: [] } } },
+      })),
+    } as never;
+
+    await reconcileAfterPrimarySave({
+      client,
+      shop: SHOP,
+      resourceId: PAGE,
+      resourceType: "Page",
+      contentKind: "page",
+      resourceTitle: "About",
+      changed: [{ key: "title" }],
+      foreignLocales: ["de"],
+      policy: policy as never,
+    });
+    await awaitDetachedRetranslations();
+
+    const stored = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0].update.digests;
+    expect(stored).toEqual({ title: NEW, body_html: OLD });
+
+    // …so the nightly sweep still proves the body move.
+    db.primaryDigestBaseline.findMany.mockResolvedValue([{ resourceId: PAGE, digests: stored }]);
+    const { result, reconcile } = await sweepOnce();
+    expect(result.handed).toBe(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("K2: a managed stand-down inside the repair leaves the baseline exactly where it was", async () => {
+    policy.autoTranslateExternalChanges = true;
+    policy.purgeOnPrimaryChange = false;
+    gate.refusal = "consentMissing";
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { title: OLD, body_html: OLD } });
+
+    const result = await reconcileStaleTranslations(
+      baseParams({
+        // another resource than K1's: that save marked PAGE as recently saved
+        resourceId: PAGE2,
+        resourceType: "Page",
+        contentKind: "page",
+        client: { graphql: vi.fn(async () => ({ json: async () => ({ data: {} }) })) } as never,
+        // Every published locale already holds both keys: no FILL entry exists,
+        // so the sync-side brake never asks the gate and the REPAIR's own gate
+        // is the one that stands down.
+        translations: [
+          { key: "title", value: "Titel", locale: "de", marketId: "", outdated: true },
+          { key: "body_html", value: "Text", locale: "de", marketId: "", outdated: true },
+        ],
+        previousDigests: {
+          [digestBaselineKey("de", "title")]: OLD,
+          [digestBaselineKey("de", "body_html")]: OLD,
+        },
+        primaryContent: {
+          title: { value: "T", digest: NEW },
+          body_html: { value: "B", digest: NEW },
+        },
+        foreignLocales: ["de"],
+      }),
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBeTruthy();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+
+    // …so the sweep, once the budget is back, still proves the move.
+    gate.refusal = null;
+    db.primaryDigestBaseline.findMany.mockResolvedValue([{ resourceId: PAGE2, digests: { title: OLD, body_html: OLD } }]);
+    const { result: swept } = await sweepOnce(PAGE2);
+    expect(swept.handed).toBe(1);
+  });
+
+  it("K2b: a claim that was WON and then stood down is taken back — conditionally", async () => {
+    policy.autoTranslateExternalChanges = true;
+    policy.purgeOnPrimaryChange = false;
+    policy.autoTranslateDailyLimit = null;
+    // the brake's own gate check passes, the repair's gate refuses
+    gate.refusal = "consentMissing";
+    gate.pass = 1;
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { title: OLD, body_html: OLD } });
+
+    const result = await reconcileStaleTranslations(
+      baseParams({ ...({} as object), resourceId: "gid://shopify/Page/79", resourceType: "Page", contentKind: "page", client: { graphql: vi.fn(async () => ({ json: async () => ({ data: { translatableResource: { l0: [] } } }) })) } as never, translations: [], previousDigests: {}, foreignLocales: ["de"] }),
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBeTruthy();
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    // 1: the claim (equals the original), 2: the rollback (equals what the claim wrote)
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].where.digests.equals).toEqual({ title: OLD, body_html: OLD });
+    expect(calls[1][0].where.digests.equals).toEqual({ title: NEW, body_html: NEW });
+    expect(calls[1][0].data.digests).toEqual({ title: OLD, body_html: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 });
 

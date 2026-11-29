@@ -1021,15 +1021,18 @@ export async function loadPreviousTranslationDigests(
   shop: string,
   resourceId: string,
   resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
 ): Promise<Record<string, string | null>> {
   try {
-    const { db } = await import("../../db.server");
+    const db = client ?? (await import("../../db.server")).db;
     const rows = await db.contentTranslation.findMany({
       where: { shop, resourceId, resourceType, marketId: "" },
       select: { key: true, locale: true, digest: true },
     });
     const out: Record<string, string | null> = {};
-    for (const row of rows) out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    for (const row of rows as Array<{ locale: string; key: string; digest: string | null }>) {
+      out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    }
     return out;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not read previous digests — skipping reconciliation", {
@@ -1040,6 +1043,64 @@ export async function loadPreviousTranslationDigests(
     });
     return {};
   }
+}
+
+/**
+ * The mirror digests a NON-reconciling sync must hold on to (see
+ * `holdProvenMoveDigests`). `{}` = hold nothing = the historic behaviour: the
+ * proof only matters to a shop whose auto-translation is in force (the sweep
+ * selects no other), and holding it for a shop that has the switch off would
+ * replay old edits the day it is switched on. The policy read is cached for a
+ * short while per shop, because the background sync calls this once per
+ * resource every minute.
+ */
+const HOLD_POLICY_TTL_MS = 30_000;
+const holdPolicyCache = new Map<string, { at: number; hold: boolean }>();
+
+/**
+ * Is the digest hold in force for this shop? A policy lookup that FAILED
+ * (`DEFAULT_POLICY`) answers "no" for this call only and is never cached, so
+ * one database blink cannot switch the proof off for the next 30 seconds.
+ */
+async function digestHoldEnabled(shop: string): Promise<boolean> {
+  const cached = holdPolicyCache.get(shop);
+  if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) return cached.hold;
+  const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
+  const policy = await loadTranslationChangePolicy(shop);
+  // A FAILED lookup holds (and is not cached): letting one database blink
+  // advance the digests would consume the proof for good, while holding for a
+  // shop that really has the switch off costs nothing — its next successful
+  // minute advances them again.
+  if (policy === DEFAULT_POLICY) return true;
+  holdPolicyCache.set(shop, { at: Date.now(), hold: policy.autoTranslateExternalChanges });
+  return policy.autoTranslateExternalChanges;
+}
+
+/**
+ * `client`: pass the TRANSACTION the rewrite runs in, so the read sits right
+ * next to the upserts. That narrows the window rather than closing it: under
+ * READ COMMITTED nothing is locked, so a repair that writes a row between the
+ * read and the upsert still has its new digest replaced by the held one. The
+ * cost is one more look (the repair's row is `outdated: false`, so the next
+ * minute's sync advances it), never a wrong write.
+ */
+export async function loadDigestsToHold(
+  shop: string,
+  resourceId: string,
+  resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
+): Promise<Record<string, string | null>> {
+  try {
+    if (!(await digestHoldEnabled(shop))) return {};
+    return await loadPreviousTranslationDigests(shop, resourceId, resourceType, client);
+  } catch {
+    return {};
+  }
+}
+
+/** Test seam: forget the cached policy answers. */
+export function clearDigestHoldPolicyCache(): void {
+  holdPolicyCache.clear();
 }
 
 /**
@@ -1145,6 +1206,16 @@ async function persistPrimaryDigestBaseline(
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
+    if (baseline.rollback) {
+      // Taking back OUR claim: only if the row still holds exactly what that
+      // claim wrote. Anyone who advanced it since (another event, a save) has
+      // a newer truth that an unconditional write would overwrite.
+      const { count } = await db.primaryDigestBaseline.updateMany({
+        where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
+        data: { digests: target },
+      });
+      return count === 1;
+    }
     await db.primaryDigestBaseline.upsert({
       where: { shop_resourceId: { shop, resourceId } },
       create: { shop, resourceId, resourceType, digests: target },
@@ -1524,6 +1595,15 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     return NOTHING;
   }
 
+  // A managed stand-down settles NOTHING: the repair touched nothing, so no
+  // key may count as seen — every key reverts to the baseline it had before
+  // any claim of this run (the held keys' rule), or the move is no longer
+  // provable the night the budget is back.
+  if (outcome.managedStandDown) {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+  }
+
   // AFTER the decision, on every path that reached one — including "nothing
   // stale" and "the switch is off": the baseline records what we SAW, and a
   // change seen while the switch was off must not be replayed as fresh
@@ -1548,6 +1628,9 @@ interface BaselineState {
   stored: Record<string, string> | null;
   held: Set<string>;
   skipWrite: boolean;
+  /** The run stood down on a managed refusal: whatever a claim advanced is
+   *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
+  rollback?: boolean;
   db: typeof import("../../db.server").db | null;
 }
 
@@ -2423,8 +2506,20 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // registered twice. A content surface only; the value surfaces' keys are
     // not the resource's managed fields.
     if (!params.translateAs) {
+      // Only the keys THIS save wrote: overlaying every key would also record
+      // an admin edit to a field the save did not touch (body edited in the
+      // admin, then an app save of the title only) as "seen", and the sweep
+      // could never prove that move again.
       const ownContent = primaryByResource.get(resourceId);
-      if (ownContent) await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, ownContent);
+      if (ownContent) {
+        const savedKeys = new Set(
+          params.changed.filter((entry) => (entry.resourceId ?? resourceId) === resourceId).map((entry) => entry.key),
+        );
+        const written = Object.fromEntries(Object.entries(ownContent).filter(([key]) => savedKeys.has(key)));
+        if (Object.keys(written).length > 0) {
+          await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, written);
+        }
+      }
     }
 
     if (unreadableResources > 0 || declinedByReadBack > 0) {
