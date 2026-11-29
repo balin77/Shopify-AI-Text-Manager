@@ -193,6 +193,11 @@ export class ContentSyncService {
 
       // 3b. Fetch collection image alt-text translations (separate Shopify resource type).
       // The CollectionImage GID uses the image's OWN id, not the parent collection id.
+      // The image's own read, kept for the featured-alt reconciliation below:
+      // its rows, its `translatableContent` (alt + digest) and whether the read
+      // happened at all (a throw is NOT "no translations").
+      const imagePrimary: PrimaryContentMap = {};
+      let imageRows: ResolvedTranslation[] | null = null;
       if (collectionData.image?.id) {
         const imageResourceId = collectionData.image.id;
         try {
@@ -202,12 +207,13 @@ export class ContentSyncService {
             "Collection", // Store under Collection resourceType with the parent's resourceId
             markets,
             failedMarketIds,
-            undefined,
+            imagePrimary,
             // Its OWN set: a failed alt read keeps only that locale's
             // `image_alt_text` rows — the parent's own fields were read fine
             // and are refreshed as usual.
             imageAltFailedLocales
           );
+          imageRows = imageTranslations;
           // Remap: store with key "image_alt_text" and use the collection's resourceId
           for (const t of imageTranslations) {
             if (t.key === 'alt') {
@@ -258,12 +264,68 @@ export class ContentSyncService {
           foreignLocales: translationForeignLocales(locales),
           unreadLocales: [...failedGlobalLocales],
         });
+        await this.reconcileFeaturedAlt({
+          parentId: collectionId,
+          parentType: "Collection",
+          parentTitle: collectionData.title,
+          imageId: collectionData.image?.id,
+          imageRows,
+          imagePrimary,
+          locales,
+          unreadLocales: [...imageAltFailedLocales],
+        });
       }
 
       logger.debug(`[ContentSync] Successfully synced collection: ${collectionId}`);
     } catch (error) {
       logger.error(`[ContentSync] Error syncing collection ${collectionId}:`, error);
       throw error;
+    }
+  }
+
+  /**
+   * The featured-image alt of a collection / article is reconciled beside the
+   * parent's own fields (change events only): Shopify keeps its translations on
+   * the image's own GID, so the parent's reconciliation never sees an alt edited
+   * in the Shopify admin, by another app or by an import. Same repair, brake,
+   * daily limit and lock as every other surface — see `reconcileFeaturedAlt`.
+   *
+   * Left alone (nothing judged, no baseline written) when there is no image,
+   * when the image read as a whole failed (no rows at all is not "no
+   * translations") and when the shop has no primary locale to translate from.
+   * Best-effort: the cache is already written.
+   */
+  private async reconcileFeaturedAlt(params: {
+    parentId: string;
+    parentType: "Collection" | "Article";
+    parentTitle?: string;
+    imageId?: string | null;
+    imageRows: ResolvedTranslation[] | null;
+    imagePrimary: PrimaryContentMap;
+    locales: Array<{ locale: string; primary?: boolean; published?: boolean }>;
+    unreadLocales: string[];
+  }): Promise<void> {
+    if (!params.imageId || params.imageRows === null) return;
+    try {
+      const sourceLocale = params.locales.find((l) => l.primary)?.locale;
+      const { reconcileFeaturedAlt } = await import("./translations/stale-translation-sync.server");
+      await reconcileFeaturedAlt({
+        client: this.admin,
+        shop: this.shop,
+        parentId: params.parentId,
+        parentType: params.parentType,
+        imageId: params.imageId,
+        ...(params.parentTitle ? { parentTitle: params.parentTitle } : {}),
+        rows: params.imageRows,
+        primaryContent: params.imagePrimary,
+        foreignLocales: translationForeignLocales(params.locales),
+        unreadLocales: [...new Set(params.unreadLocales)],
+        ...(sourceLocale ? { sourceLocale } : {}),
+      });
+    } catch (error) {
+      logger.warn(`[ContentSync] Featured alt reconciliation failed for ${params.parentId}`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -350,6 +412,11 @@ export class ContentSyncService {
 
       // 3b. Fetch article image alt-text translations (separate Shopify resource type).
       // The ArticleImage GID uses the image's OWN id, not the parent article id.
+      // The image's own read, kept for the featured-alt reconciliation below:
+      // its rows, its `translatableContent` (alt + digest) and whether the read
+      // happened at all (a throw is NOT "no translations").
+      const imagePrimary: PrimaryContentMap = {};
+      let imageRows: ResolvedTranslation[] | null = null;
       if (articleData.image?.id) {
         const imageResourceId = articleData.image.id;
         try {
@@ -359,12 +426,13 @@ export class ContentSyncService {
             "Article",
             markets,
             failedMarketIds,
-            undefined,
+            imagePrimary,
             // Its OWN set: a failed alt read keeps only that locale's
             // `image_alt_text` rows — the parent's own fields were read fine
             // and are refreshed as usual.
             imageAltFailedLocales
           );
+          imageRows = imageTranslations;
           for (const t of imageTranslations) {
             if (t.key === 'alt') {
               allTranslations.push({
@@ -420,6 +488,16 @@ export class ContentSyncService {
           // A locale whose read FAILED is not an empty one — see unreadLocales.
           foreignLocales: translationForeignLocales(locales),
           unreadLocales: [...failedGlobalLocales],
+        });
+        await this.reconcileFeaturedAlt({
+          parentId: articleId,
+          parentType: "Article",
+          parentTitle: articleData.title,
+          imageId: articleData.image?.id,
+          imageRows,
+          imagePrimary,
+          locales,
+          unreadLocales: [...imageAltFailedLocales],
         });
       }
 

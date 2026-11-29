@@ -870,6 +870,26 @@ function refOf(target: RepairTarget, entry: StaleTranslation): TranslationRef {
   };
 }
 
+/** The keys a featured-image alt's baseline row records: Shopify's key `alt`. */
+const FEATURED_ALT_KEYS: ReadonlySet<string> = new Set(["alt"]);
+
+/**
+ * The `PrimaryDigestBaseline` row id of a collection's / article's featured
+ * alt — the parent's id plus the same suffix as its lock and retry row. A row
+ * of its own (never a key in the parent's map): the parent's row is CAS-claimed
+ * by the content reconciliation of the SAME webhook, and two passes sharing it
+ * would drop each other's fills ("lost: the winner owns the move").
+ */
+export function featuredAltBaselineId(parentId: string): string {
+  return featuredAltLockId(parentId);
+}
+
+/** `resourceType` of that row — never the parent's, so the drift sweep's
+ *  per-type baseline query (`resourceType: Article`) does not load it. */
+function featuredAltBaselineType(parentType: string): string {
+  return parentType === "Article" ? "ArticleImage" : "CollectionImage";
+}
+
 export interface ReconcileParams extends RepairTarget {
   /** Every translation row this sync fetched (all market layers). */
   translations: readonly SyncedTranslation[];
@@ -915,6 +935,15 @@ export interface ReconcileParams extends RepairTarget {
    * write.
    */
   previousPrimaryDigests?: Readonly<Record<string, string>>;
+  /**
+   * Set for a collection's / article's FEATURED-IMAGE alt (see
+   * `reconcileFeaturedAlt`): the entries address the IMAGE's own GID (key `alt`)
+   * while `resourceId` stays the parent (lock, Task, retry list). Its primary
+   * baseline is its OWN row (`featuredAltBaselineId`), never the parent's: the
+   * content reconciliation CAS-claims the parent's row, and sharing it would
+   * make the two passes of one webhook drop each other's fills.
+   */
+  featuredAlt?: { imageId: string };
 }
 
 export interface ReconcileResult {
@@ -1149,12 +1178,13 @@ async function advancePrimaryBaselineAfterSave(
   resourceId: string,
   resourceType: string,
   content: Readonly<Record<string, PrimaryContentEntry>>,
+  managedKeys?: ReadonlySet<string>,
 ): Promise<void> {
   const previous = await loadPrimaryDigestBaseline(shop, resourceId);
   // A failed read: writing over a row we could not see would discard held
   // keys — leave it, the next look costs at most one repeated proof.
   if (previous === null) return;
-  const next = nextPrimaryDigestBaseline(previous, content);
+  const next = nextPrimaryDigestBaseline(previous, content, undefined, managedKeys);
   if (!next) return;
   try {
     const { db } = await import("../../db.server");
@@ -1202,7 +1232,7 @@ async function persistPrimaryDigestBaseline(
   // The target is built from the ORIGINAL (so a held key reverts to the digest
   // it had before a claim advanced it) and compared with what the row holds
   // NOW — only a difference costs a write.
-  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held);
+  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys);
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
@@ -1255,12 +1285,12 @@ async function claimPrimaryBaseline(
   baseline: BaselineState,
 ): Promise<boolean> {
   if (baseline.original === null) return false;
-  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent);
+  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys);
   if (!claimed) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
     const { count } = await db.primaryDigestBaseline.updateMany({
-      where: { shop, resourceId, digests: { equals: baseline.original } },
+      where: { shop, resourceId: baseline.id, digests: { equals: baseline.original } },
       data: { digests: claimed },
     });
     if (count !== 1) {
@@ -1563,19 +1593,23 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // The client is resolved ONCE, before the detached run is spawned, and used
   // for the read, the claim and the write: a dynamic import racing that run's
   // own imports is not a place to find out which client answered.
-  const baselineDb = params.translateAs
-    ? null
-    : await import("../../db.server").then((module) => module.db).catch(() => null);
-  const primaryBaseline: Record<string, string> | null = params.translateAs
+  const keepsBaseline = !params.translateAs || !!params.featuredAlt;
+  const baselineId = params.featuredAlt ? featuredAltBaselineId(resourceId) : resourceId;
+  const baselineDb = keepsBaseline
+    ? await import("../../db.server").then((module) => module.db).catch(() => null)
+    : null;
+  const primaryBaseline: Record<string, string> | null = !keepsBaseline
     ? null
     : (params.previousPrimaryDigests ??
-      (await loadPrimaryDigestBaseline(shop, resourceId, baselineDb ?? undefined)));
+      (await loadPrimaryDigestBaseline(shop, baselineId, baselineDb ?? undefined)));
   const baseline: BaselineState = {
     original: primaryBaseline,
     stored: primaryBaseline,
     held: new Set<string>(),
     skipWrite: false,
     db: baselineDb,
+    id: baselineId,
+    ...(params.featuredAlt ? { managedKeys: FEATURED_ALT_KEYS } : {}),
   };
 
   let outcome: ReconcileResult;
@@ -1612,7 +1646,13 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
   if (baseline.original !== null && !baseline.skipWrite) {
-    await persistPrimaryDigestBaseline(params.shop, params.resourceId, params.resourceType, baseline, primaryContent);
+    await persistPrimaryDigestBaseline(
+      params.shop,
+      baseline.id,
+      params.featuredAlt ? featuredAltBaselineType(params.resourceType) : params.resourceType,
+      baseline,
+      primaryContent,
+    );
   }
   return outcome;
 }
@@ -1632,18 +1672,45 @@ interface BaselineState {
    *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
   rollback?: boolean;
   db: typeof import("../../db.server").db | null;
+  /** The `PrimaryDigestBaseline` row id: the resource itself, or the featured
+   *  alt's own row. */
+  id: string;
+  /** The keys the row records; absent = the content-field vocabulary. */
+  managedKeys?: ReadonlySet<string>;
 }
 
 async function reconcileDetected(params: ReconcileParams, baseline: BaselineState): Promise<ReconcileResult> {
-  const { shop, resourceId, resourceType, translations, primaryContent, previousDigests } = params;
+  const { shop, resourceId, resourceType, translations, primaryContent } = params;
+  const surface = params.featuredAlt;
+  const managedKeys = baseline.managedKeys;
   const primaryBaseline = baseline.original;
   const held = baseline.held;
+  // A featured alt has no translation-row digest to compare: the mirror rows
+  // sit on the parent under `image_alt_text`, and the background syncs rewrite
+  // them. Its proof of "the source moved since OUR last look" is the baseline
+  // row alone, applied to every locale (Shopify's own `outdated` flag then says
+  // which translations are really old); rule one holds — no baseline digest,
+  // no evidence.
+  const previousDigests: Readonly<Record<string, string | null | undefined>> = surface
+    ? Object.fromEntries(
+        [...new Set([...translations.map((row) => row.locale), ...(params.foreignLocales ?? [])])].map((locale) => [
+          digestBaselineKey(locale, "alt"),
+          primaryBaseline?.alt ?? null,
+        ]),
+      )
+    : params.previousDigests;
+  // The IMAGE is what Shopify addresses; the entries (and everything keyed by
+  // them) name it, while the retry row, lock and Task stay on the parent.
+  const entryRef = surface ? { resourceId: surface.imageId, resourceType: "MediaImage" } : null;
+  const addressed = (list: StaleTranslation[]): StaleTranslation[] =>
+    entryRef ? list.map((entry) => ({ ...entry, resourceId: entryRef.resourceId, resourceType: entryRef.resourceType })) : list;
+  const retryId = surface ? featuredAltBaselineId(resourceId) : resourceId;
   {
     // Same guard the sync's own translation rewrite uses: right after this app
     // wrote translations for the resource, Shopify's read-back is not reliably
     // consistent yet, and acting on it could delete what the merchant just
     // saved. A genuinely stale row is caught by the next change event.
-    if (isTranslationRecentlySaved(resourceId)) {
+    if (isTranslationRecentlySaved(surface ? featuredAltLockId(resourceId) : resourceId)) {
       // …and the primary baseline stays where it was. A save of ours for this
       // resource is in flight; advancing the baseline here would swallow an
       // admin edit made in the same window for good, while leaving it costs at
@@ -1658,7 +1725,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // text digest) — must not pay for one. The fill can only ADD locales to
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
-    let stale = findStaleTranslations(translations, primaryContent, previousDigests);
+    let stale = addressed(
+      findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
+    );
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
     // translated handle yet, exactly like the same change made in this app
@@ -1670,7 +1739,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // the policy read, the existence query, the claim and a budget unit only to
     // be refused at the very end.
     const movedByBaseline = primaryBaseline
-      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline).filter(
+      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline, managedKeys).filter(
           (key) => key !== "handle" || resourceType !== "Blog",
         )
       : [];
@@ -1686,7 +1755,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // The PRIMARY baseline rides along here and only here: all its entrance can
     // produce is a fill, and a fill only exists under auto-translate.
     if (policy.autoTranslateExternalChanges && params.foreignLocales?.length) {
-      stale = findStaleTranslations(translations, primaryContent, previousDigests, {
+      stale = addressed(findStaleTranslations(translations, primaryContent, previousDigests, {
+        ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
         // The SAME option the repair partitions with: without it a handle
@@ -1697,7 +1767,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         // path already carries a redirect is discarded; a blog is refused).
         translateHandles: handlesMayFill,
         ...(primaryBaseline ? { previousPrimaryDigests: primaryBaseline } : {}),
-      });
+      }));
       if (params.unreadLocales?.length) {
         const unread = new Set(params.unreadLocales);
         const unreadFills = stale.filter((entry) => entry.filled && !entry.baselineFill && unread.has(entry.locale));
@@ -1715,7 +1785,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
             await enqueueTranslationRetry(
               {
                 shop,
-                resourceId,
+                resourceId: retryId,
                 resourceType,
                 contentKind: params.contentKind,
                 ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
@@ -1761,7 +1831,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       enqueueTranslationRetry(
         {
           shop,
-          resourceId,
+          resourceId: retryId,
           resourceType,
           contentKind: params.contentKind,
           ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
@@ -1824,7 +1894,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       const fills = stale.filter((entry) => entry.baselineFill);
       const present = await translatedOnShopify(
         gatewayFor(params.client, shop),
-        resourceId,
+        surface ? surface.imageId : resourceId,
         [...new Set(fills.map((entry) => entry.locale))],
       );
       if (present === null) {
@@ -1885,7 +1955,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       currentOverrides: new Set(
         translations
           .filter((row) => (row.marketId ?? "") !== "" && row.outdated === false)
-          .map((row) => marketOverrideKey(resourceId, row.marketId ?? "", row.locale, row.key)),
+          .map((row) => marketOverrideKey(surface ? surface.imageId : resourceId, row.marketId ?? "", row.locale, row.key)),
       ),
     });
   }
@@ -2183,6 +2253,126 @@ async function currentPrimaryContent(
     }
   }
   return out;
+}
+
+/**
+ * The IMAGE GID of a featured-alt repair (the in-app save path's shape: lock =
+ * `featuredAltLockId(parent)`, value surface, one `alt` entry on a
+ * `MediaImage`), or null for every other group.
+ */
+function featuredAltImageOf(
+  target: Pick<RepairTarget, "resourceId" | "resourceType" | "translateAs" | "lockId">,
+  changed: ReadonlyArray<{ resourceId?: string; resourceType?: string; key: string }>,
+): string | null {
+  if (!target.translateAs) return null;
+  if (target.resourceType !== "Collection" && target.resourceType !== "Article") return null;
+  if (target.lockId !== featuredAltLockId(target.resourceId)) return null;
+  const entry = changed.find((item) => item.key === "alt" && !!item.resourceId && item.resourceId !== target.resourceId);
+  return entry?.resourceId ?? null;
+}
+
+/**
+ * Record the featured alt's CURRENT primary text as seen (best-effort), for a
+ * save that changed it and did NOT go through the repair (auto-translate off,
+ * the bulk editor's group cap, a failed image lookup): without it the next
+ * change event would read this very save as an outside edit, and a shop that
+ * switches the auto-translation on later would have it replayed as fresh
+ * evidence. Reads the alt back from Shopify; a failed read writes nothing.
+ */
+export async function advanceFeaturedAltBaseline(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  parentId: string;
+  parentType: string;
+  imageId: string;
+}): Promise<void> {
+  try {
+    const gateway = gatewayFor(params.client, params.shop);
+    const content = (await currentPrimaryContent(gateway, [params.imageId])).get(params.imageId);
+    if (!content?.alt) return;
+    await advancePrimaryBaselineAfterSave(
+      params.shop,
+      featuredAltBaselineId(params.parentId),
+      featuredAltBaselineType(params.parentType),
+      { alt: content.alt },
+      FEATURED_ALT_KEYS,
+    );
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the featured alt baseline", {
+      context: "StaleTranslations",
+      shop: params.shop,
+      resourceId: params.parentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * The sync-side reconciliation of a collection's / article's FEATURED-IMAGE
+ * alt — the third translation shape, which the parent's own reconciliation
+ * never sees (Shopify keeps key `alt` on the image's own GID).
+ *
+ * It is `reconcileStaleTranslations` with a surface: the detection, the brake,
+ * the daily limit, the claim, the managed gate, the retry list and the repair
+ * are the ones every other surface uses. What is specific lives here and in the
+ * `featuredAlt` branches of that function:
+ *  - the PROOF is a `PrimaryDigestBaseline` row of the alt's own
+ *    (`featuredAltBaselineId`, `{ alt: digest }`), written on every look —
+ *    rule one: no stored digest, no evidence, so the first look only records;
+ *  - an existing translation is only REFRESHED when Shopify flags it
+ *    `outdated` (digest moved AND outdated), and only locales that hold
+ *    nothing are FILLED (second entrance, under the brake);
+ *  - the lock is `featuredAltLockId`, shared with every save that writes this
+ *    alt, and the mirror rewrites the parent's `image_alt_text` row.
+ *
+ * `rows` are the image's own translation rows (key `alt`, every layer) and
+ * `primaryContent` its `translatableContent`; a locale whose image read failed
+ * goes in `unreadLocales`, so it is never filled blind. The caller must not
+ * call this when the image read as a whole failed (no rows at all is not "no
+ * translations"). Never throws.
+ */
+export async function reconcileFeaturedAlt(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  parentId: string;
+  parentType: "Collection" | "Article";
+  imageId: string;
+  parentTitle?: string;
+  rows: readonly SyncedTranslation[];
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>;
+  foreignLocales: readonly string[];
+  unreadLocales?: readonly string[];
+  /** Locale the alt is written in; without it nothing is translated. */
+  sourceLocale?: string;
+}): Promise<ReconcileResult> {
+  try {
+    if (!params.sourceLocale) return NOTHING;
+    return await reconcileStaleTranslations({
+      client: params.client,
+      shop: params.shop,
+      resourceId: params.parentId,
+      resourceType: params.parentType,
+      contentKind: params.parentType === "Article" ? "blog" : "collection",
+      ...(params.parentTitle ? { resourceTitle: params.parentTitle } : {}),
+      lockId: featuredAltLockId(params.parentId),
+      mirror: featuredImageAltMirror(params.shop, params.parentId, params.parentType),
+      translateAs: { kind: "values", context: "image alt texts", sourceLocale: params.sourceLocale },
+      featuredAlt: { imageId: params.imageId },
+      translations: params.rows.filter((row) => row.key === "alt"),
+      primaryContent: params.primaryContent,
+      previousDigests: {},
+      foreignLocales: params.foreignLocales,
+      ...(params.unreadLocales?.length ? { unreadLocales: params.unreadLocales } : {}),
+    });
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Featured alt reconciliation failed — translations kept", {
+      context: "StaleTranslations",
+      shop: params.shop,
+      resourceId: params.parentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return NOTHING;
+  }
 }
 
 /**
@@ -2505,7 +2695,24 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // yet, won the claim and queued a second run: those locales translated and
     // registered twice. A content surface only; the value surfaces' keys are
     // not the resource's managed fields.
-    if (!params.translateAs) {
+    const featuredImageId = featuredAltImageOf(params, changed);
+    if (featuredImageId) {
+      // A featured alt keeps its OWN baseline row (`featuredAltBaselineId`).
+      // The save wrote exactly this one key; the text it just read back is
+      // what the next change event compares against, so an own save is never
+      // proven again as an outside edit (the webhook of this very save bails
+      // on the claim below and writes nothing).
+      const written = primaryByResource.get(featuredImageId);
+      if (written?.alt) {
+        await advancePrimaryBaselineAfterSave(
+          shop,
+          featuredAltBaselineId(resourceId),
+          featuredAltBaselineType(resourceType),
+          { alt: written.alt },
+          FEATURED_ALT_KEYS,
+        );
+      }
+    } else if (!params.translateAs) {
       // Only the keys THIS save wrote: overlaying every key would also record
       // an admin edit to a field the save did not touch (body edited in the
       // admin, then an app save of the title only) as "seen", and the sweep
@@ -3895,8 +4102,20 @@ export async function retryAutoTranslation(params: {
       shop,
       resourceId,
       params.resourceType,
-      { original: previousBaseline, stored: previousBaseline, held: new Set(), skipWrite: false, db: null },
+      { original: previousBaseline, stored: previousBaseline, held: new Set(), skipWrite: false, db: null, id: resourceId },
       Object.fromEntries(Object.entries(content).filter(([key]) => retriedKeys.has(key))),
+    );
+  }
+  // A featured alt keeps its OWN baseline row (the other alt rows have none):
+  // a limit refusal held it so the move stayed provable, and from here the
+  // retry list owns that move.
+  if (alt && resourceId.endsWith(FEATURED_ALT_SUFFIX) && content.alt && retriedKeys.has("alt")) {
+    await advancePrimaryBaselineAfterSave(
+      shop,
+      featuredAltBaselineId(alt.target.resourceId),
+      featuredAltBaselineType(alt.target.resourceType),
+      { alt: content.alt },
+      FEATURED_ALT_KEYS,
     );
   }
 

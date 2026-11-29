@@ -420,6 +420,7 @@ export const guideDe: GuideCopy = {
           heading: "Auch bei Änderungen ausserhalb der App",
           paragraphs: [
             "Bearbeiten Sie Texte im Shopify-Admin, mit einer anderen App oder per Import, erkennt die App das: bei Produkten und Kollektionen sofort über Shopifys Benachrichtigungen, bei Seiten, Artikeln, Blogs und Richtlinien über eine tägliche Prüfung. Die Übersetzungen werden dann nach Ihrer Einstellung behandelt.",
+            "Auch der Alt-Text eines Kollektionsbilds wird so erkannt: Ändern Sie ihn im Shopify-Admin, übersetzt die App ihn bei eingeschalteter automatischer Übersetzung in die Sprachen, in denen er noch fehlt, und frischt Übersetzungen auf, die Shopify als veraltet meldet. Beim Bild eines Artikels geschieht das, sobald Sie den Artikel in der App neu laden. Die erste Prüfung merkt sich nur den aktuellen Stand und übersetzt noch nichts; ein im Shopify-Admin geleerter Alt-Text wird nicht erkannt.",
             "Automatische Übersetzungen laufen als Aufgabe im Hintergrund. Speichern Sie in der Zwischenzeit selbst eine Übersetzung, hat Ihre Fassung Vorrang.",
           ],
         },

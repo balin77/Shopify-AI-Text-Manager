@@ -280,6 +280,8 @@ import {
   featuredImageAltMirror,
   reconcileStaleTranslations,
   reconcileAfterPrimarySave,
+  reconcileFeaturedAlt,
+  advanceFeaturedAltBaseline,
   retryAutoTranslation,
   awaitDetachedRetranslations,
   IN_APP_RETRANSLATED_RESOURCE_TYPES,
@@ -3691,3 +3693,224 @@ describe("the primary baseline is evidence for the drift sweep — REAL reconcil
   });
 });
 
+
+
+describe("featured-image alt of a collection / article reconciled from outside (7.2)", () => {
+  const PARENT = "gid://shopify/Collection/9001";
+  const IMAGE = "gid://shopify/CollectionImage/77";
+  const BASELINE_ID = `${PARENT}#featuredAlt`;
+
+  beforeEach(() => {
+    policy.autoTranslateExternalChanges = true;
+    policy.purgeOnPrimaryChange = false;
+    policy.autoTranslateDailyLimit = null;
+    db.contentTranslation.findMany.mockResolvedValue([]);
+    db.autoTranslateRetry.upsert.mockClear();
+  });
+
+  /** The IMAGE resource as Shopify answers the presence check. */
+  function imageHolding(present: Record<string, string[]> | null) {
+    return {
+      graphql: vi.fn(async (_query: string, opts?: { variables?: Record<string, unknown> }) => {
+        if (present === null) throw new Error("Throttled");
+        const vars = opts?.variables ?? {};
+        const resource: Record<string, unknown> = {};
+        for (const [name, locale] of Object.entries(vars)) {
+          if (!name.startsWith("loc")) continue;
+          resource[`l${name.slice(3)}`] = (present[String(locale)] ?? []).map((key) => ({ key, value: "v" }));
+        }
+        return { json: async () => ({ data: { translatableResource: resource } }) };
+      }),
+    } as never;
+  }
+
+  const run = (over: Record<string, unknown> = {}, parent = `gid://shopify/Collection/${++nextProductId}9`) =>
+    reconcileFeaturedAlt({
+      client: imageHolding({}),
+      shop: SHOP,
+      parentId: parent,
+      parentType: "Collection",
+      imageId: IMAGE,
+      parentTitle: "Sommer",
+      rows: [],
+      primaryContent: { alt: { value: "Ein Bild", digest: NEW } },
+      foreignLocales: ["de", "fr"],
+      sourceLocale: "en",
+      ...over,
+    });
+
+  it("RULE ONE: no stored baseline ⇒ nothing translated, only the alt's OWN baseline row is written", async () => {
+    const parent = `gid://shopify/Collection/${++nextProductId}1`;
+    const result = await run({}, parent);
+    await awaitDetachedRetranslations();
+
+    expect(result).toEqual({ removed: 0, retranslating: 0 });
+    expect(shopify.registerCalls).toEqual([]);
+    expect(db.task.create).not.toHaveBeenCalled();
+    // Its own row — never a key in the parent's map (the content pass CAS-claims that one).
+    const call = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0];
+    expect(call.where.shop_resourceId).toEqual({ shop: SHOP, resourceId: `${parent}#featuredAlt` });
+    expect(call.create).toMatchObject({ resourceType: "CollectionImage", digests: { alt: NEW } });
+  });
+
+  it("an alt changed in the Shopify admin FILLS every language that holds nothing, addressed on the IMAGE", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const parent = `gid://shopify/Collection/${++nextProductId}2`;
+
+    const result = await run({}, parent);
+    await awaitDetachedRetranslations();
+
+    expect(result.retranslating).toBe(2);
+    expect(shopify.registerTargets).toEqual([IMAGE, IMAGE]);
+    expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`).sort()).toEqual(["de:alt", "fr:alt"]);
+    // Mirrored on the PARENT under the key both editors read.
+    const rows = db.contentTranslation.upsert.mock.calls.map((c: any[]) => c[0].where.shop_resourceId_key_locale_marketId);
+    expect(rows.map((r: any) => `${r.resourceId}:${r.key}:${r.locale}`).sort()).toEqual([
+      `${parent}:image_alt_text:de`,
+      `${parent}:image_alt_text:fr`,
+    ]);
+    expect(shopify.removeCalls).toEqual([]);
+  });
+
+  it("REFRESHES a translation Shopify flags outdated and never touches one it does not", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+
+    await run({
+      client: imageHolding({ de: ["alt"], fr: ["alt"] }),
+      rows: [
+        { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true },
+        { key: "alt", value: "Image à la main", locale: "fr", marketId: "", outdated: false },
+      ],
+    });
+    await awaitDetachedRetranslations();
+
+    expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`)).toEqual(["de:alt"]);
+    expect(shopify.removeCalls).toEqual([]);
+  });
+
+  it("an unchanged alt costs nothing and writes nothing", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: NEW } });
+
+    const result = await run();
+    await awaitDetachedRetranslations();
+
+    expect(result).toEqual({ removed: 0, retranslating: 0 });
+    expect(ai.translateValues).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("an unanswered presence check fills NOTHING and keeps the move provable", async () => {
+    // A locale whose image read failed is not an empty one: the check that
+    // would tell the two apart failing is "no evidence", never "empty".
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+
+    const result = await run({ client: imageHolding(null), unreadLocales: ["fr"] });
+    await awaitDetachedRetranslations();
+
+    expect(result.retranslating).toBe(0);
+    expect(shopify.registerCalls).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("an own save (the alt's lock is claimed) is not proven a second time", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const parent = `gid://shopify/Collection/${++nextProductId}3`;
+    markTranslationSaved(`${parent}#featuredAlt`);
+
+    const result = await run({}, parent);
+    await awaitDetachedRetranslations();
+
+    expect(result).toEqual({ removed: 0, retranslating: 0 });
+    expect(shopify.registerCalls).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the in-app featured-alt save records the text it read back in the alt's baseline row", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const parent = `gid://shopify/Collection/${++nextProductId}4`;
+    const client = {
+      graphql: vi.fn(async (query: string) => {
+        if (query.includes("stalePrimaryContent")) {
+          return {
+            json: async () => ({
+              data: {
+                translatableResourcesByIds: {
+                  edges: [{ node: { resourceId: IMAGE, translatableContent: [{ key: "alt", value: "Neu", digest: NEW }] } }],
+                },
+              },
+            }),
+          };
+        }
+        return { json: async () => ({ data: { translatableResource: {} } }) };
+      }),
+    } as never;
+
+    await reconcileAfterPrimarySave({
+      client,
+      shop: SHOP,
+      resourceId: parent,
+      resourceType: "Collection",
+      contentKind: "collection",
+      lockId: `${parent}#featuredAlt`,
+      changed: [{ resourceId: IMAGE, resourceType: "MediaImage", key: "alt" }],
+      foreignLocales: ["de"],
+      policy: policy as never,
+      mirror: featuredImageAltMirror(SHOP, parent, "Collection"),
+      translateAs: { kind: "values", context: "image alt texts", sourceLocale: "en" },
+    });
+    await awaitDetachedRetranslations();
+
+    const calls = (db.primaryDigestBaseline.upsert.mock.calls as any[]).map((c) => c[0]);
+    const own = calls.find((c) => c.where.shop_resourceId.resourceId === `${parent}#featuredAlt`);
+    expect(own.update.digests).toEqual({ alt: NEW });
+  });
+
+  it("a featured alt change WITHOUT the repair is still recorded as seen", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const client = {
+      graphql: vi.fn(async () => ({
+        json: async () => ({
+          data: {
+            translatableResourcesByIds: {
+              edges: [{ node: { resourceId: IMAGE, translatableContent: [{ key: "alt", value: "Neu", digest: NEW }] } }],
+            },
+          },
+        }),
+      })),
+    } as never;
+
+    await advanceFeaturedAltBaseline({ client, shop: SHOP, parentId: PARENT, parentType: "Collection", imageId: IMAGE });
+
+    const call = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0];
+    expect(call.where.shop_resourceId.resourceId).toBe(BASELINE_ID);
+    expect(call.update.digests).toEqual({ alt: NEW });
+  });
+
+  it("THE BRAKE: past the daily cap the fill is refused, held, and put on the alt's own retry row", async () => {
+    policy.autoTranslateDailyLimit = 1;
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 1 });
+    const parent = `gid://shopify/Collection/${++nextProductId}5`;
+
+    const result = await run({}, parent);
+    await awaitDetachedRetranslations();
+
+    expect(result.retranslating).toBe(0);
+    expect(shopify.registerCalls).toEqual([]);
+    const retry = (db.autoTranslateRetry.upsert.mock.calls[0] as any[])[0];
+    expect(retry.where.shop_resourceId).toEqual({ shop: SHOP, resourceId: `${parent}#featuredAlt` });
+    expect(retry.create).toMatchObject({ reason: "limit", resourceType: "Collection" });
+    expect((retry.create.pairs as Array<{ key: string; locale: string }>).map((p) => `${p.locale}:${p.key}`).sort()).toEqual([
+      "de:alt",
+      "fr:alt",
+    ]);
+  });
+
+  it("without a primary locale nothing is translated and nothing is written", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const result = await run({ sourceLocale: undefined });
+    expect(result).toEqual({ removed: 0, retranslating: 0 });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});
