@@ -78,7 +78,8 @@ vi.mock("~/services/translations/product-alt-repair.server", () => ({
 }));
 
 vi.mock("~/services/sync-utils", () => ({
-  fetchShopLocales: vi.fn(async () => []),
+  // A shop always has its primary locale: an EMPTY list is a failed lookup (M4).
+  fetchShopLocales: vi.fn(async () => [{ locale: "de", primary: true, published: true }]),
 }));
 
 import { handleUpdateProduct } from "../../app/actions/product/update.actions";
@@ -682,7 +683,7 @@ describe("updatePrimaryProduct -- primary-change purge", () => {
       ] as any);
     });
     afterEach(() => {
-      vi.mocked(fetchShopLocales).mockResolvedValue([] as any);
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
     });
 
     it("names the editor fields of the keys the repair confirmed purged", async () => {
@@ -992,6 +993,24 @@ describe("H3 -- the alt repair runs for every alt that landed, whatever the prod
     await altSave(w.admin);
     expect(w.of("updateMedia")).toHaveLength(1);
     expect(repairMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("M4: shop languages unreadable twice -> the save still succeeds and says the translations were not updated", async () => {
+    policy.autoTranslateExternalChanges = true;
+    vi.mocked(fetchShopLocales).mockClear();
+    vi.mocked(fetchShopLocales).mockRejectedValue(new Error("throttled"));
+    try {
+      const w = installAdmin();
+      makeDb();
+      const result = body(await altSave(w.admin));
+      expect(result.success).toBe(true);
+      expect(String(result.warning)).toMatch(/languages could not be read/);
+      expect(fetchShopLocales).toHaveBeenCalledTimes(2);
+    } finally {
+      policy.autoTranslateExternalChanges = false;
+      vi.mocked(fetchShopLocales).mockReset();
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
+    }
   });
 
   it.each([

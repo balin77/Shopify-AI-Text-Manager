@@ -77,6 +77,7 @@ import {
   subResourceLockId,
 } from "../translations/translation-locks.shared";
 import { marketOverrideKey } from "../translations/market-layer-purge.server";
+import { libraryAltRepairShape } from "../translations/library-alt-repair.server";
 import { logger } from "../../utils/logger.server";
 
 /**
@@ -468,13 +469,15 @@ export async function flushBulkRepairs(params: {
           // mirror is the generic ContentTranslation table under resourceType
           // "MediaImage", the same split the write path makes. It has no owning
           // product either, so the media GID is its own lock.
-          const prompt = valuePrompt("image alt texts");
-          if (!prompt) return null;
+          // The ONE shape of this repair (library-alt-repair.server.ts): the
+          // in-app alt saves build exactly the same target.
+          if (!primaryLocale) return null;
+          const shared = libraryAltRepairShape(contentTranslationMirror(shop), primaryLocale);
           return {
-            resourceType: "MediaImage",
-            contentKind: "product",
-            mirror: contentTranslationMirror(shop),
-            translateAs: prompt,
+            resourceType: shared.resourceType,
+            contentKind: shared.contentKind,
+            mirror: shared.mirror as TranslationMirror,
+            translateAs: shared.translateAs,
           };
         }
         case "featuredAlt": {

@@ -9,11 +9,11 @@ import { fileUpdateEchoConfirms } from "~/utils/file-update-echo.server";
 vi.mock("~/utils/logger.server", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-const purge = vi.fn(async () => [] as string[]);
+const purge = vi.fn(async () => ({ purged: [] as string[], taskIds: [] as string[] }));
 const snapshotLibraryAlts = vi.fn(async () => new Map());
 vi.mock("~/services/translations/library-alt-repair.server", () => ({
   snapshotLibraryAlts,
-  purgeLibraryAltTranslationsAfterWrite: purge,
+  repairLibraryAltsAfterWrite: purge,
 }));
 const repairAltsAfterWrite = vi.fn(async () => [] as string[]);
 vi.mock("~/services/translations/product-alt-repair.server", () => ({

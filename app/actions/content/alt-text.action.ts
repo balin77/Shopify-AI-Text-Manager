@@ -133,8 +133,9 @@ export async function saveImageAltTextPrimary(opts: {
   );
   const snapshot = await snapshotProductAlts(db, shop, [mediaId]);
   // A media-LIBRARY file (no ProductImage row) has no product repair; its
-  // foreign translations are deleted below (library-alt-repair.server.ts).
-  const { snapshotLibraryAlts, purgeLibraryAltTranslationsAfterWrite } = await import(
+  // foreign translations are re-translated (auto-translate on) or removed
+  // below (library-alt-repair.server.ts).
+  const { snapshotLibraryAlts, repairLibraryAltsAfterWrite } = await import(
     "../../services/translations/library-alt-repair.server"
   );
   const librarySnapshot = await snapshotLibraryAlts(db, shop, [mediaId]);
@@ -151,14 +152,24 @@ export async function saveImageAltTextPrimary(opts: {
       { variables: { files: [{ id: mediaId, alt: altText }] } }
     );
     const d = await r.json() as any;
-    const userErrors: Array<{ message: string }> = d.data?.fileUpdate?.userErrors ?? [];
+    // A top-level `errors` array (a throttle, a schema refusal) carries NO
+    // userErrors and a null payload: reading only userErrors made it a success.
+    const topErrors: Array<{ message: string }> = Array.isArray(d.errors) ? d.errors : [];
+    const userErrors: Array<{ message: string }> = [...topErrors, ...(d.data?.fileUpdate?.userErrors ?? [])];
     if (userErrors.length > 0) {
       return { saved: false, userErrors: userErrors.map((e) => e.message) };
     }
+    // The echo rule: `userErrors: []` means "accepted", not "stored". The
+    // echoed file must be there with the alt that was sent; otherwise nothing
+    // is mirrored or repaired and the caller reports a failed save.
+    const { fileUpdateEchoConfirms } = await import("~/utils/file-update-echo.server");
+    const echoedFiles = d.data?.fileUpdate?.files as Array<{ id?: string; alt?: string | null }> | null | undefined;
+    if (!fileUpdateEchoConfirms(echoedFiles, mediaId, altText)) {
+      return { saved: false, userErrors: ["Shopify did not confirm the alt-text write"] };
+    }
     // What Shopify STORED, where it says: the repair checks its read-back
-    // against this, and a normalised value compared with the raw input would
-    // read as a mismatch and decline the whole repair.
-    const echoed = (d.data?.fileUpdate?.files ?? []).find((f: { id?: string }) => f?.id === mediaId)?.alt;
+    // against this (and a trim-only difference is what the echo rule allows).
+    const echoed = (echoedFiles ?? []).find((f) => f?.id === mediaId)?.alt;
     if (typeof echoed === "string") stored = echoed;
   } catch (err: unknown) {
     logger.error("[saveImageAltText] fileUpdate error", { error: String(err) });
@@ -195,18 +206,21 @@ export async function saveImageAltTextPrimary(opts: {
     snapshot,
     written: [{ mediaId, alt: stored }],
   });
-  const libraryAltsPurged = await purgeLibraryAltTranslationsAfterWrite({
+  const libraryRepair = await repairLibraryAltsAfterWrite({
     gateway: new ShopifyApiGateway(admin as never, shop),
     db,
     shop,
     snapshot: librarySnapshot,
     written: [{ mediaId, alt: stored }],
   });
+  const libraryAltsPurged = libraryRepair.purged;
+  // A medium is product media OR a library file, never both: one task id.
+  const taskId = retranslationTaskId ?? libraryRepair.taskIds[0];
 
   return {
     saved: true,
     userErrors: [],
-    ...(retranslationTaskId ? { retranslationTaskId } : {}),
+    ...(taskId ? { retranslationTaskId: taskId } : {}),
     ...(libraryAltsPurged.length > 0 ? { libraryAltsPurged } : {}),
   };
 }
@@ -951,7 +965,7 @@ export async function handleGenerateAltTextFromSku(
     "../../services/translations/product-alt-repair.server"
   );
   const snapshot = await snapshotProductAlts(ctx.db, ctx.session.shop, results.map((r) => r.mediaId));
-  const { snapshotLibraryAlts, purgeLibraryAltTranslationsAfterWrite } = await import(
+  const { snapshotLibraryAlts, repairLibraryAltsAfterWrite } = await import(
     "../../services/translations/library-alt-repair.server"
   );
   const librarySnapshot = await snapshotLibraryAlts(ctx.db, ctx.session.shop, results.map((r) => r.mediaId));
@@ -1016,20 +1030,23 @@ export async function handleGenerateAltTextFromSku(
     snapshot,
     written: written.map((r) => ({ mediaId: r.mediaId, alt: r.altText })),
   });
-  // A library file's foreign translations describe the old alt: deleted
-  // (library-alt-repair.server.ts); never fails the write.
-  const libraryAltsPurged = await purgeLibraryAltTranslationsAfterWrite({
+  // A library file's foreign translations describe the old alt: re-translated
+  // (auto-translate on) or removed (library-alt-repair.server.ts); never fails
+  // the write.
+  const libraryRepair = await repairLibraryAltsAfterWrite({
     gateway: new ShopifyApiGateway(ctx.admin as never, ctx.session.shop),
     db: ctx.db,
     shop: ctx.session.shop,
     snapshot: librarySnapshot,
     written: written.map((r) => ({ mediaId: r.mediaId, alt: r.altText })),
   });
+  const libraryAltsPurged = libraryRepair.purged;
+  const allTaskIds = [...retranslationTaskIds, ...libraryRepair.taskIds];
 
   return json({
     success: true,
     updated: written.length,
-    ...(retranslationTaskIds.length > 0 ? { retranslationTaskIds } : {}),
+    ...(allTaskIds.length > 0 ? { retranslationTaskIds: allTaskIds } : {}),
     ...(libraryAltsPurged.length > 0 ? { libraryAltsPurged } : {}),
   });
 }

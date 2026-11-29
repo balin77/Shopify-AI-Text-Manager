@@ -224,9 +224,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       )
     : new Map();
   // A media-LIBRARY file picked into a variant gallery has no product repair:
-  // its foreign translations are deleted when its primary alt changes
-  // (library-alt-repair.server.ts). Read BEFORE the loop, like the snapshot above.
-  const { snapshotLibraryAlts, purgeLibraryAltTranslationsAfterWrite } = await import(
+  // its foreign translations are re-translated (auto-translate on) or removed
+  // when its primary alt changes (library-alt-repair.server.ts). Read BEFORE the loop, like the snapshot above.
+  const { snapshotLibraryAlts, repairLibraryAltsAfterWrite } = await import(
     "../services/translations/library-alt-repair.server"
   );
   const libraryAltSnapshot = isPrimary
@@ -260,13 +260,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         // repairAltsAfterWrite logs; never fails the apply.
       }
       try {
-        libraryAltsPurged = await purgeLibraryAltTranslationsAfterWrite({
+        const libraryRepair = await repairLibraryAltsAfterWrite({
           gateway: new ShopifyApiGateway(admin as never, session.shop),
           db,
           shop: session.shop,
           snapshot: libraryAltSnapshot,
           written,
         });
+        libraryAltsPurged = libraryRepair.purged;
+        retranslationTaskIds = [...retranslationTaskIds, ...libraryRepair.taskIds];
       } catch {
         // as above
       }
