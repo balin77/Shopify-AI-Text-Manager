@@ -196,12 +196,17 @@ async function deleteProductsOverLimit(shop: string, maxProducts: number): Promi
   const productsToDelete = products.slice(maxProducts);
   const productIds = productsToDelete.map((p) => p.id);
 
-  // Delete products (cascade will handle related data)
-  await db.product.deleteMany({
-    where: {
-      shop,
-      id: { in: productIds },
-    },
+  // Delete products (cascade will handle related data); the FK-less
+  // stale-translation rows go with them, in one transaction.
+  await db.$transaction(async (tx) => {
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: productIds } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: productIds } } });
+    await tx.product.deleteMany({
+      where: {
+        shop,
+        id: { in: productIds },
+      },
+    });
   });
 
   return productIds.length;
@@ -336,6 +341,10 @@ async function deletePages(shop: string): Promise<{ pages: number; translations:
       },
     });
 
+    // FK-less rows of the same resources (stale-translation baseline, retry list).
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: pageIds } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: pageIds } } });
+
     const pageResult = await tx.page.deleteMany({
       where: { shop },
     });
@@ -372,6 +381,10 @@ async function deletePolicies(shop: string): Promise<{ policies: number; transla
         resourceId: { in: policyIds },
       },
     });
+
+    // FK-less rows of the same resources (stale-translation baseline, retry list).
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: policyIds } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: policyIds } } });
 
     const policyResult = await tx.shopPolicy.deleteMany({
       where: { shop },
@@ -550,6 +563,10 @@ async function deletePagesOverLimit(shop: string, maxPages: number): Promise<{ p
         resourceId: { in: pageIds },
       },
     });
+
+    // FK-less rows of the same resources (stale-translation baseline, retry list).
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: pageIds } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: pageIds } } });
 
     const pageResult = await tx.page.deleteMany({
       where: {

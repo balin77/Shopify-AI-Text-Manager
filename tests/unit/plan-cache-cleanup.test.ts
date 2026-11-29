@@ -130,4 +130,17 @@ describe('cleanupCacheForPlan — R2 menus/metaobjects pruning', () => {
     expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalledWith({ where: want });
     expect(db.autoTranslateRetry.deleteMany).toHaveBeenCalledWith({ where: want });
   });
+
+  it('also removes baseline and retry rows of deleted pages, policies and over-limit products', async () => {
+    db.page.findMany.mockResolvedValue([{ id: 'gid://shopify/Page/1' }]);
+    db.shopPolicy.findMany.mockResolvedValue([{ id: 'gid://shopify/ShopPolicy/2' }]);
+    await cleanupCacheForPlan(shop, 'free');
+    db.page.findMany.mockResolvedValue([]);
+    db.shopPolicy.findMany.mockResolvedValue([]);
+    const calls = (db.primaryDigestBaseline.deleteMany as any).mock.calls.map((c: any[]) => c[0].where.resourceId.in);
+    expect(calls).toContainEqual(['gid://shopify/Page/1']);
+    expect(calls).toContainEqual(['gid://shopify/ShopPolicy/2']);
+    const retries = (db.autoTranslateRetry.deleteMany as any).mock.calls.map((c: any[]) => c[0].where.resourceId.in);
+    expect(retries).toContainEqual(['gid://shopify/Page/1']);
+  });
 });

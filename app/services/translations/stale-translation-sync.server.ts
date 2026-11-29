@@ -1647,10 +1647,10 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // text edited months ago). Skipped where the decision said so (the
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
-  // A claim WE won is settled even when a later step stood down (`skipWrite`):
-  // the claim advanced the row, and only our own conditional write can take it
-  // back (or put held keys back) without overwriting somebody else's.
-  if (baseline.original !== null && (!baseline.skipWrite || (baseline.claimed && baseline.rollback))) {
+  // `skipWrite` is only ever set BEFORE a claim (a save in flight, a brake that
+  // refused) or by a LOST claim, so a won claim never coexists with it: no
+  // stand-down can leave an advanced row behind that this write would skip.
+  if (baseline.original !== null && !baseline.skipWrite) {
     await persistPrimaryDigestBaseline(
       params.shop,
       baseline.id,
@@ -1900,6 +1900,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         }
       }
     }
+    const refreshesKey = (key: string) => stale.some((entry) => !entry.baselineFill && entry.key === key);
     if (stale.some((entry) => entry.baselineFill)) {
       const fills = stale.filter((entry) => entry.baselineFill);
       const present = await translatedOnShopify(
@@ -1908,7 +1909,10 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         [...new Set(fills.map((entry) => entry.locale))],
       );
       if (present === null) {
-        for (const entry of fills) held.add(entry.key);
+        // Held only where no refresh of the same key goes ahead: the hold
+        // reverts the key's baseline, and a refresh that DID run would be
+        // proven again.
+        for (const entry of fills) if (!refreshesKey(entry.key)) held.add(entry.key);
         stale = stale.filter((entry) => !entry.baselineFill);
       } else {
         stale = stale.filter(
@@ -1922,7 +1926,11 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // drops everything (the winner's run is translating the same keys).
     // Never after a brake already refused something (`skipWrite`): the row is
     // deliberately left untouched then, and a claim would advance it.
-    if (!baseline.skipWrite && (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0))) {
+    // A featured alt is the exception: its one key's refreshes (and the fills
+    // of the retry list's own) are claimed even after the limit refused some
+    // fill, so two overlapping webhooks cannot both refresh. A claim is a CAS
+    // and cannot revert another event's; the refused fills are on the retry list.
+    if (surface ? stale.length > 0 : !baseline.skipWrite && stale.some((entry) => entry.baselineFill)) {
       const won = await claimPrimaryBaseline(shop, resourceId, primaryContent, baseline);
       if (!won) {
         stale = surface ? [] : stale.filter((entry) => !entry.baselineFill);
@@ -1932,7 +1940,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         if (granted !== "granted") {
           // The claim already advanced the row; the final write puts the held
           // keys back to their ORIGINAL digests.
-          for (const entry of stale) if (entry.baselineFill) held.add(entry.key);
+          for (const entry of stale) if (entry.baselineFill && !refreshesKey(entry.key)) held.add(entry.key);
           if (granted === "spent") await deferToRetryList(stale.filter((entry) => entry.baselineFill));
           stale = stale.filter((entry) => !entry.baselineFill);
           if (granted === "spent" && dailyLimit !== null) {
