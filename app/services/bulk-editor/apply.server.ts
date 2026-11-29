@@ -749,6 +749,18 @@ async function invalidateStaleForeignTranslations(
   // exactly what this surface did before.
   if (deps.policy.autoTranslateExternalChanges) {
     if (collectRepairForKeys(deps, rowType, resourceId, keys, opts)) return;
+    // Refused for an option, option value or metafield (the group cap, or no
+    // primary locale): the text this save wrote still has to reach the
+    // sub-resource baseline, or the `products/update` webhook of this very save
+    // proves our own change and starts the translation the cap refused.
+    if (resourceTypeOverride) {
+      try {
+        const { recordOwnSubResourceBaselines } = await import("../translations/stale-translation-sync.server");
+        await recordOwnSubResourceBaselines(gateway, shop, [resourceId]);
+      } catch {
+        // best-effort
+      }
+    }
     // Refused (the group cap). Everything else falls back to the deletion,
     // but a `handle` the merchant opted into re-translating does NOT: it is
     // the one key whose stale translation is still a WORKING URL, and the

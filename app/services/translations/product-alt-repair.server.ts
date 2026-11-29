@@ -195,6 +195,19 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       productId,
       error: error instanceof Error ? error.message : String(error),
     });
+    // The caller has stood its own purge down, so the work must not vanish
+    // here (M2): every changed medium goes on the retry list for ALL languages
+    // (the wildcard is resolved by the nightly pass). Best-effort, never throws.
+    try {
+      const { deferAltsToRetryAllLocales } = await import("./shop-locales-resilient.server");
+      await deferAltsToRetryAllLocales(
+        shop,
+        changes.map((c) => c.mediaId ?? ""),
+        params.productTitle,
+      );
+    } catch {
+      // logged inside
+    }
     return {};
   }
 }

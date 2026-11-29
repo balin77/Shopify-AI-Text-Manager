@@ -2442,6 +2442,8 @@ export const es: Translation = {
         "No se pudo leer la otra mitad del texto SEO (título o descripción) desde Shopify, por lo que no se guardó nada. Tu texto se conserva: inténtalo de nuevo.",
       translationsNotMirrored:
         "{count} traducción(es) se guardaron en Shopify pero no se pudieron escribir en la caché de esta app — vuelve a cargar el elemento para verlas aquí.",
+      translationRepairIncomplete:
+        "La traducción automática no se pudo realizar para {count} campo(s) porque el texto modificado no se pudo leer desde Shopify. Las traducciones existentes no se eliminaron, pero pueden estar desactualizadas — guarda el elemento de nuevo o vuelve a cargarlo.",
       autoTranslateDailyLimit:
         "Traducciones automáticas iniciales en pausa por hoy: se alcanzó tu límite diario de {cap} elementos y {count} elementos más están en la lista de reintentos. Se traducen en el reintento nocturno en cuanto el límite lo permita.",
       batchSubmitRefused:

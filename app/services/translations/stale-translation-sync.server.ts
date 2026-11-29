@@ -96,6 +96,7 @@ import {
   isMediaImageGid,
   MEDIA_ALT_KEY,
 } from "./media-alt-baseline.server";
+import { SUB_RESOURCE_KEY, subResourceTypeOfGid } from "./sub-resource-baseline.server";
 import {
   classifyStaleTranslation,
   digestBaselineKey,
@@ -2592,6 +2593,38 @@ export async function recordOwnMediaAltBaselines(
 }
 
 /**
+ * Record the digest of sub-resources (options, option values, metafields) this
+ * app has just WRITTEN, for the paths that do not run `reconcileAfterPrimarySave`
+ * (the bulk editor's group cap): the `products/update` webhook of that very
+ * write must not prove our own change a second time and start the translation
+ * the cap refused (external-sub-resource-sync.server.ts). Reads the text that is
+ * there now. Never throws.
+ */
+export async function recordOwnSubResourceBaselines(
+  client: ShopifyGraphQLClient,
+  shop: string,
+  ids: readonly string[],
+): Promise<void> {
+  try {
+    const wanted = [...new Set(ids.filter((id) => subResourceTypeOfGid(id) !== null))];
+    if (wanted.length === 0) return;
+    const content = await currentPrimaryContent(gatewayFor(client, shop), wanted);
+    for (const id of wanted) {
+      const type = subResourceTypeOfGid(id)!;
+      const entry = content.get(id)?.[SUB_RESOURCE_KEY[type]];
+      if (!entry?.digest || !entry.value.trim()) continue;
+      await advancePrimaryBaselineAfterSave(shop, id, type, { [SUB_RESOURCE_KEY[type]]: entry }, EVERY_TRANSLATION_KEY);
+    }
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the baseline of a written option or metafield", {
+      context: "StaleTranslations",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
  * The IMAGE GID of a featured-alt repair (the in-app save path's shape: lock =
  * `featuredAltLockId(parent)`, value surface, one `alt` entry on a
  * `MediaImage`), or null for every other group.
@@ -2893,6 +2926,8 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
      *  only worth keeping if a translation is really there. */
     const needEvidence: StaleTranslation[] = [];
     let unreadableResources = 0;
+    /** What the resources whose text could not be read back owe (M2). */
+    const unaddressed: StaleTranslation[] = [];
     let declinedByReadBack = 0;
     for (const [itemResourceId, ref] of refs) {
       const resourcePrimary = primaryByResource.get(itemResourceId);
@@ -2902,6 +2937,24 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       // direction this module never errs in.
       if (!resourcePrimary) {
         unreadableResources++;
+        // Not lost: the caller has already stood its own purge down, so what
+        // this resource owes goes on the retry list (or is reported) after the
+        // loop - see `deferUnaddressedWork` (M2).
+        for (const key of wantedKeys.get(itemResourceId) ?? []) {
+          if (removeOnly.has(`${itemResourceId}${PAIR_SEP}${key}`)) continue;
+          for (const locale of foreignLocales) {
+            if (untouchable.has(tripleKey(itemResourceId, locale, key))) continue;
+            unaddressed.push({
+              key,
+              locale,
+              resourceId: ref.resourceId,
+              resourceType: ref.resourceType,
+              reason: "outdated",
+              primaryValue: "",
+              digest: null,
+            });
+          }
+        }
         continue;
       }
       for (const key of wantedKeys.get(itemResourceId) ?? []) {
@@ -3111,6 +3164,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // before has no translation to purge, so nothing else would ever translate
     // it. The retry re-reads Shopify and only FILLS an empty locale.
     if (lagged.length > 0) await deferLaggedReadBack(params, lagged);
+    if (unaddressed.length > 0) await deferUnaddressedWork(params, unaddressed, "unreadable");
 
     if (unreadableResources > 0 || declinedByReadBack > 0) {
       logger.warn("[StaleTranslations] Some entries could not be read back as written", {
@@ -3235,6 +3289,32 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       resourceId,
       error: error instanceof Error ? error.message : String(error),
     });
+    // The caller has by now stood its own purge down and the primary text is
+    // already written: without this the stale translations stayed live and the
+    // work was in no list at all (M2). Everything this save changed, in every
+    // foreign locale, goes on the retry list where the surface can be rebuilt
+    // from a row, and is reported on a Task row where it cannot.
+    try {
+      const owed: StaleTranslation[] = [];
+      for (const item of params.changed) {
+        if (item.retranslatable === false) continue;
+        const ref = refOf(params, item as StaleTranslation);
+        for (const locale of foreignLocales) {
+          owed.push({
+            key: item.key,
+            locale,
+            resourceId: ref.resourceId,
+            resourceType: ref.resourceType,
+            reason: "outdated",
+            primaryValue: "",
+            digest: null,
+          });
+        }
+      }
+      await deferUnaddressedWork(params, owed, "could_not_start");
+    } catch {
+      // Already logged inside; the save must never fail over this.
+    }
     return NOTHING;
   }
 }
@@ -3611,6 +3691,129 @@ async function deferLaggedReadBack(
     }
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not defer the entries a lagging read-back declined", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Work a repair could not even ADDRESS (the primary text could not be read back
+ * after the write, or the repair threw before it started) while its caller had
+ * already stood its own purge down (M2). Silently dropping it left the stale
+ * translations live with no list that would ever look at them.
+ *
+ *  - Where the surface can be rebuilt from a retry row (content fields on a
+ *    content type, the alt-text surfaces) the pairs go on the retry list: it
+ *    RE-READS Shopify and fills the languages that hold nothing.
+ *  - Everywhere else (sub-resources, metaobject fields, theme and menu values)
+ *    no row can reproduce the work, so it is REPORTED on a Task row the merchant
+ *    sees in the Tasks tab (`translation_repair_incomplete:<n>`). Those surfaces
+ *    keep their primary baseline un-advanced on this path, so the next change
+ *    event or the drift sweep proves the move again.
+ *
+ * Stated residual (KNOWN_ISSUES): the retry only fills EMPTY languages, so a
+ * stale translation of the OLD text that already sits in a language is
+ * corrected only by that next event, the sweep or the next save. Never throws.
+ */
+async function deferUnaddressedWork(
+  target: Pick<
+    RepairTarget,
+    | "shop"
+    | "resourceId"
+    | "resourceType"
+    | "contentKind"
+    | "taskResourceType"
+    | "resourceTitle"
+    | "translateAs"
+    | "mirror"
+    | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+  error: RetryErrorCode,
+): Promise<void> {
+  try {
+    const owed = entries.filter((entry) => entry.key !== "handle");
+    if (owed.length === 0) return;
+    const scopes = retryScopesOf(target, owed);
+    if (scopes.length === 0) {
+      await recordRepairIncomplete(target, owed);
+      return;
+    }
+    for (const scope of scopes) {
+      const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+      if (pairs.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(title ? { resourceTitle: title } : {}),
+        pairs,
+        reason: "failed",
+        error,
+      });
+    }
+  } catch (caught: unknown) {
+    logger.warn("[StaleTranslations] Could not defer the work a repair could not address", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: caught instanceof Error ? caught.message : String(caught),
+    });
+  }
+}
+
+/**
+ * One terminal Task row (per shop, resource and UTC day) saying that a repair
+ * could not be carried out and how many (resource, key, language) pairs it owed
+ * - the visible half of `deferUnaddressedWork` for surfaces no retry row can
+ * rebuild. The code is rendered in the merchant's language (`taskErrorText`).
+ * Never throws.
+ */
+export async function recordRepairIncomplete(
+  target: Pick<RepairTarget, "shop" | "resourceId" | "contentKind" | "taskResourceType" | "resourceTitle">,
+  entries: readonly StaleTranslation[],
+  now: Date = new Date(),
+): Promise<void> {
+  try {
+    const { db } = await import("../../db.server");
+    const owed = new Set(entries.map((entry) => `${entry.resourceId ?? target.resourceId}${IN_FLIGHT_SEP}${entry.key}`)).size;
+    const error = `translation_repair_incomplete:${owed}`;
+    const startOfUtcDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const existing = await db.task.findFirst({
+      where: {
+        shop: target.shop,
+        type: "translation",
+        fieldType: "autoTranslateRepairIncomplete",
+        resourceId: target.resourceId,
+        createdAt: { gte: startOfUtcDay },
+      },
+      select: { id: true },
+    });
+    if (existing) return;
+    const { getTaskExpirationDate } = await import("../../config/constants");
+    await db.task.create({
+      data: {
+        shop: target.shop,
+        type: "translation",
+        status: "completed_with_errors",
+        resourceType: target.taskResourceType ?? target.contentKind,
+        resourceId: target.resourceId,
+        resourceTitle: target.resourceTitle || target.resourceId,
+        fieldType: "autoTranslateRepairIncomplete",
+        progress: 100,
+        total: 0,
+        error,
+        completedAt: now,
+        expiresAt: getTaskExpirationDate(),
+      },
+    });
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the incomplete repair", {
       context: "StaleTranslations",
       shop: target.shop,
       resourceId: target.resourceId,

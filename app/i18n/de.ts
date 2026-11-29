@@ -2463,6 +2463,8 @@ export const de = {
         "Die andere Hälfte des SEO-Texts (Titel oder Beschreibung) konnte nicht aus Shopify gelesen werden, deshalb wurde nichts gespeichert. Dein Text bleibt erhalten – bitte versuche es nochmals.",
       translationsNotMirrored:
         "{count} Übersetzung(en) wurden bei Shopify gespeichert, konnten aber nicht in den Cache dieser App geschrieben werden — lade den Eintrag neu, damit sie hier erscheinen.",
+      translationRepairIncomplete:
+        "Die automatische Übersetzung konnte für {count} Feld(er) nicht ausgeführt werden, weil der geänderte Text nicht von Shopify gelesen werden konnte. Die bisherigen Übersetzungen wurden nicht gelöscht, sind aber möglicherweise veraltet — speichere den Eintrag nochmals oder lade ihn neu.",
       autoTranslateDailyLimit:
         "Automatische Erstübersetzungen für heute pausiert: Dein Tageslimit von {cap} Einträgen ist erreicht, {count} weitere Einträge stehen auf der Wiederholungsliste und werden in der nächtlichen Wiederholung übersetzt, sobald das Limit es zulässt.",
       batchSubmitRefused:

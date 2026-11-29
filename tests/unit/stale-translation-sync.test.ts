@@ -280,6 +280,7 @@ import {
   featuredImageAltMirror,
   reconcileStaleTranslations,
   reconcileAfterPrimarySave,
+  recordOwnSubResourceBaselines,
   repairStaleTranslations,
   recordOwnMediaAltBaselines,
   reconcileFeaturedAlt,
@@ -1603,6 +1604,74 @@ describe("in-app primary save (reconcileAfterPrimarySave)", () => {
     // Shopify's half of the evidence still stands on its own.
     expect(shopify.removeCalls).toEqual([{ keys: ["body_html"], locale: "de" }]);
   });
+
+  describe("work a repair could not address is never silently dropped (M2)", () => {
+    it("a resource whose text cannot be read back goes on the RETRY LIST for every language (content surface)", async () => {
+      // Shopify answers no node for the page: the read-back is unreadable.
+      primaryContent = {};
+      const client = {
+        graphql: vi.fn(async () => ({ ok: true, json: async () => ({ data: { translatableResourcesByIds: { edges: [] } } }) })),
+      };
+      const result = await reconcileAfterPrimarySave(saveParams({ client: client as never }));
+      await awaitDetachedRetranslations();
+      expect(result.retranslating).toBe(0);
+      const retry = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+      expect(retry.create).toMatchObject({ resourceId: PAGE, resourceType: "Page", reason: "failed", lastError: "unreadable" });
+      expect((retry.create.pairs as Array<{ key: string; locale: string }>).map((p) => `${p.locale}:${p.key}`).sort()).toEqual([
+        "de:body_html",
+        "de:title",
+        "fr:body_html",
+        "fr:title",
+      ]);
+    });
+
+    it("a surface no retry row can rebuild is REPORTED on a Task row instead (visible, in the merchant's language)", async () => {
+      primaryContent = {};
+      const client = {
+        graphql: vi.fn(async () => ({ ok: true, json: async () => ({ data: { translatableResourcesByIds: { edges: [] } } }) })),
+      };
+      await reconcileAfterPrimarySave(
+        saveParams({
+          client: client as never,
+          resourceId: "gid://shopify/Product/9",
+          resourceType: "Product",
+          contentKind: "product" as const,
+          lockId: "gid://shopify/Product/9#subResources",
+          changed: [{ resourceId: "gid://shopify/ProductOption/5", resourceType: "ProductOption", key: "name" }],
+          translateAs: { kind: "values", context: "options", sourceLocale: "de" },
+        }),
+      );
+      expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+      const created = (db.task.create.mock.calls.at(-1) as any[])[0].data;
+      expect(created).toMatchObject({
+        status: "completed_with_errors",
+        fieldType: "autoTranslateRepairIncomplete",
+        resourceId: "gid://shopify/Product/9",
+        error: "translation_repair_incomplete:1",
+      });
+    });
+
+    it("a repair that THROWS before it starts is deferred the same way - nothing deleted", async () => {
+      // The first walk over the language list throws (inside the repair's try);
+      // the deferral's own walk then works.
+      let walks = 0;
+      const foreignLocales = {
+        length: 2,
+        [Symbol.iterator]() {
+          walks++;
+          if (walks === 1) throw new Error("boom");
+          return ["de", "fr"][Symbol.iterator]();
+        },
+      };
+      const result = await reconcileAfterPrimarySave(saveParams({ foreignLocales: foreignLocales as never }));
+      expect(result.retranslating).toBe(0);
+      expect(shopify.removeCalls).toEqual([]);
+      expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
+      const retry = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+      expect(retry.create).toMatchObject({ resourceId: PAGE, reason: "failed", lastError: "could_not_start" });
+      expect((retry.create.pairs as unknown[]).length).toBe(4);
+    });
+  });
 });
 
 
@@ -1726,6 +1795,33 @@ describe("a group spanning several resources (sub-resources)", () => {
       { resourceId: OPTION, key: "name" },
       { resourceId: METAFIELD, key: "value" },
     ]);
+  });
+
+  it("with valueBaseline the save records each sub-resource's OWN baseline row (an own save is never proven again by its webhook)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
+    db.primaryDigestBaseline.upsert.mockClear();
+    await reconcileAfterPrimarySave(groupParams({ valueBaseline: true }));
+    await awaitDetachedRetranslations();
+    const rows = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).map((call) => call[0]);
+    const byId = Object.fromEntries(rows.map((row) => [row.where.shop_resourceId.resourceId, row.create]));
+    expect(byId[OPTION]).toMatchObject({ resourceType: "ProductOption", digests: { name: NEW } });
+    expect(byId[VALUE]).toMatchObject({ resourceType: "ProductOptionValue", digests: { name: NEW } });
+    expect(byId[METAFIELD]).toMatchObject({ resourceType: "Metafield", digests: { value: NEW } });
+  });
+
+  it("recordOwnSubResourceBaselines records what a save that skipped the repair wrote - sub-resource GIDs only", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
+    db.primaryDigestBaseline.upsert.mockClear();
+    await recordOwnSubResourceBaselines(client() as never, SHOP, [OPTION, METAFIELD, "gid://shopify/Product/1"]);
+    const ids = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).map((call) => call[0].where.shop_resourceId.resourceId).sort();
+    expect(ids).toEqual([METAFIELD, OPTION].sort());
+  });
+
+  it("without valueBaseline no sub-resource baseline is written (unchanged behaviour)", async () => {
+    db.primaryDigestBaseline.upsert.mockClear();
+    await reconcileAfterPrimarySave(groupParams());
+    await awaitDetachedRetranslations();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 
   it("a DECLINED value (multi-line) with no global row keeps its market override unless the merchant's purge switch is on", async () => {
