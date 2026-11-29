@@ -174,6 +174,8 @@ interface HandedEntry {
   signature: string;
   at: number;
   streak: number;
+  /** Nights the unit was chosen but held for an unreadable language: it rotates behind the others. */
+  held?: number;
 }
 /** Per shop: the signature of every unit handed over earlier. Order hint and give-up memory only. */
 const handedMemory = new Map<string, Map<string, HandedEntry>>();
@@ -204,12 +206,16 @@ interface CursorState {
   cursor: string | null;
   /** The pass in progress records baselines only (see the header). */
   baselineOnly: boolean;
-  /** Nights in a row the page read at this cursor failed. */
+  /** Nights in a row the page `failedAt` failed to read. */
   failures: number;
+  /** The start cursor of the page that failed ("" = the first page); `null` = none. */
+  failedAt?: string | null;
 }
 
-/** Failed nights at one cursor before the walk restarts from the beginning (the cursor may be refused for good). */
+/** Failed nights at one page before the sweep gives that page up (see `persistCursor`). */
 const MAX_CURSOR_FAILURES = 3;
+/** The page sizes tried for one page before it counts as failed: a smaller slice may succeed where 250 nodes do not. */
+const PAGE_SIZE_LADDER = [MEDIA_SWEEP_PAGE_SIZE, 50, 10];
 
 export async function scanMediaImages(params: {
   gateway: ShopifyApiGateway;
@@ -281,20 +287,28 @@ export async function scanMediaImages(params: {
     }
 
     const stored = await readCursor();
-    // An UNREADABLE row is a row whose mode is unknown: the safe direction is a
-    // record-only night, never a normal pass against possibly months-old digests.
-    const storedRow = stored === "error" ? null : stored;
+    // An UNREADABLE row is a row whose mode is unknown, and writing anything
+    // over it could replace a normal-mode row with an epoch (or the reverse):
+    // the night ends, reported, with NOTHING written.
+    if (stored === "error") {
+      result.failedTypes.push(MEDIA_TYPE);
+      logger.warn(
+        "[DriftScan] MEDIA_IMAGE sweep skipped - its cursor row could not be read",
+        { context: "DriftScan", shop },
+      );
+      return;
+    }
+    const storedRow = stored;
     // The mode of a pass in progress wins over the caller's: a baseline-only
     // pass that did not reach the end must finish before moves are proven.
     let baselineOnly =
-      params.baselineOnly === true ||
-      stored === "error" ||
-      !!storedRow?.baselineOnly;
+      params.baselineOnly === true || !!storedRow?.baselineOnly;
     if (policy && !policy.autoTranslateExternalChanges) baselineOnly = true;
-    // A NEW baseline-only epoch (the caller says the shop was not being swept)
-    // restarts the walk: a normal-mode cursor must not carry on in it.
+    // A NEW baseline-only epoch (the caller says so, or the policy forces it)
+    // restarts the walk from the beginning: a normal-mode cursor must not carry
+    // on in it.
     const startCursor: string | null =
-      params.baselineOnly === true && !storedRow?.baselineOnly
+      baselineOnly && !storedRow?.baselineOnly
         ? null
         : (storedRow?.cursor ?? null);
     let cursor: string | null = startCursor;
@@ -316,36 +330,18 @@ export async function scanMediaImages(params: {
     let seen = 0;
     let reachedEnd = false;
     let pages = 0;
+    let failedPage: { start: string | null; error: unknown } | null = null;
 
     for (; pages < MEDIA_SWEEP_MAX_PAGES; pages++) {
       let page: { nodes: MediaNode[]; next: string | null };
       pageStarts[pages] = cursor;
       try {
-        page = await fetchPage(cursor);
+        page = await fetchPageResilient(cursor);
       } catch (error: unknown) {
-        // A failed read ends the night and leaves the row (and its mode) where
-        // it was. Only a cursor that keeps failing is given up, and then the
-        // walk restarts in the SAME mode - never as a normal pass.
-        if (startCursor !== null) {
-          const failures = (storedRow?.failures ?? 0) + 1;
-          const giveUp = failures >= MAX_CURSOR_FAILURES;
-          await writeCursor({
-            cursor: giveUp ? null : startCursor,
-            baselineOnly,
-            failures: giveUp ? 0 : failures,
-          });
-          if (giveUp) {
-            logger.warn(
-              "[DriftScan] MEDIA_IMAGE cursor failed repeatedly - the next sweep starts from the beginning",
-              {
-                context: "DriftScan",
-                shop,
-                error: error instanceof Error ? error.message : String(error),
-              },
-            );
-          }
-        }
-        throw error;
+        // The pages BEFORE this one are still evaluated and their cursor state
+        // persisted (below); only this page is counted as failed, per page.
+        failedPage = { start: cursor, error };
+        break;
       }
       const candidates = page.nodes
         .map((node) => {
@@ -418,6 +414,21 @@ export async function scanMediaImages(params: {
     let pinPage: number | null = null;
     if (!baselineOnly && moved.length > 0) await handOver();
     await persistCursor();
+    if (failedPage) {
+      result.failedTypes.push(MEDIA_TYPE);
+      logger.warn(
+        "[DriftScan] MEDIA_IMAGE page could not be read - the pages before it were evaluated",
+        {
+          context: "DriftScan",
+          shop,
+          page: pages,
+          error:
+            failedPage.error instanceof Error
+              ? failedPage.error.message
+              : String(failedPage.error),
+        },
+      );
+    }
     logger.info("[DriftScan] MEDIA_IMAGE swept", {
       context: "DriftScan",
       shop,
@@ -441,9 +452,52 @@ export async function scanMediaImages(params: {
      * and every night hands over at least `cap` units, whose baselines advance.
      */
     async function persistCursor(): Promise<void> {
-      if (pinPage !== null) {
-        const at = pageStarts[pinPage] ?? null;
-        await writeCursor({ cursor: at, baselineOnly: false, failures: 0 });
+      const pinAt =
+        pinPage !== null ? (pageStarts[pinPage] ?? null) : undefined;
+      if (failedPage) {
+        // Per PAGE (the first one included): the counter belongs to the page
+        // that failed and survives a pin or a restart in front of it.
+        const key = failedPage.start ?? "";
+        const failures =
+          (storedRow?.failedAt === key ? storedRow.failures : 0) + 1;
+        if (failures < MAX_CURSOR_FAILURES) {
+          await writeCursor({
+            cursor: pinAt !== undefined ? pinAt : failedPage.start,
+            baselineOnly: pinAt !== undefined ? false : baselineOnly,
+            failures,
+            failedAt: key,
+          });
+          return;
+        }
+        // Given up. A smaller slice of the page was tried already, and its
+        // successor's cursor cannot be known without reading it, so the page
+        // cannot be skipped. In a baseline-only epoch the epoch stays OPEN (a
+        // record-only sweep is safe; closing it would let the pages behind this
+        // one be compared with months-old digests). In a normal pass the walk is
+        // ended and the next cycle starts from the beginning: the images behind
+        // this page are not provable until it reads again (KNOWN_ISSUES).
+        logger.warn(
+          "[DriftScan] MEDIA_IMAGE page failed repeatedly - given up for this cycle",
+          { context: "DriftScan", shop, baselineOnly },
+        );
+        if (baselineOnly) {
+          await writeCursor({
+            cursor: failedPage.start,
+            baselineOnly: true,
+            failures: MAX_CURSOR_FAILURES,
+            failedAt: key,
+          });
+        } else if (pinAt !== undefined) {
+          await writeCursor({
+            cursor: pinAt,
+            baselineOnly: false,
+            failures: 0,
+          });
+        } else await writeCursor(null);
+        return;
+      }
+      if (pinAt !== undefined) {
+        await writeCursor({ cursor: pinAt, baselineOnly: false, failures: 0 });
         return;
       }
       if (reachedEnd) await writeCursor(null);
@@ -597,7 +651,11 @@ export async function scanMediaImages(params: {
         ...all.filter((u) => !isRepeat(u)),
         ...all
           .filter((u) => isRepeat(u) && !givenUp(u))
-          .sort((a, b) => before.get(a.key)!.at - before.get(b.key)!.at),
+          .sort(
+            (a, b) =>
+              (before.get(a.key)!.held ?? 0) - (before.get(b.key)!.held ?? 0) ||
+              before.get(a.key)!.at - before.get(b.key)!.at,
+          ),
       ];
       // The units the cap leaves out stay on pages the walk has passed: the
       // cursor is pinned to the first of those pages (see `persistCursor`).
@@ -625,8 +683,11 @@ export async function scanMediaImages(params: {
       const clock = ++handoverClock;
       const handedNow = new Set<string>();
       const stoodDown = new Set<string>();
+      const heldNow = new Set<string>();
+      const limitRefused = new Set<string>();
+      let limitSpentNow = false;
       for (const unit of chosen) {
-        if (result.managedStandDown) break;
+        if (result.managedStandDown || limitSpentNow) break;
         // A language of this unit that could not be read holds the whole unit.
         if (unit.media.some((m) => read.unreadMedia.has(m.mediaId))) {
           logger.info(
@@ -637,6 +698,7 @@ export async function scanMediaImages(params: {
               unit: unit.key,
             },
           );
+          heldNow.add(unit.key);
           continue;
         }
         result.handed++;
@@ -665,7 +727,16 @@ export async function scanMediaImages(params: {
           result.managedStandDown = true;
           stoodDown.add(unit.key);
         }
+        if (outcome?.limitRefused) {
+          // The merchant's daily limit refused it: not a failed night either,
+          // and every further unit would be refused the same way.
+          limitSpentNow = true;
+          limitRefused.add(unit.key);
+        }
       }
+      // A stand-down seen now means the leftovers cannot be handed over
+      // tomorrow either: no pin (it would stall the walk).
+      if (result.managedStandDown) pinPage = null;
 
       const remembered = new Map<string, HandedEntry>();
       for (const unit of all) {
@@ -675,7 +746,21 @@ export async function scanMediaImages(params: {
           remembered.set(unit.key, {
             signature: unit.signature,
             at: clock,
-            streak: stoodDown.has(unit.key) ? prior : prior + 1,
+            streak:
+              stoodDown.has(unit.key) || limitRefused.has(unit.key)
+                ? prior
+                : prior + 1,
+          });
+        } else if (heldNow.has(unit.key)) {
+          // Held for an unreadable language: nothing was handed over, so it is
+          // no failed night, but it goes BEHIND the others from now on and
+          // cannot hold a slot of the cap night after night.
+          const prior = isRepeat(unit) ? before.get(unit.key)! : null;
+          remembered.set(unit.key, {
+            signature: unit.signature,
+            at: clock,
+            streak: prior?.streak ?? 0,
+            held: (prior?.held ?? 0) + 1,
           });
         } else if (isRepeat(unit))
           remembered.set(unit.key, before.get(unit.key)!);
@@ -714,7 +799,12 @@ export async function scanMediaImages(params: {
       })) as { digests?: unknown } | null;
       if (!row) return null;
       const digests = row.digests as
-        | { cursor?: unknown; baselineOnly?: unknown; failures?: unknown }
+        | {
+            cursor?: unknown;
+            baselineOnly?: unknown;
+            failures?: unknown;
+            failedAt?: unknown;
+          }
         | null
         | undefined;
       return {
@@ -724,6 +814,8 @@ export async function scanMediaImages(params: {
             : null,
         baselineOnly: digests?.baselineOnly === true,
         failures: typeof digests?.failures === "number" ? digests.failures : 0,
+        failedAt:
+          typeof digests?.failedAt === "string" ? digests.failedAt : null,
       };
     } catch {
       return "error";
@@ -738,7 +830,7 @@ export async function scanMediaImages(params: {
   async function writeCursor(state: CursorState | null): Promise<boolean> {
     try {
       const { db } = await import("../../db.server");
-      if (!state || (!state.cursor && !state.baselineOnly)) {
+      if (!state || (!state.cursor && !state.baselineOnly && !state.failures)) {
         await db.primaryDigestBaseline.deleteMany({
           where: { shop, resourceId: CURSOR_ROW_ID },
         });
@@ -748,6 +840,7 @@ export async function scanMediaImages(params: {
         cursor: state.cursor,
         baselineOnly: state.baselineOnly,
         failures: state.failures,
+        failedAt: state.failedAt ?? null,
       };
       await db.primaryDigestBaseline.upsert({
         where: { shop_resourceId: { shop, resourceId: CURSOR_ROW_ID } },
@@ -770,8 +863,24 @@ export async function scanMediaImages(params: {
     }
   }
 
+  /** One page, with smaller slices as the fallback: the first size that answers wins. */
+  async function fetchPageResilient(
+    after: string | null,
+  ): Promise<{ nodes: MediaNode[]; next: string | null }> {
+    let last: unknown;
+    for (const size of PAGE_SIZE_LADDER) {
+      try {
+        return await fetchPage(after, size);
+      } catch (error: unknown) {
+        last = error;
+      }
+    }
+    throw last;
+  }
+
   async function fetchPage(
     after: string | null,
+    first: number = MEDIA_SWEEP_PAGE_SIZE,
   ): Promise<{ nodes: MediaNode[]; next: string | null }> {
     const response = await gateway.graphql(
       `#graphql
@@ -786,7 +895,7 @@ export async function scanMediaImages(params: {
             pageInfo { hasNextPage endCursor }
           }
         }`,
-      { variables: { first: MEDIA_SWEEP_PAGE_SIZE, after } },
+      { variables: { first, after } },
     );
     const payload = (await response.json()) as {
       data?: {

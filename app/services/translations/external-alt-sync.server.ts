@@ -134,6 +134,8 @@ export interface ExternalAltResult {
   taskIds: string[];
   /** The managed AI refused (budget, consent, kill switch): shop-wide, the caller's other units would be refused too. */
   managedStandDown?: boolean;
+  /** The merchant's daily limit refused the unit (nothing was started, the fills are on the retry list). */
+  limitRefused?: boolean;
 }
 
 const NONE: ExternalAltResult = { moved: 0, started: 0, taskIds: [] };
@@ -388,7 +390,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     // as they are (the move stays provable at the next event).
     await deferFills("limit");
     await reportFirstFillRefused(shop, productId, db, dailyLimit);
-    return { ...NONE, moved: moved.length };
+    return { ...NONE, moved: moved.length, limitRefused: true };
   }
 
   const standTarget = { ...repairTarget(moved.map((m) => m.mediaId)) };
@@ -478,7 +480,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
         await deferFills("limit");
         await reportFirstFillRefused(shop, productId, db, dailyLimit);
       }
-      return { ...NONE, moved: moved.length };
+      return { ...NONE, moved: moved.length, ...(granted === "spent" ? { limitRefused: true } : {}) };
     }
   }
 
