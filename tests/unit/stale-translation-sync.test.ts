@@ -1864,7 +1864,7 @@ describe("a group spanning several resources (sub-resources)", () => {
       expect(row.where.shop_resourceId).toEqual({ shop: SHOP, resourceId: MEDIA });
       expect(row.create).toMatchObject({ resourceType: "MediaImage", contentKind: "product", reason: "failed" });
       expect(row.create.pairs).toEqual([{ key: "alt", locale: "fr" }]);
-      expect(row.create.resourceTitle).toMatch(/\(alt\)$/);
+      expect(row.create.resourceTitle).toBe("Kumiko Box");
     });
 
     it("a MANAGED refusal defers the pairs (attempt untouched) and deletes nothing", async () => {
@@ -1938,7 +1938,7 @@ describe("a group spanning several resources (sub-resources)", () => {
     });
 
     it("retry of a PRODUCT medium fills only the empty language, through the product mirror", async () => {
-      db.productImage.findFirst.mockResolvedValue({ productId: "gid://shopify/Product/9001", product: { title: "Box" } });
+      db.productImage.findMany.mockResolvedValue([{ productId: "gid://shopify/Product/9001", product: { title: "Box" } }] as never);
       const outcome = await retryAutoTranslation({
         ...(retryRow({}) as any),
         client: retryClient({ present: ["de"] }),
@@ -1959,7 +1959,7 @@ describe("a group spanning several resources (sub-resources)", () => {
     });
 
     it("retry of a LIBRARY file writes the library mirror", async () => {
-      db.mediaLibraryImage.findFirst.mockResolvedValue({ id: MEDIA });
+      db.mediaLibraryImage.findFirst.mockResolvedValue({ id: MEDIA, usageKind: "unused" });
       db.contentTranslation.upsert.mockClear();
       await retryAutoTranslation({
         ...(retryRow({}) as any),
@@ -1991,10 +1991,55 @@ describe("a group spanning several resources (sub-resources)", () => {
       expect(upsert.create).toMatchObject({ resourceId: PARENT, resourceType: "Collection", key: "image_alt_text", locale: "fr" });
     });
 
-    it("a medium that is gone settles the row — nothing is owed to it", async () => {
+    it("a medium in NO cache that Shopify still knows is unclear: a failed attempt, never 'settled' and never the library mirror", async () => {
+      // e.g. an initial sync deleted the ProductImage rows a moment ago
+      const client = retryClient({ present: [] });
+      const base = (client as any).graphql;
+      (client as any).graphql = vi.fn(async (q: string, o?: any) =>
+        q.includes("retryAltMediaExists") ? { json: async () => ({ data: { node: { id: MEDIA } } }) } : base(q, o),
+      );
+      await expect(
+        retryAutoTranslation({
+          ...(retryRow({}) as any),
+          client,
+          resourceId: MEDIA,
+          resourceType: "MediaImage",
+          contentKind: "product",
+        }),
+      ).rejects.toThrow();
+      expect(db.autoTranslateRetry.delete).not.toHaveBeenCalled();
+      expect(ai.translateValues).not.toHaveBeenCalled();
+    });
+
+    it("a library row of usageKind 'product' is NOT proof of a library file (no stray ContentTranslation row)", async () => {
+      db.mediaLibraryImage.findFirst.mockResolvedValue({ id: MEDIA, usageKind: "product" });
+      const client = retryClient({ present: [] });
+      const base = (client as any).graphql;
+      (client as any).graphql = vi.fn(async (q: string, o?: any) =>
+        q.includes("retryAltMediaExists") ? { json: async () => ({ data: { node: { id: MEDIA } } }) } : base(q, o),
+      );
+      db.contentTranslation.upsert.mockClear();
+      await expect(
+        retryAutoTranslation({
+          ...(retryRow({}) as any),
+          client,
+          resourceId: MEDIA,
+          resourceType: "MediaImage",
+          contentKind: "product",
+        }),
+      ).rejects.toThrow();
+      expect(db.contentTranslation.upsert).not.toHaveBeenCalled();
+    });
+
+    it("a medium Shopify no longer knows settles the row", async () => {
+      const client = retryClient({ present: [] });
+      const base = (client as any).graphql;
+      (client as any).graphql = vi.fn(async (q: string, o?: any) =>
+        q.includes("retryAltMediaExists") ? { json: async () => ({ data: { node: null } }) } : base(q, o),
+      );
       const outcome = await retryAutoTranslation({
         ...(retryRow({}) as any),
-        client: retryClient({ present: [] }),
+        client,
         resourceId: MEDIA,
         resourceType: "MediaImage",
         contentKind: "product",

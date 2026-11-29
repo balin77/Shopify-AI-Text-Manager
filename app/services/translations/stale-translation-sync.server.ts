@@ -46,7 +46,7 @@
 
 import { backgroundAdmin } from "~/utils/offline-admin.server";
 import { randomUUID } from "node:crypto";
-import { featuredAltLockId, mediaAltLockId, altTextSyncShieldId } from "./translation-locks.shared";
+import { featuredAltLockId, mediaAltLockId, altTextLockId, altTextSyncShieldId } from "./translation-locks.shared";
 import { logger } from "../../utils/logger.server";
 import {
   markTranslationSaved,
@@ -3479,13 +3479,10 @@ function retryScopesOf(
   entries: readonly StaleTranslation[],
 ): RetryScope[] {
   const alt = altRetryKind(target, entries);
-  // An alt row is listed in the settings card by its owner's name plus "(alt)":
-  // several rows of one product (one per medium) must not read as duplicates.
-  const withTitle = (scope: RetryScope): RetryScope => {
-    const base = target.resourceTitle || (alt ? target.resourceId : "");
-    if (!base) return scope;
-    return { ...scope, resourceTitle: alt ? `${base} (alt)` : base };
-  };
+  // An alt row is marked in the settings card by the card itself, in the
+  // merchant's language (it recognises the row by its id), never in the title.
+  const withTitle = (scope: RetryScope): RetryScope =>
+    target.resourceTitle ? { ...scope, resourceTitle: target.resourceTitle } : scope;
   if (alt === "featured") {
     return [
       withTitle({
@@ -3517,6 +3514,18 @@ function retryScopesOf(
     ];
   }
   return [];
+}
+
+/** A readable name for an alt row without a title (a library file: its filename). Never throws. */
+async function readableAltTitle(shop: string, scope: RetryScope): Promise<string | undefined> {
+  if (scope.resourceType !== "MediaImage") return undefined;
+  try {
+    const { db } = await import("../../db.server");
+    const row = await db.mediaLibraryImage.findFirst({ where: { id: scope.resourceId, shop }, select: { filename: true } });
+    return row?.filename || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -3559,12 +3568,13 @@ async function recordUndelivered(
         toPairs(scope.entries).filter((pair) => !undeliveredIds.has(`${pair.locale}\u0000${pair.key}`)),
       );
       if (here.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
       await enqueueTranslationRetry({
         shop: target.shop,
         resourceId: scope.resourceId,
         resourceType: scope.resourceType,
         contentKind: scope.contentKind,
-        ...(scope.resourceTitle ? { resourceTitle: scope.resourceTitle } : {}),
+        ...(title ? { resourceTitle: title } : {}),
         pairs: here,
         reason: "failed",
         ...(error ? { error } : {}),
@@ -3649,10 +3659,15 @@ export async function retryAutoTranslation(params: {
     await settleTranslationRetry(retryId, { handed: params.pairs, remaining: [] });
     return "settled";
   }
-  const flightId = alt?.target.resourceId ?? resourceId;
-  const savedKey = alt?.target.lockId ?? flightId;
-  if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${flightId}`)) return postpone();
-  if (isTranslationRecentlySaved(savedKey)) return postpone();
+  const owners = alt?.ownerIds ?? [resourceId];
+  for (const owner of owners) {
+    if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${owner}`)) return postpone();
+    // The lock keys the repairs of this alt may hold under that owner.
+    const keys = alt?.mediaId && owner !== alt.mediaId
+      ? [mediaAltLockId(owner, alt.mediaId), altTextLockId(owner)]
+      : [owner === alt?.ownerIds?.[0] && alt.target.lockId ? alt.target.lockId : owner];
+    if (keys.some((key) => isTranslationRecentlySaved(key))) return postpone();
+  }
 
   const policy = await loadTranslationChangePolicy(shop);
   if (!policy.autoTranslateExternalChanges) return postpone();
@@ -3829,6 +3844,9 @@ interface AltRetryResolved {
   /** The Shopify resource the alt text lives on (MediaImage / CollectionImage / ArticleImage). */
   readId: string;
   syncShieldId?: string;
+  /** Every product (or the file itself) whose repairs of this alt may run — in-flight and lock keys. */
+  ownerIds?: string[];
+  mediaId?: string;
 }
 
 /**
@@ -3866,6 +3884,7 @@ async function resolveAltRetryTarget(params: {
     if (!imageId) return null;
     return {
       readId: imageId,
+      ownerIds: [parentId],
       target: {
         resourceId: parentId,
         resourceType: params.resourceType,
@@ -3877,36 +3896,67 @@ async function resolveAltRetryTarget(params: {
     };
   }
   const mediaId = params.resourceId;
-  const image = await db.productImage.findFirst({
+  // EVERY product that owns this medium: a repair of the same medium may run
+  // under any of them (its own lock and in-flight key), and the retry must
+  // see all of them. Deterministic order; the first is the retry's owner.
+  const images = await db.productImage.findMany({
     where: { mediaId, product: { shop } },
+    orderBy: { productId: "asc" },
     select: { productId: true, product: { select: { title: true } } },
   });
-  if (image) {
+  if (images.length > 0) {
+    const first = images[0];
     return {
       readId: mediaId,
-      syncShieldId: altTextSyncShieldId(image.productId),
+      syncShieldId: altTextSyncShieldId(first.productId),
+      ownerIds: images.map((row: { productId: string }) => row.productId),
+      mediaId,
       target: {
-        resourceId: image.productId,
+        resourceId: first.productId,
         resourceType: "Product",
         contentKind: "product",
-        resourceTitle: params.resourceTitle || image.product?.title || image.productId,
-        lockId: mediaAltLockId(image.productId, mediaId),
-        mirror: productImageAltMirror(shop, image.productId),
+        resourceTitle: params.resourceTitle || first.product?.title || first.productId,
+        lockId: mediaAltLockId(first.productId, mediaId),
+        mirror: productImageAltMirror(shop, first.productId),
       },
     };
   }
-  const library = await db.mediaLibraryImage.findFirst({ where: { id: mediaId, shop }, select: { id: true } });
-  if (!library) return null;
-  return {
-    readId: mediaId,
-    target: {
-      resourceId: mediaId,
-      resourceType: "MediaImage",
-      contentKind: "product",
-      ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
-      mirror: contentTranslationMirror(shop),
-    },
-  };
+  // A library file needs PROOF (no ProductImage row AND a library cache row of
+  // an explicit library kind): a gap in the product cache (an initial sync
+  // deletes and recreates the rows) or a `product`/`unknown` library row must
+  // never send a product medium's alt into the library mirror (a stray row).
+  const { isLibraryOnlyMedia } = await import("./library-alt-repair.server");
+  if (await isLibraryOnlyMedia(db, shop, mediaId)) {
+    return {
+      readId: mediaId,
+      ownerIds: [mediaId],
+      mediaId,
+      target: {
+        resourceId: mediaId,
+        resourceType: "MediaImage",
+        contentKind: "product",
+        ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
+        mirror: contentTranslationMirror(shop),
+      },
+    };
+  }
+  // In neither cache, or in a way that proves nothing: "gone" needs Shopify's
+  // word. A MediaImage Shopify no longer knows is owed nothing; anything else
+  // is unclear NOW and counts as a failed attempt (it ends `exhausted` with a
+  // code the card shows, never as a silent "settled").
+  const response = await (params.client as never as ShopifyGraphQLClient).graphql(
+    `#graphql
+      query retryAltMediaExists($id: ID!) {
+        node(id: $id) {
+          id
+        }
+      }`,
+    { variables: { id: mediaId } },
+  );
+  const payload = (await response.json()) as { data?: { node?: { id?: string } | null }; errors?: unknown[] };
+  if (payload.errors?.length || !payload.data) throw new Error("medium existence not readable");
+  if (payload.data.node === null) return null;
+  throw new Error("medium not resolvable in the product or library cache");
 }
 
 // ─── Purge ────────────────────────────────────────────────────────────────

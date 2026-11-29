@@ -1263,6 +1263,7 @@ export const es: Translation = {
     autoTranslateDailyLimitPlaceholder: "Sin límite",
     autoTranslateDailyLimitInvalid: "Un número entero a partir de 1, o vacío para no tener límite.",
     autoTranslateRetrySummary: "Lista de reintentos: {pending} en espera, {exhausted} fallidos definitivamente.",
+    autoTranslateRetryAltSuffix: "(texto alternativo)",
     autoTranslateRetryErrors: {
       not_delivered: "La traducción por IA no se completó.",
       could_not_start: "No se pudo iniciar la traducción.",
