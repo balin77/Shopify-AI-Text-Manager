@@ -131,13 +131,15 @@ vi.mock("../../app/db.server", () => ({ db, default: db }));
 
 // The managed-AI gate's static decision. `null` = the real resolver (which, for
 // the fake settings above, answers BYO `noKey` — no stand-down).
-const gate = vi.hoisted(() => ({ refusal: null as null | string }));
+const gate = vi.hoisted(() => ({ refusal: null as null | string, pass: 0 }));
 vi.mock("../../app/services/ai/ai-credentials.server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../app/services/ai/ai-credentials.server")>();
   return {
     ...actual,
     resolveAiCredentials: vi.fn((args: Parameters<typeof actual.resolveAiCredentials>[0]) =>
-      gate.refusal ? ({ ok: false, reason: gate.refusal } as never) : actual.resolveAiCredentials(args),
+      gate.refusal && gate.pass-- <= 0
+        ? ({ ok: false, reason: gate.refusal } as never)
+        : actual.resolveAiCredentials(args),
     ),
   };
 });
@@ -365,6 +367,7 @@ beforeEach(() => {
   db.task.findFirst.mockResolvedValue(null);
   db.task.delete.mockClear();
   gate.refusal = null;
+  gate.pass = 0;
   db.primaryDigestBaseline.findUnique.mockReset();
   db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
   db.primaryDigestBaseline.upsert.mockClear();
@@ -3407,6 +3410,30 @@ describe("the primary baseline is evidence for the drift sweep — REAL reconcil
     db.primaryDigestBaseline.findMany.mockResolvedValue([{ resourceId: PAGE2, digests: { title: OLD, body_html: OLD } }]);
     const { result: swept } = await sweepOnce(PAGE2);
     expect(swept.handed).toBe(1);
+  });
+
+  it("K2b: a claim that was WON and then stood down is taken back — conditionally", async () => {
+    policy.autoTranslateExternalChanges = true;
+    policy.purgeOnPrimaryChange = false;
+    policy.autoTranslateDailyLimit = null;
+    // the brake's own gate check passes, the repair's gate refuses
+    gate.refusal = "consentMissing";
+    gate.pass = 1;
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { title: OLD, body_html: OLD } });
+
+    const result = await reconcileStaleTranslations(
+      baseParams({ ...({} as object), resourceId: "gid://shopify/Page/79", resourceType: "Page", contentKind: "page", client: { graphql: vi.fn(async () => ({ json: async () => ({ data: { translatableResource: { l0: [] } } }) })) } as never, translations: [], previousDigests: {}, foreignLocales: ["de"] }),
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBeTruthy();
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    // 1: the claim (equals the original), 2: the rollback (equals what the claim wrote)
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].where.digests.equals).toEqual({ title: OLD, body_html: OLD });
+    expect(calls[1][0].where.digests.equals).toEqual({ title: NEW, body_html: NEW });
+    expect(calls[1][0].data.digests).toEqual({ title: OLD, body_html: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 });
 

@@ -55,6 +55,7 @@
  *    than looking like a shop with nothing to do.
  */
 
+import { createHash } from "node:crypto";
 import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import { logger } from "../../utils/logger.server";
 import type { SyncedTranslation, PrimaryContentEntry, StaleTranslation } from "./stale-translations.shared";
@@ -135,10 +136,15 @@ interface Candidate {
 }
 
 function staleSignature(entries: ReadonlyArray<{ key: string; locale: string; digest?: string | null }>): string {
-  return entries
-    .map((entry) => `${entry.locale}/${entry.key}/${entry.digest ?? ""}`)
-    .sort()
-    .join("|");
+  // A hash, not the list: the memory holds up to 1000 of these per type.
+  return createHash("sha1")
+    .update(
+      entries
+        .map((entry) => `${entry.locale}/${entry.key}/${entry.digest ?? ""}`)
+        .sort()
+        .join("|"),
+    )
+    .digest("hex");
 }
 
 export interface DriftScanResult {
@@ -533,7 +539,8 @@ export async function scanTranslationDrift(params: {
         if (handedNow.has(id)) remembered.set(id, { signature: candidate.signature, at: clock });
         else if (isRepeat(candidate)) remembered.set(id, before.get(id)!);
       }
-      handedMemory.set(memoryKey, remembered);
+      if (remembered.size === 0) handedMemory.delete(memoryKey);
+      else handedMemory.set(memoryKey, remembered);
     }
 
     /**

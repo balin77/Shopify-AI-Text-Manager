@@ -391,7 +391,7 @@ describe("handover bookkeeping of the sweep", () => {
   });
 });
 
-describe("a failed policy lookup is not cached", () => {
+describe("a failed policy lookup holds and is not cached", () => {
   it("the next call still holds", async () => {
     const { loadDigestsToHold } = await import("../../app/services/translations/stale-translation-sync.server");
     seed(OLD);
@@ -399,9 +399,12 @@ describe("a failed policy lookup is not cached", () => {
     db.aISettings.findUnique = async () => {
       throw new Error("blink");
     };
+    // a blink HOLDS: advancing would consume the proof for good
+    expect(Object.values(await loadDigestsToHold(SHOP, PAGE, "Page"))).toEqual([OLD]);
+    // …and is not cached: a real "switch off" answer is honoured at once
+    db.aISettings.findUnique = async () => ({ autoTranslateExternalChanges: false, subscriptionPlan: "max" });
     expect(await loadDigestsToHold(SHOP, PAGE, "Page")).toEqual({});
     db.aISettings.findUnique = original;
-    expect(Object.values(await loadDigestsToHold(SHOP, PAGE, "Page"))).toEqual([OLD]);
   });
 });
 

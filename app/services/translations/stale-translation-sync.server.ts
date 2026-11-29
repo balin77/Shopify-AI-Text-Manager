@@ -1066,7 +1066,11 @@ async function digestHoldEnabled(shop: string): Promise<boolean> {
   if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) return cached.hold;
   const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
   const policy = await loadTranslationChangePolicy(shop);
-  if (policy === DEFAULT_POLICY) return false;
+  // A FAILED lookup holds (and is not cached): letting one database blink
+  // advance the digests would consume the proof for good, while holding for a
+  // shop that really has the switch off costs nothing — its next successful
+  // minute advances them again.
+  if (policy === DEFAULT_POLICY) return true;
   holdPolicyCache.set(shop, { at: Date.now(), hold: policy.autoTranslateExternalChanges });
   return policy.autoTranslateExternalChanges;
 }
@@ -1201,6 +1205,16 @@ async function persistPrimaryDigestBaseline(
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
+    if (baseline.rollback) {
+      // Taking back OUR claim: only if the row still holds exactly what that
+      // claim wrote. Anyone who advanced it since (another event, a save) has
+      // a newer truth that an unconditional write would overwrite.
+      const { count } = await db.primaryDigestBaseline.updateMany({
+        where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
+        data: { digests: target },
+      });
+      return count === 1;
+    }
     await db.primaryDigestBaseline.upsert({
       where: { shop_resourceId: { shop, resourceId } },
       create: { shop, resourceId, resourceType, digests: target },
@@ -1586,6 +1600,7 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // provable the night the budget is back.
   if (outcome.managedStandDown) {
     for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
   }
 
   // AFTER the decision, on every path that reached one — including "nothing
@@ -1612,6 +1627,9 @@ interface BaselineState {
   stored: Record<string, string> | null;
   held: Set<string>;
   skipWrite: boolean;
+  /** The run stood down on a managed refusal: whatever a claim advanced is
+   *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
+  rollback?: boolean;
   db: typeof import("../../db.server").db | null;
 }
 
