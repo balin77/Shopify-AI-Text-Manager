@@ -46,7 +46,7 @@
 
 import { backgroundAdmin } from "~/utils/offline-admin.server";
 import { randomUUID } from "node:crypto";
-import { featuredAltLockId, mediaAltLockId, altTextLockId, altTextSyncShieldId } from "./translation-locks.shared";
+import { featuredAltLockId, mediaAltLockId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translation-locks.shared";
 import { logger } from "../../utils/logger.server";
 import {
   markTranslationSaved,
@@ -3663,9 +3663,18 @@ export async function retryAutoTranslation(params: {
   for (const owner of owners) {
     if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${owner}`)) return postpone();
     // The lock keys the repairs of this alt may hold under that owner.
-    const keys = alt?.mediaId && owner !== alt.mediaId
-      ? [mediaAltLockId(owner, alt.mediaId), altTextLockId(owner)]
-      : [owner === alt?.ownerIds?.[0] && alt.target.lockId ? alt.target.lockId : owner];
+    // The bare MediaImage GID too (the image manager marks it, and its market
+    // variant), beside the per-product keys.
+    const keys =
+      alt?.mediaId && owner !== alt.mediaId
+        ? [
+            mediaAltLockId(owner, alt.mediaId),
+            marketLayerLockId(mediaAltLockId(owner, alt.mediaId)),
+            altTextLockId(owner),
+            alt.mediaId,
+            marketLayerLockId(alt.mediaId),
+          ]
+        : [owner === alt?.ownerIds?.[0] && alt.target.lockId ? alt.target.lockId : owner];
     if (keys.some((key) => isTranslationRecentlySaved(key))) return postpone();
   }
 
@@ -3944,7 +3953,7 @@ async function resolveAltRetryTarget(params: {
   // word. A MediaImage Shopify no longer knows is owed nothing; anything else
   // is unclear NOW and counts as a failed attempt (it ends `exhausted` with a
   // code the card shows, never as a silent "settled").
-  const response = await (params.client as never as ShopifyGraphQLClient).graphql(
+  const response = await params.client.graphql(
     `#graphql
       query retryAltMediaExists($id: ID!) {
         node(id: $id) {

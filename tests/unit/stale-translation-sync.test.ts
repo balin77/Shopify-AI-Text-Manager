@@ -2031,6 +2031,26 @@ describe("a group spanning several resources (sub-resources)", () => {
       expect(db.contentTranslation.upsert).not.toHaveBeenCalled();
     });
 
+    it("node null TOGETHER with errors is no proof of absence: it throws", async () => {
+      const client = retryClient({ present: [] });
+      const base = (client as any).graphql;
+      (client as any).graphql = vi.fn(async (q: string, o?: any) =>
+        q.includes("retryAltMediaExists")
+          ? { json: async () => ({ data: { node: null }, errors: [{ message: "Throttled" }] }) }
+          : base(q, o),
+      );
+      await expect(
+        retryAutoTranslation({
+          ...(retryRow({}) as any),
+          client,
+          resourceId: MEDIA,
+          resourceType: "MediaImage",
+          contentKind: "product",
+        }),
+      ).rejects.toThrow();
+      expect(db.autoTranslateRetry.delete).not.toHaveBeenCalled();
+    });
+
     it("a medium Shopify no longer knows settles the row", async () => {
       const client = retryClient({ present: [] });
       const base = (client as any).graphql;
