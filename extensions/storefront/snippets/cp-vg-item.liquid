@@ -22,6 +22,10 @@
              measured on a shop (see CLAUDE.md, variant gallery alt text): no hit
              (other id type, a library file that is no product medium, an empty
              alt there) leaves the alt exactly as it was before
+    lp       request.locale.primary of the caller (`render` isolates scope). The
+             product.media lookup only runs when it is exactly false: in the
+             primary language the metafield alt IS the right one and the lookup
+             would cost render time for nothing. nil (unknown) = no lookup
     fb       fallback alt text (variant.title or product.title); the object's
              alt is the product.media alt, else `alt`, else the alt of `m`
              itself (a variant's main image: its own alt before the title), else fb
@@ -64,7 +68,7 @@
 {%- endcomment -%}
 {%- capture cp_i_out -%}
   {%- assign cp_i_alt = alt | default: m.alt | default: fb -%}
-  {%- if pm != blank and m.id != blank -%}
+  {%- if lp == false and pm != blank and m.id != blank -%}
     {%- assign cp_i_pm = pm | where: 'id', m.id | first -%}
     {%- if cp_i_pm.alt != blank -%}{%- assign cp_i_alt = cp_i_pm.alt -%}{%- endif -%}
   {%- endif -%}

@@ -57,8 +57,9 @@
                 {%- if cp_has_any %},{% endif -%}
                 {%- assign cp_w = img.preview_image.width  | default: img.width -%}
                 {%- assign cp_h = img.preview_image.height | default: img.height -%}
-                {%- assign cp_img_alt = variant.title -%}
-                {%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}
+                {%- assign cp_img_alt = img.alt | default: variant.title -%}
+                {%- assign cp_img_pm = nil -%}
+                {%- if request.locale.primary == false and img.id != blank -%}{%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}{%- endif -%}
                 {%- if cp_img_pm.alt != blank -%}{%- assign cp_img_alt = cp_img_pm.alt -%}{%- endif -%}
                 {
                   "src_400":  {{ img | image_url: width: 400  | json | replace: '<', '\u003c' }},
@@ -139,8 +140,9 @@
             {%- if cp_src != blank -%}
               {%- assign cp_w = img.preview_image.width  | default: img.width -%}
               {%- assign cp_h = img.preview_image.height | default: img.height -%}
-              {%- assign cp_img_alt = current_variant.title -%}
-              {%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}
+              {%- assign cp_img_alt = img.alt | default: current_variant.title -%}
+              {%- assign cp_img_pm = nil -%}
+              {%- if request.locale.primary == false and img.id != blank -%}{%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}{%- endif -%}
               {%- if cp_img_pm.alt != blank -%}{%- assign cp_img_alt = cp_img_pm.alt -%}{%- endif -%}
               <button
                 class="cp-gallery__thumb{% if forloop.first and current_variant.featured_image == blank %} is-active{% endif %}"

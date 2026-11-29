@@ -326,7 +326,7 @@ const READ_BY_CONTROLLER = [
 /** Properties of a video source entry. */
 const READ_BY_CONTROLLER_SOURCE = ['src', 'mime'];
 
-const SNIPPET_PARAMS = ['m', 'kind', 'alt', 'pm', 'fb', 'url', 'model', 'preview'];
+const SNIPPET_PARAMS = ['m', 'kind', 'alt', 'pm', 'lp', 'fb', 'url', 'model', 'preview'];
 
 // The cut of Shopify's snippet annotation, printed inline (no extra assign: every assign counts
 // against Shopify's memory limit). The emptiness test is `contains '"type"'`: an emitted object

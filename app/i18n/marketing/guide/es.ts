@@ -742,7 +742,7 @@ export const guideEs: GuideCopy = {
           heading: "Mostrarlas en la tienda",
           paragraphs: [
             "Para que los visitantes vean las galerías por variante, activa el app embed «Galería de variantes» en el editor de temas. Adopta los ajustes de la galería de tu tema. Si aparecen dos galerías superpuestas, introduce en el embed el selector CSS de la galería de tu tema.",
-            "En la tienda, la galería por variante muestra el texto alternativo de cada imagen en el idioma del visitante, siempre que la imagen pertenezca también a las imágenes propias del producto. La imagen principal de una variante muestra su propio texto alternativo. Solo una imagen que existe únicamente en tu biblioteca de archivos conserva allí el texto alternativo de tu idioma principal.",
+            "En otro idioma, la galería por variante de la tienda prefiere el texto alternativo traducido de las imágenes propias del producto cuando está disponible; si no, el texto alternativo se queda como estaba. Para la imagen principal de una variante se usa, si es posible, su propio texto alternativo; si no, el título de la variante. Las imágenes que solo están en tu biblioteca de archivos siguen mostrando el texto alternativo de tu idioma principal.",
           ],
         },
       ],
