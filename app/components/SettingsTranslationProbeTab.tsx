@@ -17,6 +17,7 @@ import { Card, Text, BlockStack, Button, Banner, InlineStack, Checkbox } from "@
 import { MarketProbeCard } from "./MarketProbeCard";
 import { ThemeImageProbeCard } from "./ThemeImageProbeCard";
 import { ImageStampProbeCard } from "./ImageStampProbeCard";
+import { AltTimingProbeCard } from "./AltTimingProbeCard";
 import { appFetch } from "../utils/app-fetch";
 
 interface KeyStats {
@@ -1513,6 +1514,8 @@ export function SettingsTranslationProbeTab() {
       <ThemeImageProbeCard />
 
       <ImageStampProbeCard />
+
+      <AltTimingProbeCard />
 
       <MenuTranslationProbeCard />
 
