@@ -181,7 +181,7 @@ describe("TranslationDriftAutoRunService.tick", () => {
   });
 
   it("counts a sweep that could not establish silence as INCOMPLETE", async () => {
-    findMany.mockResolvedValue([DUE_SHOP]);
+    findMany.mockResolvedValue([{ shop: DUE_SHOP.shop, lastTranslationScanAt: new Date("2026-08-23T11:00:00Z") }]);
     scan.mockResolvedValue({
       changed: 0,
       handed: 0,
@@ -196,5 +196,84 @@ describe("TranslationDriftAutoRunService.tick", () => {
     // failed — the shop is still stamped, so nothing else would say it.
     expect(stats.incomplete).toBe(1);
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it("stamps a normal shop BEFORE its sweep, but a baseline-only shop only after it", async () => {
+    const order: string[] = [];
+    update.mockImplementation(async () => {
+      order.push("stamp");
+      return {};
+    });
+    scan.mockImplementation(async () => {
+      order.push("scan");
+      return { changed: 0, handed: 0, failedTypes: [], truncatedTypes: [] };
+    });
+    const service = await loadService();
+    const now = new Date("2026-08-24T12:00:00Z");
+
+    findMany.mockResolvedValue([{ shop: DUE_SHOP.shop, lastTranslationScanAt: new Date("2026-08-23T11:00:00Z") }]);
+    await service.tick(now);
+    // Pre-stamp for the normal sweep, plus the idempotent final one.
+    expect(order.slice(0, 2)).toEqual(["stamp", "scan"]);
+
+    order.length = 0;
+    findMany.mockResolvedValue([DUE_SHOP]);
+    await service.tick(now);
+    // A crash during a baseline-only pass must leave the old stamp.
+    expect(order).toEqual(["scan", "stamp"]);
+  });
+
+  it("does not run two ticks at once", async () => {
+    findMany.mockResolvedValue([DUE_SHOP]);
+    let release!: () => void;
+    scan.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ changed: 0, handed: 0, failedTypes: [], truncatedTypes: [] });
+        }),
+    );
+    const service = await loadService();
+    const first = service.tick(new Date("2026-08-24T12:00:00Z"));
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(1));
+    const second = await service.tick(new Date("2026-08-24T12:00:00Z"));
+    expect(second.candidates).toBe(0);
+    expect(scan).toHaveBeenCalledTimes(1);
+    release();
+    await first;
+  });
+
+  it("keeps a baseline-only shop baseline-only when a type failed: unstamped, backed off for a day", async () => {
+    const shop = "b.myshopify.com";
+    findMany.mockResolvedValue([{ shop, lastTranslationScanAt: null }]);
+    scan.mockResolvedValue({ changed: 0, handed: 0, failedTypes: ["PAGE"], truncatedTypes: [] });
+    const service = await loadService();
+    const now = new Date("2026-08-24T12:00:00Z");
+
+    await service.tick(now);
+    expect(update).not.toHaveBeenCalled();
+
+    // Out of the due query until its next window, so it neither runs hourly nor
+    // starves the other shops of the per-tick cap.
+    findMany.mockResolvedValue([]);
+    await service.tick(new Date(now.getTime() + 60 * 60 * 1000));
+    expect(findMany.mock.calls.at(-1)![0].where.shop).toEqual({ notIn: [shop] });
+    await service.tick(new Date(now.getTime() + 25 * 60 * 60 * 1000));
+    expect(findMany.mock.calls.at(-1)![0].where.shop).toBeUndefined();
+  });
+
+  it("stamps a baseline-only shop after 3 failed nights in a row and warns (a broken type must not hold it back for good)", async () => {
+    const shop = "c.myshopify.com";
+    findMany.mockResolvedValue([{ shop, lastTranslationScanAt: null }]);
+    scan.mockResolvedValue({ changed: 0, handed: 0, failedTypes: ["PAGE"], truncatedTypes: [] });
+    const service = await loadService();
+    const day = 24 * 60 * 60 * 1000;
+    const start = new Date("2026-09-01T12:00:00Z").getTime();
+
+    await service.tick(new Date(start));
+    await service.tick(new Date(start + 2 * day));
+    expect(update).not.toHaveBeenCalled();
+    await service.tick(new Date(start + 4 * day));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].where).toEqual({ shop });
   });
 });

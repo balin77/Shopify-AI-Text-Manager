@@ -737,7 +737,9 @@ describe("estimateCalls", () => {
     // ...plus one invalidation per translatable resource changed: the product's
     // own fields, two metafields, the option name and the main image alt.
     // +1: two field cells carry two keys in one removal, which may need a second call.
-    expect(estimateCalls(diff, productColumns)).toBe(11);
+    // +4: each sub-resource and the alt also READ live to record their own
+    // baseline (two metafields, the option name, the main image alt).
+    expect(estimateCalls(diff, productColumns)).toBe(15);
   });
 
   it("counts a metafieldsDelete for cleared metafield cells separately from the set chunk", () => {
@@ -745,8 +747,8 @@ describe("estimateCalls", () => {
       primary(metafieldColumnId("custom", "material"), "Linen"),
       primary(metafieldColumnId("custom", "care"), ""), // clear → delete call
     ];
-    // 1 set + 1 delete + one invalidation per metafield.
-    expect(estimateCalls(diff, productColumns)).toBe(4);
+    // 1 set + 1 delete + per metafield one invalidation and one live baseline read.
+    expect(estimateCalls(diff, productColumns)).toBe(6);
   });
 
   it("foreign group: register + remove + its re-read + one digest batch", () => {

@@ -2584,13 +2584,19 @@ export class ProductSyncService {
     // product delete (Shopify products/delete webhook, sync reconcile).
     // deleteMany (not delete) keeps this idempotent — a missing product is a
     // successful no-op and still clears any pre-existing orphaned rows.
+    // The baseline rows of the product's media and sub-resources (option,
+    // option value, metafield) are FK-less too: collected BEFORE the cascade
+    // takes the cache rows that name them.
+    const ownedBaselineIds = await (
+      await import("./translations/sub-resource-baseline.server")
+    ).collectProductOwnedBaselineIds(db, this.shop, [productId]);
     await db.$transaction([
       db.contentTranslation.deleteMany({
         where: { shop: this.shop, resourceId: productId },
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: productId },
+        where: { shop: this.shop, resourceId: { in: [productId, ...ownedBaselineIds] } },
       }),
       db.autoTranslateRetry.deleteMany({
         where: { shop: this.shop, resourceId: productId },

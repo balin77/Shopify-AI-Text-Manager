@@ -134,7 +134,7 @@ export type UndeliveredReason =
  * wrote (`claimed`), so a newer baseline (another event, an own save) is never
  * overwritten. Best-effort, never throws; returns whether it restored.
  */
-export async function rollbackBaselineClaim(params: {
+async function rollbackBaselineClaim(params: {
   shop: string;
   baselineId: string;
   previous: Readonly<Record<string, string>>;
@@ -992,7 +992,7 @@ const FEATURED_ALT_KEYS: ReadonlySet<string> = new Set(["alt"]);
  * by the content reconciliation of the SAME webhook, and two passes sharing it
  * would drop each other's fills ("lost: the winner owns the move").
  */
-export function featuredAltBaselineId(parentId: string): string {
+function featuredAltBaselineId(parentId: string): string {
   return featuredAltLockId(parentId);
 }
 
@@ -1378,6 +1378,12 @@ async function persistPrimaryDigestBaseline(
         where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
         data: { digests: target },
       });
+      // Remember what the row holds NOW, so a later hand-back of the claim
+      // (`onUndelivered`) compares against the row's real state and not the
+      // state the claim wrote: a held key put back by this write would
+      // otherwise make the rollback miss and an undelivered refresh stay
+      // unprovable.
+      if (count === 1) baseline.stored = target;
       return count === 1;
     }
     await db.primaryDigestBaseline.upsert({
@@ -1387,6 +1393,7 @@ async function persistPrimaryDigestBaseline(
       // the same way, and a baseline row is found by its resource id.
       update: { digests: target },
     });
+    baseline.stored = target;
     return true;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not write the primary digest baseline", {
@@ -3778,7 +3785,7 @@ async function deferUnaddressedWork(
  * rebuild. The code is rendered in the merchant's language (`taskErrorText`).
  * Never throws.
  */
-export async function recordRepairIncomplete(
+async function recordRepairIncomplete(
   target: Pick<RepairTarget, "shop" | "resourceId" | "contentKind" | "taskResourceType" | "resourceTitle">,
   entries: readonly StaleTranslation[],
   now: Date = new Date(),

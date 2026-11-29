@@ -121,9 +121,12 @@ export async function deferAltsToRetryAllLocales(
 
 /**
  * The concrete pairs of a stored row: a wildcard pair becomes one pair per
- * foreign locale, everything else is kept as it is. `foreignLocales` empty
- * means the caller could not read the list - the row is then left alone
- * (`null`), never filtered to nothing.
+ * foreign locale, everything else is kept as it is. `null` is answered when a
+ * wildcard is present and `foreignLocales` is empty. The only caller
+ * (`processTranslationRetries`) takes its list from a SUCCESSFUL read, so there
+ * an empty list is a single-language shop that owes nothing: the row is
+ * settled (deleted), not left alone. A caller whose list may come from a
+ * failed read must not pass it here.
  */
 export function expandWildcardPairs(
   pairs: ReadonlyArray<{ key: string; locale: string }>,

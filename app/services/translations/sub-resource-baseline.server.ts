@@ -131,3 +131,71 @@ export async function seedSubResourceBaselines(
     return 0;
   }
 }
+
+/**
+ * The ids of every PrimaryDigestBaseline row a set of products OWNS besides
+ * their own: the product media (MediaImage GIDs) and the sub-resources (option,
+ * option value, metafield GIDs). Read BEFORE the products are deleted - the
+ * cascade takes the cache rows with it and the baseline rows (FK-less) would
+ * otherwise live on as orphans. A medium is left out while any OTHER
+ * `ProductImage` row (another product) or a media-library cache row still
+ * names it, because the sweep that owns that file keeps using its baseline.
+ * Never throws: a failed read answers `[]` (orphans cost rows, never data).
+ */
+export async function collectProductOwnedBaselineIds(
+  tx: Pick<Db, "productImage" | "productOption" | "productMetafield" | "mediaLibraryImage">,
+  shop: string,
+  productIds: readonly string[],
+): Promise<string[]> {
+  if (productIds.length === 0) return [];
+  try {
+    const ids = [...productIds];
+    const [images, options, metafields] = await Promise.all([
+      tx.productImage.findMany({ where: { productId: { in: ids }, product: { shop } }, select: { mediaId: true } }),
+      tx.productOption.findMany({ where: { productId: { in: ids }, product: { shop } }, select: { id: true, values: true } }),
+      tx.productMetafield.findMany({ where: { productId: { in: ids }, product: { shop } }, select: { id: true } }),
+    ]);
+    const out = new Set<string>();
+    for (const option of options as Array<{ id: string; values: string | null }>) {
+      out.add(option.id);
+      try {
+        const parsed: unknown = JSON.parse(option.values ?? "[]");
+        if (Array.isArray(parsed)) {
+          for (const value of parsed) {
+            const id = (value as { id?: unknown } | null)?.id;
+            if (typeof id === "string") out.add(id);
+          }
+        }
+      } catch {
+        // A values column that is not JSON names no value ids.
+      }
+    }
+    for (const metafield of metafields as Array<{ id: string }>) out.add(metafield.id);
+    const sub = [...out].filter((id) => subResourceTypeOfGid(id) !== null);
+
+    const media = [...new Set((images as Array<{ mediaId: string | null }>).map((i) => i.mediaId).filter((m): m is string => !!m))];
+    let ownedMedia: string[] = [];
+    if (media.length > 0) {
+      const [elsewhere, library] = await Promise.all([
+        tx.productImage.findMany({
+          where: { mediaId: { in: media }, productId: { notIn: ids }, product: { shop } },
+          select: { mediaId: true },
+        }),
+        tx.mediaLibraryImage.findMany({ where: { shop, id: { in: media } }, select: { id: true } }),
+      ]);
+      const keep = new Set<string>([
+        ...(elsewhere as Array<{ mediaId: string | null }>).map((r) => r.mediaId ?? ""),
+        ...(library as Array<{ id: string }>).map((r) => r.id),
+      ]);
+      ownedMedia = media.filter((id) => !keep.has(id));
+    }
+    return [...sub, ...ownedMedia];
+  } catch (error: unknown) {
+    logger.warn("[SubResourceBaseline] Could not collect the baseline ids of deleted products", {
+      context: "SubResourceBaseline",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
+}

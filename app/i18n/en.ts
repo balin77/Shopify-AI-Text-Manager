@@ -659,6 +659,8 @@ export const en: Translation = {
     altTextSavePartialItem: "Changes saved, but the alt text of the image ({failedImages}) could not be saved to Shopify. Please try again.",
     altTextNeedsPrimary: "The alt text of image {failedImages} was not saved: Shopify offers no main-language alt text to translate for that image — usually it has none yet. Enter and save one there (if you just did, try again in a moment) — then it can be translated.",
     altTextImageMissing: "The alt text of image {failedImages} was not saved: the image could no longer be found on Shopify. Reload the item and check that the image still exists.",
+    altLocalesUnreadableQueued: "The image texts were saved, but the shop's languages could not be read, so their translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then.",
+    altLocalesUnreadableNotRemoved: "The image texts were saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify – please save again.",
     unconfirmedFieldsWarning: "Shopify did not confirm storing: {fields}. These fields were NOT saved - your text is still in the fields, please try again.",
     unconfirmedFieldsWarningLeft: "Shopify did not confirm storing: {fields}. These fields were NOT saved - please open the product and try again.",
     skippedFieldsSamePrimary: "Not saved: {fields} is identical to the main language. A translated URL needs a different value.",
