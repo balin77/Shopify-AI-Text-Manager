@@ -52,6 +52,16 @@ export async function purgeContentFromCache(
 ): Promise<PurgeResult> {
   const counts: Record<string, number> = {};
 
+  // A product also owns the baseline rows of its media and sub-resources.
+  // Collected BEFORE the transaction: a failing read inside an interactive
+  // Postgres transaction would abort the whole delete.
+  const ownedBaselineIds =
+    resource === "product"
+      ? await (
+          await import("./translations/sub-resource-baseline.server")
+        ).collectProductOwnedBaselineIds(db, shop, [gid])
+      : [];
+
   await db.$transaction(async (tx) => {
     // Polymorphic and FK-less — both tables key off the GID directly.
     counts.contentTranslation = (
@@ -62,13 +72,6 @@ export async function purgeContentFromCache(
     ).count;
     // The stale-translation gate's per-resource primary baseline — polymorphic
     // and FK-less like ContentTranslation, so nothing else would remove it.
-    // A product also owns the baseline rows of its media and sub-resources.
-    const ownedBaselineIds =
-      resource === "product"
-        ? await (
-            await import("./translations/sub-resource-baseline.server")
-          ).collectProductOwnedBaselineIds(tx as never, shop, [gid])
-        : [];
     counts.primaryDigestBaseline = (
       await tx.primaryDigestBaseline.deleteMany({
         // ...and the featured alt's own baseline row, `<gid>#featuredAlt`.

@@ -260,4 +260,20 @@ describe("TranslationDriftAutoRunService.tick", () => {
     await service.tick(new Date(now.getTime() + 25 * 60 * 60 * 1000));
     expect(findMany.mock.calls.at(-1)![0].where.shop).toBeUndefined();
   });
+
+  it("stamps a baseline-only shop after 3 failed nights in a row and warns (a broken type must not hold it back for good)", async () => {
+    const shop = "c.myshopify.com";
+    findMany.mockResolvedValue([{ shop, lastTranslationScanAt: null }]);
+    scan.mockResolvedValue({ changed: 0, handed: 0, failedTypes: ["PAGE"], truncatedTypes: [] });
+    const service = await loadService();
+    const day = 24 * 60 * 60 * 1000;
+    const start = new Date("2026-09-01T12:00:00Z").getTime();
+
+    await service.tick(new Date(start));
+    await service.tick(new Date(start + 2 * day));
+    expect(update).not.toHaveBeenCalled();
+    await service.tick(new Date(start + 4 * day));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].where).toEqual({ shop });
+  });
 });

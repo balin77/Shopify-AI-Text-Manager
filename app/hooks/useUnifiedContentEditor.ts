@@ -3853,6 +3853,24 @@ export function useUnifiedContentEditor(props: UseContentEditorProps): UseConten
           ruleWarningCode && (ruleWarnings[ruleWarningCode] || ruleWarningCode),
           ...attributeWarningCodes.map((code) => attributeWarnings[code] || code),
           localizedUnconfirmedFields(fetcher.data),
+          // The alt repair could not read the shop's languages (a CODE from the
+          // server, worded here in the merchant's language).
+          (() => {
+            const code = (fetcher.data as unknown as { altLocalesUnreadable?: unknown }).altLocalesUnreadable;
+            if (code === "queued") {
+              return String(
+                t.content?.altLocalesUnreadableQueued ||
+                  "The image texts were saved, but the shop's languages could not be read, so their translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then.",
+              );
+            }
+            if (code === "notRemoved") {
+              return String(
+                t.content?.altLocalesUnreadableNotRemoved ||
+                  "The image texts were saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify - please save again.",
+              );
+            }
+            return "";
+          })(),
           // One box for the save: the purge warning REPLACES the plain "saved"
           // toast (the host page used to show both).
           purgeWarningText,

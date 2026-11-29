@@ -69,6 +69,9 @@ const DUE_AFTER_MS = parseInt(
  */
 const STALE_SWEEP_AFTER_MS = DUE_AFTER_MS * 3;
 
+/** Failed baseline-only nights in a row after which the shop is stamped anyway. */
+const MAX_BASELINE_FAILED_NIGHTS = 3;
+
 const MAX_SHOPS_PER_TICK = Math.max(
   1,
   parseInt(process.env.TRANSLATION_DRIFT_SCAN_BATCH_SIZE || "5", 10),
@@ -106,6 +109,8 @@ export class TranslationDriftAutoRunService {
    * restart only brings the retry forward (a baseline-only pass starts no AI).
    */
   private baselineRetryAfter = new Map<string, number>();
+  /** Failed baseline-only nights in a row per shop (process-local). */
+  private baselineFailures = new Map<string, number>();
 
   private constructor() {}
 
@@ -282,9 +287,26 @@ export class TranslationDriftAutoRunService {
           // The references were not all re-recorded: a normal sweep tomorrow
           // would compare against old digests. Leave the stamp as it was (still
           // stale, so the next pass is baseline-only again) and retry in a day.
-          stampThisShop = false;
-          this.baselineRetryAfter.set(settings.shop, now.getTime() + DUE_AFTER_MS);
+          // A type that fails every night must not hold the shop back for good:
+          // after MAX_BASELINE_FAILED_NIGHTS the shop is stamped anyway and the
+          // broken type goes the normal failure way (reported each sweep), while
+          // the other types are swept normally.
+          const failures = (this.baselineFailures.get(settings.shop) ?? 0) + 1;
+          if (failures >= MAX_BASELINE_FAILED_NIGHTS) {
+            logger.warn(`[TranslationDrift] Baseline-only night failed ${failures} times in a row for ${settings.shop} - stamping anyway`, {
+              context: "TranslationDrift",
+              shop: settings.shop,
+              failedTypes: result.failedTypes,
+            });
+            this.baselineFailures.delete(settings.shop);
+            this.baselineRetryAfter.delete(settings.shop);
+          } else {
+            this.baselineFailures.set(settings.shop, failures);
+            stampThisShop = false;
+            this.baselineRetryAfter.set(settings.shop, now.getTime() + DUE_AFTER_MS);
+          }
         } else {
+          this.baselineFailures.delete(settings.shop);
           this.baselineRetryAfter.delete(settings.shop);
         }
         if (result.failedTypes.length > 0 || result.truncatedTypes.length > 0) {

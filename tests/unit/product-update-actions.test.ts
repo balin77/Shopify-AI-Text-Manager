@@ -1037,7 +1037,7 @@ describe("H3 -- the alt repair runs for every alt that landed, whatever the prod
       makeDb();
       const result = body(await altSave(w.admin));
       expect(result.success).toBe(false);
-      expect(String(result.warning)).toMatch(/languages could not be read/);
+      expect(result.altLocalesUnreadable).toBe("queued");
     } finally {
       policy.autoTranslateExternalChanges = false;
       vi.mocked(fetchShopLocales).mockReset();

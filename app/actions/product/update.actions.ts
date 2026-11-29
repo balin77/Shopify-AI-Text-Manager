@@ -284,7 +284,7 @@ export async function handleUpdateProduct(
       // when it did not, the repair runs here, for exactly the alts that landed.
       const altRepairState: { ran: boolean } = { ran: false };
       let abortedAltTaskIds: string[] = [];
-      let abortedAltWarning: string | undefined;
+      let abortedAltLocales: "queued" | "notRemoved" | undefined;
       try {
         response = await updatePrimaryProduct(gateway, db, productId, params, changedFields, savedAltTextIndices, context.session.shop, changedAttributeFields, options?.repairBudget, altRepairState);
       } finally {
@@ -298,21 +298,16 @@ export async function handleUpdateProduct(
             changedAltTextIndices: savedAltTextIndices,
           });
           abortedAltTaskIds = aborted.taskIds;
-          abortedAltWarning = aborted.warning;
+          abortedAltLocales = aborted.localesUnreadable;
         }
       }
-      if (abortedAltTaskIds.length > 0 || abortedAltWarning) {
+      if (abortedAltTaskIds.length > 0 || abortedAltLocales) {
         const responseData = (await readDataPayload<Record<string, unknown>>(response)) ?? {};
         response = json(
           {
             ...responseData,
-            ...(abortedAltWarning
-              ? {
-                  warning: [responseData.warning, abortedAltWarning]
-                    .filter((part): part is string => typeof part === "string" && part.length > 0)
-                    .join(" "),
-                }
-              : {}),
+            // A CODE, worded in the merchant's language by the page.
+            ...(abortedAltLocales ? { altLocalesUnreadable: abortedAltLocales } : {}),
             retranslationTaskIds: collectRetranslationTaskIds(
               [...(Array.isArray(responseData.retranslationTaskIds) ? (responseData.retranslationTaskIds as string[]) : []), ...abortedAltTaskIds],
             ),
@@ -1121,7 +1116,7 @@ async function repairAltsAfterAbortedPrimaryUpdate(args: {
   productId: string;
   params: UpdateProductParams;
   changedAltTextIndices: readonly number[];
-}): Promise<{ taskIds: string[]; warning?: string }> {
+}): Promise<{ taskIds: string[]; localesUnreadable?: "queued" | "notRemoved" }> {
   try {
     const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
     const policy = await loadTranslationChangePolicy(args.shop, args.db);
@@ -1145,9 +1140,7 @@ async function repairAltsAfterAbortedPrimaryUpdate(args: {
       });
       return {
         taskIds: [],
-        warning: policy?.autoTranslateExternalChanges
-          ? "The image texts were saved, but the shop's languages could not be read, so their translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
-          : "The image texts were saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify - please save again.",
+        localesUnreadable: policy?.autoTranslateExternalChanges ? "queued" : "notRemoved",
       };
     }
     const foreignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);

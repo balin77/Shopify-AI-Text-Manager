@@ -651,6 +651,8 @@ export const es: Translation = {
     altTextSavePartialItem: "Cambios guardados, pero el texto alt de la imagen ({failedImages}) no pudo guardarse en Shopify. Por favor, inténtalo de nuevo.",
     altTextNeedsPrimary: "El texto alt de la imagen {failedImages} no se guardó: Shopify no ofrece un texto alt en el idioma principal para traducir en esa imagen; normalmente aún no tiene ninguno. Introdúcelo y guárdalo allí (si acabas de hacerlo, vuelve a intentarlo en un momento); después se podrá traducir.",
     altTextImageMissing: "El texto alt de la imagen {failedImages} no se guardó: la imagen ya no se encontró en Shopify. Vuelve a cargar el elemento y comprueba que la imagen sigue existiendo.",
+    altLocalesUnreadableQueued: "Los textos de las imágenes se guardaron, pero no se pudieron leer los idiomas de tu tienda, así que sus traducciones no se actualizaron. La traducción automática quedó en la lista de reintentos y se ejecuta de nuevo esta noche; hasta entonces pueden seguir visibles traducciones obsoletas.",
+    altLocalesUnreadableNotRemoved: "Los textos de las imágenes se guardaron, pero no se pudieron leer los idiomas de tu tienda, así que no se eliminaron las traducciones obsoletas. Pueden seguir visibles en Shopify: guarda de nuevo.",
     unconfirmedFieldsWarning: "Shopify no confirmó el guardado de: {fields}. Estos campos NO se guardaron: tu texto sigue en los campos, inténtalo de nuevo.",
     unconfirmedFieldsWarningLeft: "Shopify no confirmó el guardado de: {fields}. Estos campos NO se guardaron: abre el producto e inténtalo de nuevo.",
     skippedFieldsSamePrimary: "No guardado: {fields} es idéntico al del idioma principal. Una URL traducida necesita un valor distinto.",
