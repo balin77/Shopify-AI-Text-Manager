@@ -61,11 +61,11 @@ import { logger } from "../../utils/logger.server";
 import type { SyncedTranslation, PrimaryContentEntry, StaleTranslation } from "./stale-translations.shared";
 
 /**
- * The four types with no webhook. Theme content and menus are deliberately
- * absent: their `translatableResources` sweep is a different shape (a theme's
- * keys are spread over many resources and a menu's over its links), and both
- * already have a save-side repair. They are the next candidates, not a
- * forgotten case.
+ * The four types with no webhook, whose keys are a fixed vocabulary. Metaobject
+ * fields, menu links, theme texts, filters and shop metadata have no such
+ * vocabulary and no row digest to compare: they are the VALUE surfaces, swept by
+ * `translation-drift-value-surfaces.server.ts` (called at the end of
+ * `scanTranslationDrift`) on a per-resource primary baseline instead.
  */
 const SCANNED_TYPES = [
   { shopify: "PAGE", mirror: "Page", contentKind: "page" as const },
@@ -197,6 +197,14 @@ export async function scanTranslationDrift(params: {
    */
   translateHandles?: boolean;
   /**
+   * The shop's primary locale. Present = the sweep ALSO covers the value
+   * surfaces (metaobject fields, menu links, theme texts, filters, shop
+   * metadata - `translation-drift-value-surfaces.server.ts`), which translate
+   * from it; omitted = they are not swept at all (and not reported either:
+   * the tick always passes it).
+   */
+  primaryLocale?: string;
+  /**
    * The MARKET layer is deliberately not read here. `collectTranslations`
    * reports global rows only, so a locale that holds an override and no global
    * translation is absent from the market purge's scope downstream — the
@@ -310,6 +318,28 @@ export async function scanTranslationDrift(params: {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  // The value surfaces: one pass per surface in their own module, so the
+  // content types above and any further pass never edit each other. They share
+  // this sweep's `baselineOnly`, and a managed stand-down seen above stops
+  // their translations the same way it stops the next content type's.
+  if (params.primaryLocale) {
+    const { scanValueSurfaces } = await import("./translation-drift-value-surfaces.server");
+    const values = await scanValueSurfaces({
+      gateway,
+      shop,
+      foreignLocales,
+      primaryLocale: params.primaryLocale,
+      baselineOnly: params.baselineOnly,
+      standDown,
+      ...(params.reconcile ? { reconcile: params.reconcile } : {}),
+    });
+    result.changed += values.changed;
+    result.handed += values.handed;
+    result.failedTypes.push(...values.failedTypes);
+    result.truncatedTypes.push(...values.truncatedTypes);
+    queriedTypes.push(...values.queriedTypes);
   }
 
   // Logged whenever a type was actually QUERIED, not only when something was

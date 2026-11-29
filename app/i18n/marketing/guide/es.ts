@@ -414,7 +414,7 @@ export const guideEs: GuideCopy = {
         {
           heading: "También con cambios fuera de la app",
           paragraphs: [
-            "Si editas textos en el panel de Shopify, con otra app o mediante una importación, la app lo detecta: en productos y colecciones al instante mediante las notificaciones de Shopify; en páginas, artículos, blogs y políticas mediante una comprobación diaria. Las traducciones se tratan entonces según tu ajuste.",
+            "Si editas textos en el panel de Shopify, con otra app o mediante una importación, la app lo detecta: en productos y colecciones al instante mediante las notificaciones de Shopify; en páginas, artículos, blogs, políticas, entradas de metaobjetos, menús de navegación, textos del tema, filtros de la tienda y los metatextos de tu tienda mediante una comprobación diaria. Las traducciones se tratan entonces según tu ajuste. La comprobación diaria deja aparte lo que no debe reescribirse automáticamente: las imágenes y los vídeos que elegiste por idioma en el tema, los enlaces, los textos de sistema de Shopify y el nombre de tu tienda. La primera comprobación solo anota los textos actuales y no traduce nada; los cambios se detectan a partir de la segunda comprobación.",
             "Las traducciones automáticas se ejecutan como tarea en segundo plano. Si mientras tanto guardas tú una traducción, prevalece tu versión.",
           ],
         },

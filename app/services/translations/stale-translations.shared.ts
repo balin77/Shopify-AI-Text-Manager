@@ -250,6 +250,22 @@ export const MANAGED_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * "Every key" for the surfaces whose keys are not a fixed vocabulary — a
+ * metaobject's field keys, a theme's setting keys, a menu link's `title`. Passed
+ * as `managedKeys` where `MANAGED_TRANSLATION_KEYS` would otherwise decide which
+ * keys the gate's "cleared" signal and the primary baseline may judge.
+ * It lifts nothing about WHAT may be translated (that stays `anyKey` /
+ * `survivesValuePrompt` / the caller's declined keys); it only says the baseline
+ * records, and the gate may compare, whatever keys the resource reports.
+ */
+class EveryKey extends Set<string> {
+  override has(): boolean {
+    return true;
+  }
+}
+export const EVERY_TRANSLATION_KEY: ReadonlySet<string> = new EveryKey();
+
+/**
  * Keys a stale translation may be RE-translated for automatically (Max plan)
  * WITHOUT the merchant asking for that key by name.
  *
@@ -315,8 +331,16 @@ export function findStaleTranslations(
      * a key absent from it, is no evidence (rule one).
      */
     previousPrimaryDigests?: Readonly<Record<string, string | null | undefined>>;
+    /**
+     * The keys the gate's "cleared" signal and the second entrance may judge.
+     * Defaults to `MANAGED_TRANSLATION_KEYS` (a resource's own content
+     * fields); a value surface whose only key is `alt` (a collection's or
+     * article's featured image) passes its own.
+     */
+    managedKeys?: ReadonlySet<string>;
   } = {},
 ): StaleTranslation[] {
+  const managedKeys = opts.managedKeys ?? MANAGED_TRANSLATION_KEYS;
   const primaryKnown = Object.keys(primaryContent).length > 0;
   const seen = new Set<string>();
   const stale: StaleTranslation[] = [];
@@ -361,7 +385,7 @@ export function findStaleTranslations(
     let reason: StaleReason | null = null;
     if (row.outdated === true) {
       reason = "outdated";
-    } else if (primaryEmpty && MANAGED_TRANSLATION_KEYS.has(row.key)) {
+    } else if (primaryEmpty && managedKeys.has(row.key)) {
       reason = "primary-empty";
     }
     if (!reason) continue;
@@ -434,7 +458,7 @@ export function findStaleTranslations(
   // decision and not a loosening).
   if (opts.fillLocales?.length && opts.previousPrimaryDigests && primaryKnown) {
     const provenKeys = new Set(stale.map((entry) => entry.key));
-    for (const key of primaryBaselineMovedKeys(primaryContent, opts.previousPrimaryDigests)) {
+    for (const key of primaryBaselineMovedKeys(primaryContent, opts.previousPrimaryDigests, managedKeys)) {
       if (provenKeys.has(key)) continue;
       const entry = primaryContent[key];
       for (const locale of opts.fillLocales) {
@@ -480,10 +504,11 @@ export function findStaleTranslations(
 export function primaryBaselineMovedKeys(
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   previousPrimaryDigests: Readonly<Record<string, string | null | undefined>>,
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
 ): string[] {
   const moved: string[] = [];
   for (const [key, entry] of Object.entries(primaryContent)) {
-    if (!MANAGED_TRANSLATION_KEYS.has(key)) continue;
+    if (!managedKeys.has(key)) continue;
     const previous = previousPrimaryDigests[key];
     if (!previous) continue;
     if (!entry.digest || !entry.value.trim()) continue;
@@ -511,8 +536,9 @@ export function nextPrimaryDigestBaseline(
   previous: Readonly<Record<string, string>>,
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
 ): Record<string, string> | null {
-  const next = primaryDigestBaselineTarget(previous, primaryContent, held);
+  const next = primaryDigestBaselineTarget(previous, primaryContent, held, managedKeys);
   if (!next) return null;
   const keys = Object.keys(next);
   const unchanged =
@@ -530,15 +556,35 @@ export function primaryDigestBaselineTarget(
   previous: Readonly<Record<string, string>>,
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
 ): Record<string, string> | null {
   if (Object.keys(primaryContent).length === 0) return null;
   const next: Record<string, string> = { ...previous };
   for (const [key, entry] of Object.entries(primaryContent)) {
-    if (!MANAGED_TRANSLATION_KEYS.has(key) || held.has(key)) continue;
+    if (!managedKeys.has(key) || held.has(key)) continue;
     if (!entry.digest || !entry.value.trim()) continue;
     next[key] = entry.digest;
   }
   return next;
+}
+
+/**
+ * The per-(locale, key) "digest before this look" map of a VALUE surface, built
+ * from the resource's primary baseline: a value surface's mirrors carry no row
+ * digest, so the one baseline digest of a key stands in for every locale. The
+ * gate still needs Shopify's `outdated` flag beside it, and rule one holds — a
+ * key with no baseline digest yields no entry, hence no evidence.
+ */
+export function valueSurfacePreviousDigests(
+  baseline: Readonly<Record<string, string>> | null | undefined,
+  locales: Iterable<string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!baseline) return out;
+  for (const locale of new Set(locales)) {
+    for (const [key, digest] of Object.entries(baseline)) out[digestBaselineKey(locale, key)] = digest;
+  }
+  return out;
 }
 
 /**

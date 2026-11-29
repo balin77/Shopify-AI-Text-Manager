@@ -90,6 +90,7 @@ import {
 import {
   classifyStaleTranslation,
   digestBaselineKey,
+  EVERY_TRANSLATION_KEY,
   findStaleTranslations,
   MANAGED_TRANSLATION_KEYS as MANAGED_KEYS_FOR_BASELINE,
   nextPrimaryDigestBaseline,
@@ -99,6 +100,7 @@ import {
   type PrimaryContentEntry,
   type StaleTranslation,
   type SyncedTranslation,
+  valueSurfacePreviousDigests,
 } from "./stale-translations.shared";
 
 export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translations.shared";
@@ -915,6 +917,29 @@ export interface ReconcileParams extends RepairTarget {
    * write.
    */
   previousPrimaryDigests?: Readonly<Record<string, string>>;
+  /**
+   * A VALUE surface (`translateAs`: a metaobject field, a menu link title, a
+   * theme or filter or shop-metadata string) that keeps a primary baseline of
+   * its own under EVERY key it reports, because it has no content-field
+   * vocabulary and its translation mirrors carry no row digest (the drift
+   * sweep's value surfaces, `translation-drift-value-surfaces.server.ts`).
+   *
+   * The baseline then stands in for the per-row digest the content surfaces
+   * compare: `previousDigests` is derived from it for every (locale, key), so a
+   * key whose baseline digest moved AND which Shopify flags `outdated` is
+   * refreshed, and the second entrance fills the locales that hold nothing —
+   * rule one holds (no baseline digest, no evidence), and the brake, the claim
+   * and the daily limit are the content surfaces' own. Without it a value
+   * surface keeps NO baseline (its caller is the change event itself).
+   */
+  valueBaseline?: boolean;
+  /**
+   * Keys of this resource the automation must never translate (a type the
+   * single-line prompt would corrupt, a brand name): their entries are DECLINED
+   * — never translated, and removed only if the merchant's stored answer says
+   * so — exactly like a value `survivesValuePrompt` refuses.
+   */
+  declinedKeys?: ReadonlySet<string>;
 }
 
 export interface ReconcileResult {
@@ -1149,12 +1174,13 @@ async function advancePrimaryBaselineAfterSave(
   resourceId: string,
   resourceType: string,
   content: Readonly<Record<string, PrimaryContentEntry>>,
+  managedKeys?: ReadonlySet<string>,
 ): Promise<void> {
   const previous = await loadPrimaryDigestBaseline(shop, resourceId);
   // A failed read: writing over a row we could not see would discard held
   // keys — leave it, the next look costs at most one repeated proof.
   if (previous === null) return;
-  const next = nextPrimaryDigestBaseline(previous, content);
+  const next = nextPrimaryDigestBaseline(previous, content, undefined, managedKeys);
   if (!next) return;
   try {
     const { db } = await import("../../db.server");
@@ -1202,14 +1228,15 @@ async function persistPrimaryDigestBaseline(
   // The target is built from the ORIGINAL (so a held key reverts to the digest
   // it had before a claim advanced it) and compared with what the row holds
   // NOW — only a difference costs a write.
-  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held);
+  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys);
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
-    if (baseline.rollback) {
-      // Taking back OUR claim: only if the row still holds exactly what that
-      // claim wrote. Anyone who advanced it since (another event, a save) has
-      // a newer truth that an unconditional write would overwrite.
+    if (baseline.rollback || baseline.claimed) {
+      // Taking back OUR claim (or putting held keys back after it): only if
+      // the row still holds exactly what that claim wrote. Anyone who advanced
+      // it since (another event, a save) has a newer truth that an
+      // unconditional write would overwrite.
       const { count } = await db.primaryDigestBaseline.updateMany({
         where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
         data: { digests: target },
@@ -1255,7 +1282,7 @@ async function claimPrimaryBaseline(
   baseline: BaselineState,
 ): Promise<boolean> {
   if (baseline.original === null) return false;
-  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent);
+  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys);
   if (!claimed) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
@@ -1269,6 +1296,7 @@ async function claimPrimaryBaseline(
       return false;
     }
     baseline.stored = claimed;
+    baseline.claimed = true;
     return true;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not claim the primary baseline — not filling", {
@@ -1563,10 +1591,11 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // The client is resolved ONCE, before the detached run is spawned, and used
   // for the read, the claim and the write: a dynamic import racing that run's
   // own imports is not a place to find out which client answered.
-  const baselineDb = params.translateAs
-    ? null
-    : await import("../../db.server").then((module) => module.db).catch(() => null);
-  const primaryBaseline: Record<string, string> | null = params.translateAs
+  const keepsBaseline = !params.translateAs || !!params.valueBaseline;
+  const baselineDb = keepsBaseline
+    ? await import("../../db.server").then((module) => module.db).catch(() => null)
+    : null;
+  const primaryBaseline: Record<string, string> | null = !keepsBaseline
     ? null
     : (params.previousPrimaryDigests ??
       (await loadPrimaryDigestBaseline(shop, resourceId, baselineDb ?? undefined)));
@@ -1576,6 +1605,7 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     held: new Set<string>(),
     skipWrite: false,
     db: baselineDb,
+    ...(params.valueBaseline ? { managedKeys: EVERY_TRANSLATION_KEY } : {}),
   };
 
   let outcome: ReconcileResult;
@@ -1588,10 +1618,13 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
       resourceId,
       error: error instanceof Error ? error.message : String(error),
     });
-    // The baseline is NOT advanced on this path (beyond a claim that already
-    // won, see `claimPrimaryBaseline`): whatever failed (the policy read, the
-    // repair itself) may have been the only chance to act on this move, and
-    // keeping the old digest keeps the evidence for the next look.
+    // The baseline is NOT advanced on this path: whatever failed (the policy
+    // read, the repair itself) may have been the only chance to act on this
+    // move, and keeping the old digest keeps the evidence for the next look.
+    // A claim this run already WON has advanced the row, so it is taken back
+    // by compare-and-swap (the retry list only fills EMPTY locales, so a
+    // refresh lost here would never be proven again).
+    if (baseline.claimed) await settleLostClaim(params, baseline, primaryContent);
     return NOTHING;
   }
 
@@ -1600,6 +1633,11 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // any claim of this run (the held keys' rule), or the move is no longer
   // provable the night the budget is back.
   if (outcome.managedStandDown) {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+  } else if (outcome.startFailed && baseline.claimed) {
+    // The run could not even start after we claimed the move: nothing was
+    // translated, so the claim is taken back like a stand-down's.
     for (const key of Object.keys(primaryContent)) baseline.held.add(key);
     baseline.rollback = true;
   }
@@ -1611,10 +1649,30 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // text edited months ago). Skipped where the decision said so (the
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
-  if (baseline.original !== null && !baseline.skipWrite) {
+  // `skipWrite` can coexist with a claim WE won (a brake refused something
+  // after the claim): the claim advanced the row, so the write must still run —
+  // through the compare-and-swap, which puts held keys back and can never
+  // overwrite another event's newer claim.
+  if (baseline.original !== null && (!baseline.skipWrite || baseline.claimed)) {
     await persistPrimaryDigestBaseline(params.shop, params.resourceId, params.resourceType, baseline, primaryContent);
   }
   return outcome;
+}
+
+/** Take a claim this run won back (every key held, conditional on what the
+ *  claim wrote). Best-effort, never throws. */
+async function settleLostClaim(
+  params: ReconcileParams,
+  baseline: BaselineState,
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
+): Promise<void> {
+  try {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+    await persistPrimaryDigestBaseline(params.shop, params.resourceId, params.resourceType, baseline, primaryContent);
+  } catch {
+    // The claim stays advanced; the next event costs at most one repeated proof.
+  }
 }
 
 /**
@@ -1631,13 +1689,37 @@ interface BaselineState {
   /** The run stood down on a managed refusal: whatever a claim advanced is
    *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
   rollback?: boolean;
+  /** This run WON a compare-and-swap claim on the row (`stored` is what it wrote). */
+  claimed?: boolean;
   db: typeof import("../../db.server").db | null;
+  /** The keys the row records; absent = the content-field vocabulary. */
+  managedKeys?: ReadonlySet<string>;
 }
 
 async function reconcileDetected(params: ReconcileParams, baseline: BaselineState): Promise<ReconcileResult> {
-  const { shop, resourceId, resourceType, translations, primaryContent, previousDigests } = params;
+  const { shop, resourceId, resourceType, translations, primaryContent } = params;
+  const managedKeys = baseline.managedKeys;
   const primaryBaseline = baseline.original;
   const held = baseline.held;
+  // A VALUE surface has no translation-row digest to compare (its mirrors carry
+  // none): the resource's primary baseline answers "did the source move since
+  // OUR last look" for every locale at once, and Shopify's own `outdated` flag
+  // then says which translations are really old — both are needed, as for the
+  // content surfaces. Rule one holds: a key with no baseline digest yields no
+  // evidence.
+  const previousDigests: Readonly<Record<string, string | null | undefined>> = params.valueBaseline
+    ? valueSurfacePreviousDigests(primaryBaseline, [
+        ...translations.map((row) => row.locale),
+        ...(params.foreignLocales ?? []),
+      ])
+    : params.previousDigests;
+  // Keys the caller refuses to hand to the AI: marked, so the classifier files
+  // them under `declined` (never translated, removed only on the merchant's
+  // stored answer) — the same bucket a value the prompt would corrupt lands in.
+  const declineKeys = (list: StaleTranslation[]): StaleTranslation[] =>
+    params.declinedKeys?.size
+      ? list.map((entry) => (params.declinedKeys!.has(entry.key) ? { ...entry, retranslatable: false } : entry))
+      : list;
   {
     // Same guard the sync's own translation rewrite uses: right after this app
     // wrote translations for the resource, Shopify's read-back is not reliably
@@ -1658,7 +1740,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // text digest) — must not pay for one. The fill can only ADD locales to
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
-    let stale = findStaleTranslations(translations, primaryContent, previousDigests);
+    let stale = declineKeys(
+      findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
+    );
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
     // translated handle yet, exactly like the same change made in this app
@@ -1670,7 +1754,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // the policy read, the existence query, the claim and a budget unit only to
     // be refused at the very end.
     const movedByBaseline = primaryBaseline
-      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline).filter(
+      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline, managedKeys).filter(
           (key) => key !== "handle" || resourceType !== "Blog",
         )
       : [];
@@ -1686,7 +1770,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // The PRIMARY baseline rides along here and only here: all its entrance can
     // produce is a fill, and a fill only exists under auto-translate.
     if (policy.autoTranslateExternalChanges && params.foreignLocales?.length) {
-      stale = findStaleTranslations(translations, primaryContent, previousDigests, {
+      stale = declineKeys(findStaleTranslations(translations, primaryContent, previousDigests, {
+        ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
         // The SAME option the repair partitions with: without it a handle
@@ -1697,7 +1782,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         // path already carries a redirect is discarded; a blog is refused).
         translateHandles: handlesMayFill,
         ...(primaryBaseline ? { previousPrimaryDigests: primaryBaseline } : {}),
-      });
+      }));
       if (params.unreadLocales?.length) {
         const unread = new Set(params.unreadLocales);
         const unreadFills = stale.filter((entry) => entry.filled && !entry.baselineFill && unread.has(entry.locale));
@@ -2269,6 +2354,13 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
    * notices. One read, one decision.
    */
   policy: TranslationChangePolicy;
+  /**
+   * A value surface the drift sweep also watches (`ReconcileParams.valueBaseline`):
+   * this save IS the change event, so it records the text it just read back as
+   * the resource's primary baseline — for the keys it wrote, per resource —
+   * and an own save is never proven again as an outside edit.
+   */
+  valueBaseline?: boolean;
 }): Promise<ReconcileResult> {
   const { shop, resourceId, resourceType, changed, foreignLocales, policy } = params;
 
@@ -2505,7 +2597,26 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // yet, won the claim and queued a second run: those locales translated and
     // registered twice. A content surface only; the value surfaces' keys are
     // not the resource's managed fields.
-    if (!params.translateAs) {
+    if (params.translateAs && params.valueBaseline) {
+      // Per resource (a menu save names several links, a theme save several
+      // theme resources) and only the keys THIS save wrote, for the reason
+      // stated below. A resource the read-back could not answer for is left
+      // alone: no read, no baseline.
+      for (const [id, keys] of wantedKeys) {
+        const content = primaryByResource.get(id);
+        if (!content) continue;
+        const written = Object.fromEntries(Object.entries(content).filter(([key]) => keys.has(key)));
+        if (Object.keys(written).length > 0) {
+          await advancePrimaryBaselineAfterSave(
+            shop,
+            id,
+            refs.get(id)?.resourceType ?? resourceType,
+            written,
+            EVERY_TRANSLATION_KEY,
+          );
+        }
+      }
+    } else if (!params.translateAs) {
       // Only the keys THIS save wrote: overlaying every key would also record
       // an admin edit to a field the save did not touch (body edited in the
       // admin, then an app save of the title only) as "seen", and the sweep

@@ -414,7 +414,7 @@ export const guideEn: GuideCopy = {
         {
           heading: "Changes outside the app, too",
           paragraphs: [
-            "If you edit text in the Shopify admin, with another app or through an import, the app notices: for products and collections immediately through Shopify's notifications, for pages, articles, blogs and policies through a daily check. The translations are then handled according to your setting.",
+            "If you edit text in the Shopify admin, with another app or through an import, the app notices: for products and collections immediately through Shopify's notifications, for pages, articles, blogs, policies, metaobject entries, navigation menus, theme texts, storefront filters and your shop's meta texts through a daily check. The translations are then handled according to your setting. The daily check stays away from what must not be rewritten automatically: pictures and videos you chose per language in the theme, links, Shopify's own system texts, and your shop name. The very first check only notes the current texts and translates nothing; changes are picked up from the second check on.",
             "Automatic translations run as a background task. If you save a translation yourself in the meantime, your version wins.",
           ],
         },

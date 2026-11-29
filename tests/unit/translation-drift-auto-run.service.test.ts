@@ -94,6 +94,9 @@ describe("TranslationDriftAutoRunService.tick", () => {
     // The primary locale never holds a translation row; an UNPUBLISHED one is a
     // language being prepared and is swept like any other.
     expect(scan.mock.calls[0][0].foreignLocales).toEqual(["de", "it"]);
+    // The value surfaces (metaobjects, menus, theme, filters, shop metadata)
+    // translate FROM the primary language, and are only swept when it is named.
+    expect(scan.mock.calls[0][0].primaryLocale).toBe("en");
     expect(update).toHaveBeenCalledWith({
       where: { shop: DUE_SHOP.shop },
       data: { lastTranslationScanAt: now },
