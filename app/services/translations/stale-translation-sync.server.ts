@@ -88,6 +88,15 @@ import {
   type RetryPair,
 } from "./translation-retry.server";
 import {
+  claimBaselineDigests,
+  rollbackBaselineClaim as rollbackBaselineDigests,
+  advanceMediaAltBaselines,
+  loadMediaAltBaselines,
+  seedMediaAltBaselines,
+  isMediaImageGid,
+  MEDIA_ALT_KEY,
+} from "./media-alt-baseline.server";
+import {
   classifyStaleTranslation,
   digestBaselineKey,
   EVERY_TRANSLATION_KEY,
@@ -131,22 +140,9 @@ export async function rollbackBaselineClaim(params: {
   claimed: Readonly<Record<string, string>>;
   db?: typeof import("../../db.server").db | null;
 }): Promise<boolean> {
-  try {
-    const db = params.db ?? (await import("../../db.server")).db;
-    const { count } = await db.primaryDigestBaseline.updateMany({
-      where: { shop: params.shop, resourceId: params.baselineId, digests: { equals: params.claimed } },
-      data: { digests: params.previous },
-    });
-    return count === 1;
-  } catch (error: unknown) {
-    logger.warn("[StaleTranslations] Could not hand the baseline claim back", {
-      context: "StaleTranslations",
-      shop: params.shop,
-      resourceId: params.baselineId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
-  }
+  // ONE implementation of the compare-and-swap: the leaf module's (shared with
+  // the alt baselines); this is only the object-shaped spelling of it.
+  return rollbackBaselineDigests(params.shop, params.baselineId, params.claimed, params.previous, params.db);
 }
 
 export interface RepairTarget {
@@ -196,6 +192,45 @@ export interface RepairTarget {
    * save on any of them still aborts the run.
    */
   lockId?: string;
+  /**
+   * Keys marked wherever `lockId` is marked (the claim, the inline purge, the
+   * end of a run that registered something) and NEVER watched: the alt repairs
+   * use them for the keys other code asks for - the product sync's shield and
+   * the per-medium locks of OTHER saves of the same media.
+   */
+  alsoMark?: readonly string[];
+  /**
+   * A PER-ENTRY private lock: a claim on `entryLockOf(entry.resourceId)` by a
+   * later save supersedes THAT entry only, not the whole run. The alt repairs
+   * use it so a second save of image 2 leaves image 1's run alone, while a
+   * second save of image 1 still supersedes the run translating its older text
+   * (M1: with ONE product-wide lock every later save aborted every earlier run,
+   * and what it had not reached landed in no list).
+   */
+  entryLockOf?: (entryResourceId: string) => string | undefined;
+  /**
+   * Immediately before each locale's register, ask Shopify AGAIN whether the
+   * targets are still empty (a FILL) or still outdated (a refresh), in ONE
+   * bundled query per locale, and skip what somebody else has delivered in the
+   * meantime. For the entrance that sees changes it did not author: a script
+   * writes the primary text and then its own translations, the webhook arrives
+   * in between, and the AI request takes seconds - without this the same
+   * languages are translated and registered twice on the merchant's key. A
+   * re-read that cannot answer registers NOTHING for that locale (a write over
+   * an unknown state is the one direction this must not err in).
+   */
+  recheckBeforeWrite?: boolean;
+  /**
+   * This entrance NEVER deletes: no inline purge and no fallback purge for what
+   * the AI could not deliver, and a re-check that cannot answer is no removal
+   * either ("a failed READ is not a removal"). For the entrance that did not
+   * author the change (external alt texts): it sees a digest move, not the
+   * merchant's intent, so a throttled read or a failed AI call must leave the
+   * stale translation exactly where it is. What it could not deliver goes on
+   * the retry list (which only FILLS empty locales - a refresh that failed
+   * stays undone until the next change; stated in KNOWN_ISSUES).
+   */
+  neverPurge?: boolean;
   /**
    * Set when this repair IS a retry from the retry list
    * (translation-retry.server.ts): the run then SETTLES that row with what it
@@ -594,32 +629,37 @@ export function metaobjectTranslationMirror(
  */
 export function productImageAltMirror(shop: string, productId: string): TranslationMirror {
   /**
-   * MediaImage GID → the CURRENT ProductImage cache row id, read now. Never
-   * memoised: a product sync can land between two locales of one run, and a
-   * memo would carry the pre-sync ids across exactly that boundary.
+   * MediaImage GID → image id → the media it shows, for EVERY product's cache
+   * row of those media in the shop, read now. Never memoised: a product sync
+   * can land between two locales of one run, and a memo would carry the
+   * pre-sync ids across exactly that boundary.
+   *
+   * Shop-wide on purpose (L3): the translation lives on the ONE MediaImage, a
+   * file shared by several products has one cache row per product, and the
+   * rows of one medium can disagree (one product's row lost to a sync race).
+   * Reading only `productId`'s row reported a locale held on another product's
+   * row as absent - the evidence for a removal and for the market purge.
    */
   const resolve = async (mediaIds: readonly string[]): Promise<Map<string, string>> => {
     const wanted = [...new Set(mediaIds.filter(Boolean))];
     if (wanted.length === 0) return new Map();
     const { db } = await import("../../db.server");
-    // `productId` scopes the lookup onto the unique index; `product: { shop }`
-    // is the tenancy check every read in this file carries.
+    // `product: { shop }` is the tenancy check every read in this file carries.
     const rows = await db.productImage.findMany({
-      where: { productId, mediaId: { in: wanted }, product: { shop } },
+      where: { mediaId: { in: wanted }, product: { shop } },
       select: { id: true, mediaId: true },
     });
-    const byMedia = new Map<string, string>();
+    const mediaByImageId = new Map<string, string>();
     for (const row of rows as Array<{ id: string; mediaId: string | null }>) {
-      if (row.mediaId) byMedia.set(row.mediaId, row.id);
+      if (row.mediaId) mediaByImageId.set(row.id, row.mediaId);
     }
-    return byMedia;
+    return mediaByImageId;
   };
 
   return {
     async existing(refs, foreignLocales) {
-      const byMedia = await resolve(refs.map((ref) => ref.resourceId));
-      if (byMedia.size === 0) return [];
-      const mediaByImageId = new Map([...byMedia].map(([media, image]) => [image, media]));
+      const mediaByImageId = await resolve(refs.map((ref) => ref.resourceId));
+      if (mediaByImageId.size === 0) return [];
       const { db } = await import("../../db.server");
       const rows = await db.productImageAltTranslation.findMany({
         where: {
@@ -629,13 +669,15 @@ export function productImageAltMirror(shop: string, productId: string): Translat
         },
         select: { imageId: true, locale: true },
       });
-      return rows
-        .map((row: { imageId: string; locale: string }) => ({
-          resourceId: mediaByImageId.get(row.imageId) ?? "",
-          locale: row.locale,
-          key: "alt",
-        }))
-        .filter((row: { resourceId: string }) => !!row.resourceId);
+      const seen = new Set<string>();
+      const out: Array<{ resourceId: string; locale: string; key: string }> = [];
+      for (const row of rows as Array<{ imageId: string; locale: string }>) {
+        const resourceId = mediaByImageId.get(row.imageId) ?? "";
+        if (!resourceId || seen.has(`${resourceId}\u0000${row.locale}`)) continue;
+        seen.add(`${resourceId}\u0000${row.locale}`);
+        out.push({ resourceId, locale: row.locale, key: "alt" });
+      }
+      return out;
     },
     // remove / removeMarket / write go through `mirrorProductMediaAlt`: the
     // translation lives on the ONE MediaImage, so every product's cache row of
@@ -648,9 +690,8 @@ export function productImageAltMirror(shop: string, productId: string): Translat
       await mirrorProductMediaAlt(db, { shop, productId, mediaId: ref.resourceId, locale, marketId: "", value: "" });
     },
     async marketRows(refs, foreignLocales) {
-      const byMedia = await resolve(refs.map((ref) => ref.resourceId));
-      if (byMedia.size === 0) return [];
-      const mediaByImageId = new Map([...byMedia].map(([media, image]) => [image, media]));
+      const mediaByImageId = await resolve(refs.map((ref) => ref.resourceId));
+      if (mediaByImageId.size === 0) return [];
       const { db } = await import("../../db.server");
       const rows = await db.productImageAltTranslation.findMany({
         where: {
@@ -660,6 +701,7 @@ export function productImageAltMirror(shop: string, productId: string): Translat
         },
         select: { imageId: true, locale: true, marketId: true },
       });
+      const seen = new Set<string>();
       return rows
         .map((row: { imageId: string; locale: string; marketId: string }) => ({
           resourceId: mediaByImageId.get(row.imageId) ?? "",
@@ -667,7 +709,15 @@ export function productImageAltMirror(shop: string, productId: string): Translat
           key: "alt",
           marketId: row.marketId,
         }))
-        .filter((row: { resourceId: string }) => !!row.resourceId);
+        .filter((row: { resourceId: string; locale: string; marketId: string }) => {
+          if (!row.resourceId) return false;
+          // One row per (medium, locale, market): a shared medium has one cache
+          // row per product.
+          const id = `${row.resourceId}\u0000${row.locale}\u0000${row.marketId}`;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
     },
     async removeMarket(ref, locale, _keys, marketId) {
       if (!marketId) return;
@@ -1370,31 +1420,16 @@ async function claimPrimaryBaseline(
   if (baseline.original === null) return false;
   const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys);
   if (!claimed) return false;
-  try {
-    const db = baseline.db ?? (await import("../../db.server")).db;
-    const { count } = await db.primaryDigestBaseline.updateMany({
-      where: { shop, resourceId: baseline.id, digests: { equals: baseline.original } },
-      data: { digests: claimed },
-    });
-    if (count !== 1) {
-      // Lost: the winner owns this move and its baseline write.
-      baseline.skipWrite = true;
-      return false;
-    }
+  const result = await claimBaselineDigests(shop, baseline.id, baseline.original, claimed, baseline.db);
+  if (result === "won") {
     baseline.stored = claimed;
     baseline.claimed = true;
     return true;
-  } catch (error: unknown) {
-    logger.warn("[StaleTranslations] Could not claim the primary baseline — not filling", {
-      context: "StaleTranslations",
-      shop,
-      resourceId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    // Nothing was claimed and nothing is proven lost: keep the evidence.
-    baseline.skipWrite = true;
-    return false;
   }
+  // Lost: the winner owns this move and its baseline write. An error claimed
+  // nothing and proved nothing lost: keep the evidence either way.
+  baseline.skipWrite = true;
+  return false;
 }
 
 /**
@@ -1446,6 +1481,81 @@ async function translatedOnShopify(
     logger.warn("[StaleTranslations] Could not confirm the fill targets are empty — not filling", {
       context: "StaleTranslations",
       resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * What ONE locale holds for the given resources' `key` right now — one bundled
+ * query (`translatableResourcesByIds`, 250 per page), with Shopify's own
+ * `outdated` verdict. `null` = the answer is not conclusive (a thrown call,
+ * `errors`, a missing node, a null list): the caller must act on nothing, never
+ * on "empty". A resource Shopify returns no node for is absent from the map and
+ * the caller reads that as inconclusive as well.
+ */
+export async function localeStatesOnShopify(
+  gateway: ShopifyApiGateway,
+  resourceIds: readonly string[],
+  locale: string,
+  key: string = MEDIA_ALT_KEY,
+): Promise<Map<string, { value: string; outdated: boolean | null }> | null> {
+  const out = new Map<string, { value: string; outdated: boolean | null }>();
+  try {
+    for (const ids of chunk([...new Set(resourceIds)], 250)) {
+      const response = await gateway.graphql(
+        `#graphql
+          query localeStatesPresent($resourceIds: [ID!]!, $locale: String!, $first: Int!) {
+            translatableResourcesByIds(resourceIds: $resourceIds, first: $first) {
+              edges {
+                node {
+                  resourceId
+                  translations(locale: $locale) {
+                    key
+                    value
+                    outdated
+                  }
+                }
+              }
+            }
+          }`,
+        { variables: { resourceIds: ids, locale, first: ids.length } },
+      );
+      const payload = (await response.json()) as {
+        data?: {
+          translatableResourcesByIds?: {
+            edges?: Array<{
+              node?: {
+                resourceId?: string;
+                translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
+              } | null;
+            }> | null;
+          } | null;
+        };
+        errors?: Array<{ message?: string }>;
+      };
+      if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+      for (const edge of payload.data?.translatableResourcesByIds?.edges ?? []) {
+        const node = edge?.node;
+        if (!node?.resourceId) continue;
+        // A null list is no answer, not "nothing translated".
+        if (!Array.isArray(node.translations)) return null;
+        const row = node.translations.find((t) => t.key === key);
+        out.set(node.resourceId, {
+          value: row?.value && row.value.trim() ? row.value : "",
+          outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
+        });
+      }
+    }
+    // A resource that came back with no node at all is unknown, not empty.
+    for (const id of resourceIds) if (!out.has(id)) return null;
+    return out;
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not read the locale's translation state", {
+      context: "StaleTranslations",
+      locale,
+      resources: resourceIds.length,
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
@@ -1566,7 +1676,7 @@ export async function reserveFirstFillBudget(
  * work that cannot happen. `false` on any doubt (no row, a failed read): the
  * reservation afterwards is the authority and fails closed on its own.
  */
-async function firstFillBudgetSpent(
+export async function firstFillBudgetSpent(
   shop: string,
   dbClient: typeof import("../../db.server").db | null,
   cap: number,
@@ -2449,6 +2559,39 @@ async function currentPrimaryContent(
 }
 
 /**
+ * Record the alt digest of media this app has just WRITTEN, for the paths that
+ * do not run `reconcileAfterPrimarySave` (a bulk budget that is spent, a purge
+ * only answer): the `products/update` webhook of that very write must not prove
+ * our own change a second time. Reads the digest of the text that is there now
+ * and records it only where it shows what was written. Never throws.
+ */
+export async function recordOwnMediaAltBaselines(
+  client: ShopifyGraphQLClient,
+  shop: string,
+  items: ReadonlyArray<{ mediaId: string; expected?: string }>,
+): Promise<void> {
+  try {
+    const ids = [...new Set(items.map((item) => item.mediaId).filter(isMediaImageGid))];
+    if (ids.length === 0) return;
+    const content = await currentPrimaryContent(gatewayFor(client, shop), ids);
+    const rows: Array<{ mediaId: string; digest: string }> = [];
+    for (const item of items) {
+      const entry = content.get(item.mediaId)?.[MEDIA_ALT_KEY];
+      if (!entry?.digest || !entry.value.trim()) continue;
+      if (item.expected !== undefined && !sameWrittenValue(entry.value, item.expected)) continue;
+      rows.push({ mediaId: item.mediaId, digest: entry.digest });
+    }
+    await advanceMediaAltBaselines(shop, rows);
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the alt baseline of a written image", {
+      context: "StaleTranslations",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
  * The IMAGE GID of a featured-alt repair (the in-app save path's shape: lock =
  * `featuredAltLockId(parent)`, value surface, one `alt` entry on a
  * `MediaImage`), or null for every other group.
@@ -2742,6 +2885,8 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // unechoed no-op would be logged as an unconfirmed removal for every locale
     // the merchant never translated.
     const stale: StaleTranslation[] = [];
+    /** Candidates whose read-back did not show the caller's write (M3). */
+    const lagged: StaleTranslation[] = [];
     /** `${resourceId}${PAIR_SEP}${key}` the repair would DECLINE. */
     const declinedPairs = new Set<string>();
     /** Candidates that would be REMOVED or DECLINED rather than translated —
@@ -2810,6 +2955,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
           // What WE refuse to try keeps the merchant's stored answer on the
           // MARKET layer as well - also where no global row exists to be kept.
           if (verdict === "declined") declinedPairs.add(`${itemResourceId}${PAIR_SEP}${key}`);
+          if (staleReadBack) lagged.push(candidate);
           if (verdict === "retranslate") {
             stale.push(candidate);
           } else {
@@ -2941,6 +3087,31 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       }
     }
 
+    // A MediaImage alt this save wrote: its digest goes into the alt baseline
+    // (media-alt-baseline.server.ts), or the `products/update` webhook of this
+    // very write would prove our own change a second time and translate it
+    // again. Only a read-back that shows what was written counts.
+    {
+      const altRows: Array<{ mediaId: string; digest: string }> = [];
+      for (const item of changed) {
+        const id = item.resourceId ?? resourceId;
+        if (item.key !== MEDIA_ALT_KEY || !isMediaImageGid(id)) continue;
+        const entry = primaryByResource.get(id)?.[MEDIA_ALT_KEY];
+        if (!entry?.digest || !entry.value.trim()) continue;
+        const want = expected.get(`${id}${PAIR_SEP}${MEDIA_ALT_KEY}`);
+        if (want !== undefined && !sameWrittenValue(entry.value, want)) continue;
+        altRows.push({ mediaId: id, digest: entry.digest });
+      }
+      if (altRows.length > 0) await advanceMediaAltBaselines(shop, altRows);
+    }
+
+    // A read-back that lagged the write declines its entries (never translate
+    // the OLD text). Where the surface is one the retry list can rebuild, what
+    // was declined goes on the list instead of vanishing: an alt that was empty
+    // before has no translation to purge, so nothing else would ever translate
+    // it. The retry re-reads Shopify and only FILLS an empty locale.
+    if (lagged.length > 0) await deferLaggedReadBack(params, lagged);
+
     if (unreadableResources > 0 || declinedByReadBack > 0) {
       logger.warn("[StaleTranslations] Some entries could not be read back as written", {
         context: "StaleTranslations",
@@ -3035,6 +3206,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // the ordering the inline purge already relies on, so the run cannot mistake
     // this for a merchant write and abandon itself.
     markTranslationSaved(params.lockId ?? resourceId);
+    for (const id of params.alsoMark ?? []) markTranslationSaved(id);
 
     return await repairStaleTranslations(await withHandleResolver(params, policy), stale, policy, {
       // The caller's OWN change, not what the detection found: an override can
@@ -3411,6 +3583,43 @@ export async function managedRepairRefusal(
 }
 
 /**
+ * The entries a LAGGING read-back declined (`reconcileAfterPrimarySave`) go on
+ * the retry list, where the surface can be rebuilt from its row. Never throws.
+ */
+async function deferLaggedReadBack(
+  target: Pick<
+    RepairTarget,
+    "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+): Promise<void> {
+  try {
+    for (const scope of retryScopesOf(target, entries.filter((entry) => entry.key !== "handle"))) {
+      const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+      if (pairs.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(title ? { resourceTitle: title } : {}),
+        pairs,
+        reason: "failed",
+        error: "unreadable",
+      });
+    }
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not defer the entries a lagging read-back declined", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
  * Put what a MANAGED refusal kept from being translated on the retry list —
  * without resetting the attempt count (nothing was tried) and with the refusal
  * code as `lastError`. Only what the retry can reproduce (`retryableTarget`),
@@ -3418,7 +3627,7 @@ export async function managedRepairRefusal(
  * the daily limit (the retry then spends it); everything else is "failed".
  * Never throws.
  */
-async function deferManagedRefusal(
+export async function deferManagedRefusal(
   target: Pick<
     RepairTarget,
     "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
@@ -3516,7 +3725,7 @@ export async function recordManagedStandDown(
   }
 }
 
-async function repairStaleTranslations(
+export async function repairStaleTranslations(
   target: RepairTarget,
   stale: readonly StaleTranslation[],
   policy: TranslationChangePolicy,
@@ -3536,6 +3745,8 @@ async function repairStaleTranslations(
     /** Overrides the purge must walk past (`marketOverrideKey`) — see
      *  `purgeMarketOverrides`. */
     currentOverrides?: ReadonlySet<string>;
+    /** Purge ONLY these overrides (see `purgeMarketOverrides`). */
+    onlyOverrides?: ReadonlySet<string>;
     /** What each RESOURCE of a multi-resource group changed: the purge asks
      *  exactly these pairs, never the union of every resource's keys. */
     keysByResource?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -3543,6 +3754,11 @@ async function repairStaleTranslations(
 ): Promise<ReconcileResult> {
   const { client, shop, resourceId, resourceType } = target;
   const lockId = target.lockId ?? resourceId;
+  /** The claim: the run's own lock plus the keys other code asks for. */
+  const claim = () => {
+    markTranslationSaved(lockId);
+    for (const id of target.alsoMark ?? []) markTranslationSaved(id);
+  };
   const gateway = gatewayFor(client, shop);
   const mirror = mirrorOf(target);
   const partitioned = partitionStaleTranslations(
@@ -3718,6 +3934,7 @@ async function repairStaleTranslations(
         keys: [...new Set([...keysByResource.values()].flatMap((keys) => [...keys]))],
         keysByResource,
         ...(scope.currentOverrides ? { currentOverrides: scope.currentOverrides } : {}),
+        ...(scope.onlyOverrides ? { onlyOverrides: scope.onlyOverrides } : {}),
         context: resourceType,
         outcome: marketOutcome,
       });
@@ -3741,7 +3958,7 @@ async function repairStaleTranslations(
   }
 
   let removed = 0;
-  if (mayPurge && toPurge.length > 0) {
+  if (mayPurge && !target.neverPurge && toPurge.length > 0) {
     removed = await purgeStaleEntries(gateway, target, mirror, toPurge);
     // Protect what we just changed from a racing webhook sync that re-fetches
     // Shopify before it is consistent again — under the SAME key as every other
@@ -3749,7 +3966,7 @@ async function repairStaleTranslations(
     // private-lock repair claim the product after all as soon as one of its
     // entries was a cleared value, which is exactly what `lockId` exists to
     // stop.
-    markTranslationSaved(lockId);
+    claim();
   }
 
   // The AI re-translation is DETACHED. Two of the callers (the single-item
@@ -3789,8 +4006,13 @@ async function repairStaleTranslations(
       // inline claim would abort this run mid-locale, leaving the rest of the
       // entries in neither list: neither refreshed nor purged, on a surface
       // nothing else revisits. A sibling of ours is not the merchant.
+      const entryLock = (entryResourceId: string) => target.entryLockOf?.(entryResourceId);
       const watched = [
-        ...new Set([lockId, ...retranslate.map((entry) => entry.resourceId ?? resourceId)]),
+        ...new Set([
+          lockId,
+          ...retranslate.map((entry) => entry.resourceId ?? resourceId),
+          ...retranslate.flatMap((entry) => entryLock(entry.resourceId ?? resourceId) ?? []),
+        ]),
       ];
       const savedAtStart = new Map(watched.map((id) => [id, translationSavedAt(id)]));
       const changedSince = (id: string) => {
@@ -3805,7 +4027,11 @@ async function repairStaleTranslations(
       // stops everything: that is the group-level "someone else is writing
       // here".
       const supersededByMerchant = (entryResourceId?: string) =>
-        changedSince(lockId) || (!!entryResourceId && changedSince(entryResourceId));
+        changedSince(lockId) ||
+        (!!entryResourceId &&
+          (changedSince(entryResourceId) ||
+            // A later save of THIS medium (its private lock) - never another's.
+            (!!entryLock(entryResourceId) && changedSince(entryLock(entryResourceId)!))));
       // This run outlives the request (and may have QUEUED behind another for
       // a long time). With expiring offline tokens the request's client is dead
       // by then, so `backgroundAdmin` decides what the run holds: a client
@@ -3830,6 +4056,12 @@ async function repairStaleTranslations(
         // that delivered part of its entries read its own mark as "the merchant
         // wrote since" and dropped the rest from the retry list.
         const superseded = supersededByMerchant();
+        // Per ENTRY as well: an entry whose own medium was claimed by a later
+        // save is owed nothing by this run (the newer text has its own run),
+        // while the others of this run still are.
+        const failedLive = outcome.failed.filter(
+          (entry) => !supersededByMerchant(entry.resourceId ?? resourceId),
+        );
         // Entries the AI path could not deliver still have to lose their
         // stale translation — a failed automation must never leave the old
         // text on the storefront. UNLESS the merchant edited this resource's
@@ -3839,19 +4071,20 @@ async function repairStaleTranslations(
         // event repairs whatever is genuinely still stale.
         if (
           mayPurge &&
+          !target.neverPurge &&
           !outcome.startFailed &&
-          outcome.failed.length > 0 &&
+          failedLive.length > 0 &&
           !superseded
         ) {
-          const removed = await purgeStaleEntries(runGateway, target, mirror, outcome.failed);
+          const removed = await purgeStaleEntries(runGateway, target, mirror, failedLive);
           const expected = new Set(
-            outcome.failed
+            failedLive
               .filter((entry) => !entry.filled)
               .map((entry) => `${entry.resourceId ?? resourceId}${IN_FLIGHT_SEP}${entry.locale}${IN_FLIGHT_SEP}${entry.key}`),
           ).size;
-          if (removed < expected) await notifyUndelivered(target, outcome.failed, "purgeUnconfirmed");
+          if (removed < expected) await notifyUndelivered(target, failedLive, "purgeUnconfirmed");
         }
-        if (outcome.registered.length > 0) markTranslationSaved(lockId);
+        if (outcome.registered.length > 0) claim();
         // A MANAGED refusal is not "could not deliver": nothing was tried.
         // A retry row is postponed (its attempt given back, never
         // `exhausted` over a budget), a normal run's pairs are deferred
@@ -3879,11 +4112,29 @@ async function repairStaleTranslations(
           // undelivered, including entries dropped one by one mid-run.
           await notifyUndelivered(
             target,
-            retranslate.filter((entry) => !outcome.registered.includes(entry)),
+            retranslate.filter(
+              (entry) => !outcome.registered.includes(entry) && !(outcome.alreadyDelivered ?? []).includes(entry),
+            ),
             "superseded",
           );
-        } else if (outcome.failed.length > 0) {
-          await notifyUndelivered(target, outcome.failed, "notDelivered");
+        } else {
+          if (outcome.failed.length > 0) await notifyUndelivered(target, outcome.failed, "notDelivered");
+          // Entries dropped ONE BY ONE because a later save claimed their own
+          // resource are in none of the run's lists (not registered, not
+          // failed, not "already delivered"): they are undelivered too, or a
+          // claim over them would never be handed back. They are NOT put on
+          // the retry list - the newer save owns them.
+          const accounted = new Set<StaleTranslation>([
+            ...outcome.registered,
+            ...outcome.failed,
+            ...(outcome.kept ?? []),
+            ...(outcome.alreadyDelivered ?? []),
+          ]);
+          await notifyUndelivered(
+            target,
+            retranslate.filter((entry) => !accounted.has(entry)),
+            "superseded",
+          );
         }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
@@ -3891,8 +4142,8 @@ async function repairStaleTranslations(
         await recordUndelivered(
           target,
           retranslate,
-          superseded ? [] : outcome.startFailed ? retranslate : outcome.failed,
-          outcome.startFailed ? "could_not_start" : outcome.failed.length > 0 ? "not_delivered" : undefined,
+          superseded ? [] : outcome.startFailed ? retranslate : failedLive,
+          outcome.startFailed ? "could_not_start" : failedLive.length > 0 ? "not_delivered" : undefined,
         );
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
@@ -4124,6 +4375,20 @@ async function recordUndelivered(
   }
 }
 
+/** Products whose daily unit a retry row already booked today (in-process; resets on a new UTC day). */
+const retryUnits = { day: "", keys: new Set<string>() };
+function retryUnitBookedToday(shop: string, owner: string): boolean {
+  if (retryUnits.day !== utcDay()) return false;
+  return retryUnits.keys.has(`${shop}${IN_FLIGHT_SEP}${owner}`);
+}
+function retryUnitBooked(shop: string, owner: string): void {
+  if (retryUnits.day !== utcDay()) {
+    retryUnits.day = utcDay();
+    retryUnits.keys.clear();
+  }
+  retryUnits.keys.add(`${shop}${IN_FLIGHT_SEP}${owner}`);
+}
+
 /**
  * One retry from the retry list. Re-reads the resource from SHOPIFY — the row
  * says what was owed, not what is true now — and FILLS each stored (key,
@@ -4320,14 +4585,38 @@ export async function retryAutoTranslation(params: {
   // on first sight — a retry is not a way around the merchant's cap.
   const dailyLimit = policy.autoTranslateDailyLimit;
   if (dailyLimit !== null && params.reason === "limit") {
-    const granted = await reserveFirstFillBudget(shop, resourceId, null, dailyLimit);
-    if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+    // An alt row's unit belongs to the PRODUCT (the first treatment books one
+    // per product, however many images moved): the first row of a product that
+    // reaches here today books it, its siblings ride along.
+    const unitOwner = alt ? alt.target.resourceId : resourceId;
+    if (!alt || !retryUnitBookedToday(shop, unitOwner)) {
+      const granted = await reserveFirstFillBudget(shop, unitOwner, null, dailyLimit);
+      if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+      if (alt) retryUnitBooked(shop, unitOwner);
+    }
   }
 
   // The retry list owns this move from here: advance the held baseline for the
   // keys it retries, or the next change event proves the move again beside it.
   const retriedKeys = new Set(entries.map((entry) => entry.key));
-  // Alt rows have no primary baseline (no detection ever reads one for them).
+  // A product medium's alt has its own baseline row (media-alt-baseline.server.ts):
+  // the digest this retry read is the one it now owns - left behind, the next
+  // `products/update` proves the same move beside it.
+  if (alt?.mediaId && isMediaImageGid(alt.mediaId)) {
+    const digest = content[MEDIA_ALT_KEY]?.digest;
+    if (digest) {
+      // Compare-and-swap, never a blind write: a newer digest somebody else
+      // recorded meanwhile (an in-app save) must not be overwritten by this
+      // read. No row yet is a create-only seed (rule one).
+      const stored = await loadMediaAltBaselines(shop, [alt.mediaId]);
+      const previous = stored?.get(alt.mediaId);
+      if (stored && previous === undefined) {
+        await seedMediaAltBaselines(shop, [{ mediaId: alt.mediaId, digest }]);
+      } else if (previous && previous !== digest) {
+        await claimBaselineDigests(shop, alt.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: digest });
+      }
+    }
+  }
   const previousBaseline = alt ? null : await loadPrimaryDigestBaseline(shop, resourceId);
   if (previousBaseline !== null) {
     await persistPrimaryDigestBaseline(
@@ -4646,6 +4935,9 @@ interface RetranslateOutcome {
   /** Undelivered `handle` entries, which are deliberately NOT purged. Reported
    *  for the log; see the list's note inside the run. */
   kept?: StaleTranslation[];
+  /** Entries the pre-register re-check found delivered by somebody else: owed
+   *  nothing, and NOT undelivered (never reported to `onUndelivered`). */
+  alreadyDelivered?: StaleTranslation[];
   /**
    * The run could not START (a DB error on the settings read or the Task row).
    * NOT the same as "the AI failed": the entries are untouched and the fallback
@@ -4739,6 +5031,10 @@ async function runRetranslation(
 
   const registered: StaleTranslation[] = [];
   const failed: StaleTranslation[] = [];
+  /** Entries the pre-register re-check found delivered by somebody else. */
+  const alreadyDelivered: StaleTranslation[] = [];
+  /** Entries left alone because the merchant (or a later save) wrote them since. */
+  let supersededEntries = 0;
   /**
    * Translations Shopify CONFIRMED but the local mirror refused.
    *
@@ -5019,6 +5315,7 @@ async function runRetranslation(
       const untouched = localeEntries.filter(
         (entry) => !supersededByMerchant(entry.resourceId ?? resourceId),
       );
+      supersededEntries += localeEntries.length - untouched.length;
       const translatable = asValues
         ? untouched
         : untouched.filter((entry) => {
@@ -5177,7 +5474,39 @@ async function runRetranslation(
           byResource.set(ref.resourceId, group);
         }
 
+        // The re-check of an entrance that did not author the change: ONE
+        // bundled read per locale, immediately before the registers. A script
+        // that writes the primary alt and then its own translations is
+        // exactly the case - the AI request above took seconds, and what it
+        // wrote meanwhile must not be translated and registered again.
+        let recheck: Map<string, { value: string; outdated: boolean | null }> | null | undefined;
+        if (params.recheckBeforeWrite) {
+          recheck = await localeStatesOnShopify(
+            gateway,
+            [...byResource.values()].map((group) => group.ref.resourceId),
+            locale,
+          );
+        }
+
         for (const { ref, writes: resourceWrites } of byResource.values()) {
+          if (params.recheckBeforeWrite) {
+            const state = recheck?.get(ref.resourceId);
+            const keep: typeof resourceWrites = [];
+            for (const write of resourceWrites) {
+              if (!state) {
+                // Unknown: register nothing over a state we could not see. A
+                // fill goes back on the retry list, a refresh to the fallback.
+                undelivered(write.entry);
+              } else if (write.entry.filled ? !!state.value : !!state.value && state.outdated === false) {
+                // Somebody delivered it meanwhile: owed nothing.
+                alreadyDelivered.push(write.entry);
+              } else {
+                keep.push(write);
+              }
+            }
+            if (keep.length === 0) continue;
+            resourceWrites.splice(0, resourceWrites.length, ...keep);
+          }
           // Re-checked HERE, not only at the top of the locale: a translation
           // save can land while the AI request for this very locale is in
           // flight — a menu rename plus its English title in one save is
@@ -5190,6 +5519,7 @@ async function runRetranslation(
               resourceId: ref.resourceId,
               locale,
             });
+            supersededEntries += resourceWrites.length;
             continue;
           }
           const { confirmedKeys, confirmedValues } = await registerAndVerify(
@@ -5307,7 +5637,7 @@ async function runRetranslation(
       registered.length === 0 &&
       failed.length === 0 &&
       keptHandles.length === 0 &&
-      supersededByMerchant();
+      (supersededByMerchant() || alreadyDelivered.length > 0 || supersededEntries > 0);
     // A run whose only undelivered entries are handles the slug rules threw
     // away ON PURPOSE did what it should: leaving the working old URL alone is
     // the designed outcome, and a red task for it is a defect report about
@@ -5357,6 +5687,7 @@ async function runRetranslation(
           // Reported rather than folded into `purged`: these are the opposite
           // of a purge — a handle translation deliberately left standing.
           ...(keptHandles.length > 0 ? { handlesKept: keptHandles.length } : {}),
+          ...(alreadyDelivered.length > 0 ? { alreadyDelivered: alreadyDelivered.length } : {}),
           ...(notMirrored.length > 0 ? { notMirrored: notMirrored.length } : {}),
           ...(redirectsMissing > 0 ? { redirectsMissing } : {}),
         }),
@@ -5419,7 +5750,7 @@ async function runRetranslation(
     }
   }
 
-  return { registered, failed, kept: keptHandles };
+  return { registered, failed, kept: keptHandles, alreadyDelivered };
 }
 
 /**

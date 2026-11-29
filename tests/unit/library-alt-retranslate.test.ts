@@ -37,8 +37,6 @@ vi.mock("~/services/translations/stale-translation-sync.server", () => ({
   contentTranslationMirror: vi.fn(() => mirror),
   reconcileAfterPrimarySave,
 }));
-const recordLibraryAltBaseline = vi.fn(async () => true);
-vi.mock("~/services/translations/library-alt-baseline.server", () => ({ recordLibraryAltBaseline }));
 const removeAndVerifyAcrossLocales = vi.fn(async (_g: unknown, _id: string, _k: string[], locales: string[]) => ({
   confirmedPairs: new Set(locales.map((l) => `${l}\u0000alt`)),
   userErrors: [],
@@ -101,8 +99,7 @@ describe("H1: auto-translate ON re-translates a library file through the shared 
     // No deletion beside the re-translation (the stored purge answer is not asked).
     expect(removeAndVerifyAcrossLocales).not.toHaveBeenCalled();
     expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
-    // The sweep must not prove this change again.
-    expect(recordLibraryAltBaseline).toHaveBeenCalledWith(gateway, "s", MEDIA, "new alt");
+    // The baseline is written by reconcileAfterPrimarySave itself (shared with product media): `expectedValue` above is what it checks the read-back against.
   });
 
   it("the bulk editor's libraryImageAlt group is built from the SAME shape helper", async () => {
@@ -150,7 +147,6 @@ describe("H1: auto-translate ON re-translates a library file through the shared 
       gateway: gateway as never, db: makeDb() as never, shop: "s", snapshot, written: [{ mediaId: MEDIA, alt: "new alt" }],
     });
     expect(res).toEqual({ purged: [], taskIds: [] });
-    expect(recordLibraryAltBaseline).not.toHaveBeenCalled();
   });
 });
 

@@ -280,6 +280,8 @@ import {
   featuredImageAltMirror,
   reconcileStaleTranslations,
   reconcileAfterPrimarySave,
+  repairStaleTranslations,
+  recordOwnMediaAltBaselines,
   reconcileFeaturedAlt,
   advanceFeaturedAltBaseline,
   retryAutoTranslation,
@@ -293,6 +295,7 @@ import {
   markTranslationSaved,
   isTranslationRecentlySaved,
 } from "../../app/utils/translation-save-lock.server";
+import { altRepairLocks } from "../../app/services/translations/translation-locks.shared";
 
 const SHOP = "test.myshopify.com";
 const OLD = "digest-old";
@@ -1853,6 +1856,313 @@ describe("a group spanning several resources (sub-resources)", () => {
         ...over,
       });
 
+    describe("external alt entrance building blocks", () => {
+      const MEDIA2 = "gid://shopify/MediaImage/502";
+      beforeEach(() => {
+        // The enclosing describe stores a row with two pairs for its retry tests.
+        db.autoTranslateRetry.findUnique.mockResolvedValue(null);
+      });
+      const altEntry = (mediaId: string, locale: string, over: Record<string, unknown> = {}) => ({
+        key: "alt",
+        locale,
+        resourceId: mediaId,
+        resourceType: "MediaImage",
+        reason: "outdated" as const,
+        primaryValue: "Alt neu",
+        digest: NEW,
+        ...over,
+      });
+      const target = (over: Record<string, unknown> = {}) => ({
+        client: groupParams().client,
+        shop: SHOP,
+        resourceId: PRODUCT,
+        resourceType: "Product",
+        contentKind: "product" as const,
+        resourceTitle: "Kumiko Box",
+        mirror: productImageAltMirror(SHOP, PRODUCT),
+        translateAs: { kind: "values" as const, context: "product image alt texts", sourceLocale: "en" },
+        ...over,
+      });
+
+      it("M1: a later save of ANOTHER image leaves this run alone; a later save of ITS image supersedes it", async () => {
+        const product = `${PRODUCT}-m1`;
+        primary[MEDIA2] = { alt: { value: "Alt zwei", digest: NEW } };
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA, MEDIA2]);
+        // The AI request of the first locale takes "a while": a later save of
+        // MEDIA (the same image) lands meanwhile.
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(locks.entryLockOf(MEDIA));
+          return values.map((v) => `${v}!`);
+        });
+        await repairStaleTranslations(
+          target({ resourceId: product, ...locks, mirror: productImageAltMirror(SHOP, product) }) as never,
+          [altEntry(MEDIA, "fr", { filled: true }), altEntry(MEDIA2, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        // MEDIA's entry is owed nothing (its newer text has its own run);
+        // MEDIA2's entry - another image - still registers.
+        expect(shopify.registerTargets).toEqual([MEDIA2]);
+        expect(shopify.removeCalls).toEqual([]);
+      });
+
+      it("an entry dropped because ITS image was claimed is reported as `superseded` (per entry, not only run-wide)", async () => {
+        const product = `${PRODUCT}-m1c`;
+        primary[MEDIA2] = { alt: { value: "Alt zwei", digest: NEW } };
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA, MEDIA2]);
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(locks.entryLockOf(MEDIA));
+          return values.map((v) => `${v}!`);
+        });
+        const calls: Array<{ ids: string[]; reason: string }> = [];
+        await repairStaleTranslations(
+          target({
+            resourceId: product,
+            ...locks,
+            mirror: productImageAltMirror(SHOP, product),
+            onUndelivered: async (entries: any[], reason: string) => {
+              calls.push({ ids: entries.map((e) => e.resourceId), reason });
+            },
+          }) as never,
+          [altEntry(MEDIA, "fr"), altEntry(MEDIA2, "fr")],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerTargets).toEqual([MEDIA2]);
+        expect(calls).toEqual([{ ids: [MEDIA], reason: "superseded" }]);
+      });
+
+      it("an entry the re-check found delivered by somebody else is NOT reported as undelivered", async () => {
+        translated = { fr: [MEDIA] };
+        const calls: string[] = [];
+        await repairStaleTranslations(
+          target({
+            ...altRepairLocks(PRODUCT, [MEDIA]),
+            recheckBeforeWrite: true,
+            onUndelivered: async (_e: any[], reason: string) => {
+              calls.push(reason);
+            },
+          }) as never,
+          [altEntry(MEDIA, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        expect(calls).toEqual([]);
+      });
+
+      it("M1: a hand-written foreign alt of ONE image (its bare id) no longer aborts the others", async () => {
+        const product = `${PRODUCT}-m1b`;
+        primary[MEDIA2] = { alt: { value: "Alt zwei", digest: NEW } };
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA, MEDIA2]);
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(MEDIA2); // the editor marks the bare MediaImage id
+          return values.map((v) => `${v}!`);
+        });
+        await repairStaleTranslations(
+          target({ resourceId: product, ...locks, mirror: productImageAltMirror(SHOP, product) }) as never,
+          [altEntry(MEDIA, "fr", { filled: true }), altEntry(MEDIA2, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerTargets).toEqual([MEDIA]);
+      });
+
+      it("recheckBeforeWrite: a language delivered while the AI worked is NOT registered again", async () => {
+        translated = { fr: [MEDIA] }; // a script wrote the French alt meanwhile; de is still empty
+        const result = await repairStaleTranslations(
+          target({ ...altRepairLocks(PRODUCT, [MEDIA]), recheckBeforeWrite: true }) as never,
+          [altEntry(MEDIA, "fr", { filled: true }), altEntry(MEDIA, "de", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr", "de"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(result.retranslating).toBe(2);
+        expect(shopify.registerCalls.map((c) => c.locale)).toEqual(["de"]);
+        // Not a failure: nothing is purged and nothing is owed.
+        expect(shopify.removeCalls).toEqual([]);
+        expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+      });
+
+      it("recheckBeforeWrite: a re-read that cannot answer registers NOTHING for that locale", async () => {
+        translated = {};
+        const base = (target() as any).client.graphql;
+        const client = {
+          graphql: vi.fn(async (q: string, o?: any) =>
+            q.includes("localeStatesPresent") ? { json: async () => ({ errors: [{ message: "Throttled" }] }) } : base(q, o),
+          ),
+        };
+        await repairStaleTranslations(
+          target({ client, ...altRepairLocks(PRODUCT, [MEDIA]), recheckBeforeWrite: true }) as never,
+          [altEntry(MEDIA, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        // The fill goes back on the retry list; nothing is deleted.
+        expect(shopify.removeCalls).toEqual([]);
+        const row = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+        expect(row.create.pairs).toEqual([{ key: "alt", locale: "fr" }]);
+      });
+
+      it("recheckBeforeWrite: a refresh is skipped once Shopify says the translation is current", async () => {
+        translated = { fr: [MEDIA] };
+        const base = (target() as any).client.graphql;
+        const client = {
+          graphql: vi.fn(async (q: string, o?: any) => {
+            if (!q.includes("localeStatesPresent")) return base(q, o);
+            return {
+              json: async () => ({
+                data: {
+                  translatableResourcesByIds: {
+                    edges: [
+                      { node: { resourceId: MEDIA, translations: [{ key: "alt", value: "Courant", outdated: false }] } },
+                    ],
+                  },
+                },
+              }),
+            };
+          }),
+        };
+        await repairStaleTranslations(
+          target({ client, ...altRepairLocks(PRODUCT, [MEDIA]), recheckBeforeWrite: true }) as never,
+          [altEntry(MEDIA, "fr")],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+      });
+
+      it("an own save records the new alt digest in the baseline - and only where the read-back shows what was written", async () => {
+        translated = {};
+        db.primaryDigestBaseline.upsert.mockClear();
+        await reconcileAfterPrimarySave(altRun({ changed: [{ resourceId: MEDIA, resourceType: "MediaImage", key: "alt", expectedValue: "Alt neu" }] }));
+        await awaitDetachedRetranslations();
+        expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { shop_resourceId: { shop: SHOP, resourceId: MEDIA } },
+            create: { shop: SHOP, resourceId: MEDIA, resourceType: "MediaImage", digests: { alt: NEW } },
+            update: { digests: { alt: NEW } },
+          }),
+        );
+
+        setReadBackRetryDelaysForTests([0, 0, 0]);
+        db.primaryDigestBaseline.upsert.mockClear();
+        await reconcileAfterPrimarySave(altRun({ changed: [{ resourceId: MEDIA, resourceType: "MediaImage", key: "alt", expectedValue: "NOT YET" }] }));
+        await awaitDetachedRetranslations();
+        expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+      });
+
+      it("M3: an entry a LAGGING read-back declined goes on the retry list instead of vanishing", async () => {
+        setReadBackRetryDelaysForTests([0, 0, 0]);
+        translated = {};
+        db.autoTranslateRetry.upsert.mockClear();
+        await reconcileAfterPrimarySave(altRun({ changed: [{ resourceId: MEDIA, resourceType: "MediaImage", key: "alt", expectedValue: "NOT YET" }] }));
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        const row = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+        expect(row.create).toMatchObject({ resourceId: MEDIA, resourceType: "MediaImage", reason: "failed", lastError: "unreadable" });
+        expect(row.create.pairs.map((p: any) => p.locale).sort()).toEqual(["de", "fr"]);
+      });
+
+      describe("this entrance NEVER deletes (neverPurge)", () => {
+        const refresh = () => [altEntry(MEDIA, "fr")]; // an existing, outdated translation
+        const run = (extra: Record<string, unknown>) =>
+          repairStaleTranslations(
+            target({ ...altRepairLocks(PRODUCT, [MEDIA]), recheckBeforeWrite: true, ...extra }) as never,
+            refresh(),
+            // auto-translate on AND the deletion answer on: every purge gate open
+            { ...policy, autoTranslateExternalChanges: true, purgeOnPrimaryChange: true, purgeUnreconciledSurfaces: true } as never,
+            { keys: ["alt"], locales: ["fr"] },
+          );
+
+        it("a re-check that cannot answer deletes NOTHING", async () => {
+          translated = { fr: [MEDIA] };
+          const base = (target() as any).client.graphql;
+          const client = {
+            graphql: vi.fn(async (q: string, o?: any) =>
+              q.includes("localeStatesPresent") ? { json: async () => ({ errors: [{ message: "Throttled" }] }) } : base(q, o),
+            ),
+          };
+          await run({ client, neverPurge: true });
+          await awaitDetachedRetranslations();
+          expect(shopify.registerCalls).toEqual([]);
+          expect(shopify.removeCalls).toEqual([]);
+          expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
+        });
+
+        it("a failing AI deletes NOTHING - the same failure DOES purge without the flag (the flag is what protects)", async () => {
+          translated = { fr: [MEDIA] };
+          ai.translateValues = vi.fn(async () => {
+            throw new Error("provider down");
+          });
+          await run({ neverPurge: true });
+          await awaitDetachedRetranslations();
+          expect(shopify.removeCalls).toEqual([]);
+
+          await run({});
+          await awaitDetachedRetranslations();
+          expect(shopify.removeCalls.length).toBeGreaterThan(0);
+        });
+      });
+
+      it("a run whose entries were ALL superseded by a later save ends as completed, not failed", async () => {
+        const product = `${PRODUCT}-sup`;
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA]);
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(locks.entryLockOf(MEDIA));
+          return values.map((v) => `${v}!`);
+        });
+        db.task.update.mockClear();
+        await repairStaleTranslations(
+          target({ resourceId: product, ...locks, mirror: productImageAltMirror(SHOP, product) }) as never,
+          [altEntry(MEDIA, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        const finals = (db.task.update.mock.calls as any[][]).map((c) => c[0].data.status).filter(Boolean);
+        expect(finals.at(-1)).toBe("completed");
+        expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+      });
+
+      it("recordOwnMediaAltBaselines writes the digest of the text that is there now", async () => {
+        db.primaryDigestBaseline.upsert.mockClear();
+        await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "Alt neu" }]);
+        expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledTimes(1);
+        db.primaryDigestBaseline.upsert.mockClear();
+        await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "something else" }]);
+        expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+      });
+
+      it("L3: a medium shared by two products - a locale held only on the OTHER product's cache row counts as existing", async () => {
+        db.productImage.findMany.mockResolvedValue([
+          { id: "row-a", mediaId: MEDIA },
+          { id: "row-b", mediaId: MEDIA },
+        ]);
+        db.productImageAltTranslation.findMany.mockResolvedValue([{ imageId: "row-b", locale: "fr" }]);
+        const mirror = productImageAltMirror(SHOP, "gid://shopify/Product/A");
+        const rows = await mirror.existing([{ resourceId: MEDIA, resourceType: "MediaImage" }], ["fr", "de"], ["alt"]);
+        expect(rows).toEqual([{ resourceId: MEDIA, locale: "fr", key: "alt" }]);
+        const lookup = (db.productImage.findMany.mock.calls.at(-1) as unknown as [any])[0];
+        expect(lookup.where.productId).toBeUndefined();
+        expect(lookup.where.product).toEqual({ shop: SHOP });
+        const imageIds = (db.productImageAltTranslation.findMany.mock.calls.at(-1) as unknown as [any])[0].where.imageId.in;
+        expect(imageIds.sort()).toEqual(["row-a", "row-b"]);
+      });
+    });
+
     it("a locale the run could not deliver goes on the retry list as ONE row on the MediaImage — confirmed registrations are never removed", async () => {
       db.autoTranslateRetry.findUnique.mockResolvedValue(null);
       ai.translateValues = vi.fn(async (_v: string[], _src: string, locale: string) => {
@@ -1963,6 +2273,58 @@ describe("a group spanning several resources (sub-resources)", () => {
       // The PRODUCT mirror: the cache row is resolved from (product, media).
       expect(db.productImage.findMany).toHaveBeenCalled();
       expect(db.contentTranslation.upsert).not.toHaveBeenCalled();
+    });
+
+    it("retry of a PRODUCT medium advances the image's alt baseline and books the unit on the PRODUCT, once for its siblings", async () => {
+      policy.autoTranslateDailyLimit = 10;
+      const product = "gid://shopify/Product/9777";
+      db.productImage.findMany.mockResolvedValue([{ productId: product, product: { title: "Box" } }] as never);
+      db.primaryDigestBaseline.upsert.mockClear();
+      db.primaryDigestBaseline.createMany.mockClear();
+      db.autoTranslateFillBudget.updateMany.mockClear();
+      const run = (media: string) =>
+        retryAutoTranslation({
+          ...(retryRow({ reason: "limit" }) as any),
+          client: retryClient({ present: ["de"] }),
+          resourceId: media,
+          resourceType: "MediaImage",
+          contentKind: "product",
+        });
+      await run("gid://shopify/MediaImage/9001");
+      await awaitDetachedRetranslations();
+      await run("gid://shopify/MediaImage/9002");
+      await awaitDetachedRetranslations();
+      // No row yet: a create-only SEED (rule one), never a blind upsert.
+      const seeded = (db.primaryDigestBaseline.createMany.mock.calls as any[][]).flatMap((c) => c[0].data);
+      expect(seeded).toEqual(
+        expect.arrayContaining([
+          { shop: SHOP, resourceId: "gid://shopify/MediaImage/9001", resourceType: "MediaImage", digests: { alt: NEW } },
+        ]),
+      );
+      expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+      // ONE unit for the product, not one per image.
+      expect(db.autoTranslateFillBudget.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it("retry moves an EXISTING older alt baseline by compare-and-swap, never overwrites blindly", async () => {
+      const product = "gid://shopify/Product/9888";
+      db.productImage.findMany.mockResolvedValue([{ productId: product, product: { title: "Box" } }] as never);
+      const media = "gid://shopify/MediaImage/9101";
+      db.primaryDigestBaseline.findMany.mockResolvedValueOnce([{ resourceId: media, digests: { alt: "older" } }]);
+      db.primaryDigestBaseline.updateMany.mockClear();
+      db.primaryDigestBaseline.upsert.mockClear();
+      await retryAutoTranslation({
+        ...(retryRow({}) as any),
+        client: retryClient({ present: ["de"] }),
+        resourceId: media,
+        resourceType: "MediaImage",
+        contentKind: "product",
+      });
+      await awaitDetachedRetranslations();
+      const call = (db.primaryDigestBaseline.updateMany.mock.calls as any[][])[0][0];
+      expect(call.where).toMatchObject({ shop: SHOP, resourceId: media, digests: { equals: { alt: "older" } } });
+      expect(call.data).toEqual({ digests: { alt: NEW } });
+      expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
     });
 
     it("retry of a LIBRARY file writes the library mirror", async () => {

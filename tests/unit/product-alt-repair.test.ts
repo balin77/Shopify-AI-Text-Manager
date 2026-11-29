@@ -10,8 +10,10 @@ vi.mock("~/utils/logger.server", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 const reconcileAfterPrimarySave = vi.fn(async () => ({ removed: 0, retranslating: 2, taskId: "t1" }));
+const recordOwnMediaAltBaselines = vi.fn(async () => undefined);
 vi.mock("~/services/translations/stale-translation-sync.server", () => ({
   reconcileAfterPrimarySave,
+  recordOwnMediaAltBaselines,
   productImageAltMirror: vi.fn(() => ({ kind: "mirror" })),
 }));
 const purgeMarketOverrides = vi.fn(async () => undefined);
@@ -101,6 +103,101 @@ describe("repairChangedProductAlts", () => {
     });
     // Nothing deleted: auto-translate supersedes the purge.
     expect(gateway.graphql).not.toHaveBeenCalled();
+  });
+
+  it("M1: a multi-image save claims a PRIVATE run key and marks/watches each image's own key", async () => {
+    const { gateway, db } = deps();
+    await repairChangedProductAlts({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [
+        { imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" },
+        { imageId: "b", mediaId: "gid://shopify/MediaImage/2", alt: "Zwei" },
+      ],
+      policy: { ...base, autoTranslateExternalChanges: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+    });
+    const call = (reconcileAfterPrimarySave.mock.calls[0] as unknown as [Record<string, any>])[0];
+    expect(call.lockId).toMatch(/^gid:\/\/shopify\/Product\/1#altText:run:/);
+    expect(call.lockId).not.toBe("gid://shopify/Product/1#altText");
+    expect(call.alsoMark).toEqual([
+      "gid://shopify/Product/1#altTextShield",
+      "gid://shopify/Product/1#altText:gid://shopify/MediaImage/1",
+      "gid://shopify/Product/1#altText:gid://shopify/MediaImage/2",
+    ]);
+    expect(call.entryLockOf("gid://shopify/MediaImage/2")).toBe("gid://shopify/Product/1#altText:gid://shopify/MediaImage/2");
+    // Two saves never share a run key.
+    const { gateway: g2, db: d2 } = deps();
+    await repairChangedProductAlts({
+      gateway: g2 as never,
+      db: d2 as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [{ imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" }],
+      policy: { ...base, autoTranslateExternalChanges: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+    });
+    const second = (reconcileAfterPrimarySave.mock.calls[1] as unknown as [Record<string, any>])[0];
+    expect(second.lockId).not.toBe(call.lockId);
+  });
+
+  it("auto-translate ON but no run (the bulk budget is spent): the written alt digest STILL reaches the baseline", async () => {
+    const { gateway, db } = deps();
+    await repairChangedProductAlts({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [{ imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" }],
+      policy: { ...base, autoTranslateExternalChanges: true, purgeUnreconciledSurfaces: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+      allowRetranslate: false,
+    });
+    expect(reconcileAfterPrimarySave).not.toHaveBeenCalled();
+    expect(recordOwnMediaAltBaselines).toHaveBeenCalledWith(gateway, "s", [
+      { mediaId: "gid://shopify/MediaImage/1", expected: "Eins" },
+    ]);
+  });
+
+  it("auto-translate ON, deletion OFF and the budget spent: the EARLY exit still records the digest", async () => {
+    const { gateway, db } = deps();
+    await repairChangedProductAlts({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [{ imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" }],
+      policy: { ...base, autoTranslateExternalChanges: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+      allowRetranslate: false,
+    });
+    expect(recordOwnMediaAltBaselines).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-translate OFF: no baseline is written (the next change event only records it)", async () => {
+    const { gateway, db } = deps();
+    await repairChangedProductAlts({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [{ imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" }],
+      policy: { ...base, purgeUnreconciledSurfaces: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+    });
+    expect(recordOwnMediaAltBaselines).not.toHaveBeenCalled();
   });
 
   it("a MANAGED stand-down keeps the local rows of an image with no mediaId too", async () => {
@@ -292,7 +389,13 @@ describe("repairAltsAfterWrite — the per-image paths", () => {
     expect(ids).toEqual(["t1"]);
     expect(reconcileAfterPrimarySave).toHaveBeenCalledTimes(1);
     const call = (reconcileAfterPrimarySave.mock.calls[0] as unknown as [Record<string, unknown>])[0];
-    expect(call).toMatchObject({ resourceId: "p1", foreignLocales: ["en", "fr"], lockId: "p1#altText" });
+    // M1: a private run key (not the product-wide one), per-medium keys marked
+    // and watched per entry.
+    expect(call).toMatchObject({ resourceId: "p1", foreignLocales: ["en", "fr"] });
+    expect(call.lockId).toMatch(/^p1#altText:run:/);
+    expect(call.alsoMark).toEqual(
+      expect.arrayContaining(["p1#altText:gid://shopify/MediaImage/1", "p1#altText:gid://shopify/MediaImage/2"]),
+    );
   });
 
   it("a single-image save takes a PER-MEDIUM lock — image 2 must not abort image 1's run", async () => {

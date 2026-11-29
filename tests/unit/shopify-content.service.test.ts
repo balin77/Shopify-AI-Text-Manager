@@ -406,8 +406,10 @@ describe('ShopifyContentService.updateContent() — featured-image alt invalidat
       resourceId: collectionId,
       resourceType: 'Collection',
     });
+    // M3: what the save WROTE rides along, so a read-back that lags is waited
+    // for and put on the retry list instead of translating the old text.
     expect(retranslate.calls[0].changed).toEqual([
-      { resourceId: imageId, resourceType: 'MediaImage', key: 'alt' },
+      { resourceId: imageId, resourceType: 'MediaImage', key: 'alt', expectedValue: 'Neuer Alt-Text' },
     ]);
   });
 

@@ -2144,7 +2144,18 @@ export class ShopifyContentService {
               lockId: featuredAltLockId(resourceId),
               contentKind: resourceType === 'Article' ? 'blog' : 'collection',
               resourceTitle: (updatedResource as { title?: string } | undefined)?.title,
-              changed: [{ resourceId: imageResourceId, resourceType: 'MediaImage', key: 'alt' }],
+              // What this save wrote (its echo was checked above): the repair's
+              // read-back must show it, so a read that lags the write is waited
+              // for and, past the bound, put on the retry list (M3) instead of
+              // translating the old text or finding nothing.
+              changed: [
+                {
+                  resourceId: imageResourceId,
+                  resourceType: 'MediaImage',
+                  key: 'alt',
+                  expectedValue: updates.imageAltText ?? '',
+                },
+              ],
               foreignLocales,
               policy: changePolicy!,
               mirror: featuredImageAltMirror(shop, resourceId, resourceType),

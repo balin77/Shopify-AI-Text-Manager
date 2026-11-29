@@ -399,9 +399,10 @@ export async function repairLibraryAltsAfterWrite(params: {
           translateAs: shape.translateAs,
         });
         if (outcome.taskId) taskIds.push(outcome.taskId);
-        // The sweep (and a webhook) must not prove this very change again.
-        const { recordLibraryAltBaseline } = await import("./library-alt-baseline.server");
-        await recordLibraryAltBaseline(gateway, shop, mediaId, alt);
+        // The alt digest reaches the shared baseline (media-alt-baseline.server.ts)
+        // inside `reconcileAfterPrimarySave` itself - for every MediaImage alt it
+        // read back showing what was written - so the sweep and a webhook never
+        // prove this very change again. No second writer.
       } catch (error: unknown) {
         logger.warn("[LibraryAltRepair] Library alt re-translation could not start - translations kept", {
           context: "LibraryAltRepair",

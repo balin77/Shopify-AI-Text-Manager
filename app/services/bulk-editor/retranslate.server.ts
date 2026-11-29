@@ -72,7 +72,7 @@ import type { TranslationChangePolicy } from "../translations/translation-change
 // collects.
 import type { TranslationMirror } from "../translations/stale-translation-sync.server";
 import {
-  altTextLockId,
+  altRepairLocks,
   featuredAltLockId,
   subResourceLockId,
 } from "../translations/translation-locks.shared";
@@ -107,6 +107,13 @@ export interface BulkRepairEntry {
   key: string;
   /** `false` = remove rather than re-translate (see StaleTranslation). */
   retranslatable?: boolean;
+  /**
+   * What the save WROTE for this entry, where it is known (an alt text). The
+   * repair checks its read-back against it, so a read that lags the write is
+   * waited for (and, past the bound, put on the retry list) instead of
+   * translating the OLD text or finding nothing at all (M3).
+   */
+  expectedValue?: string;
 }
 
 export interface BulkRepairGroup {
@@ -411,6 +418,8 @@ export async function flushBulkRepairs(params: {
       | {
           resourceType: string;
           lockId?: string;
+          alsoMark?: readonly string[];
+          entryLockOf?: (entryResourceId: string) => string | undefined;
           contentKind?: "product" | "collection" | "blog" | "page";
           taskResourceType?: string;
           mirror: TranslationMirror | null;
@@ -454,7 +463,13 @@ export async function flushBulkRepairs(params: {
           if (!prompt) return null;
           return {
             resourceType: "Product",
-            lockId: altTextLockId(group.ownerId),
+            // A PRIVATE run key plus the per-medium keys of the group's images
+            // (M1): a later save of another image of this product no longer
+            // aborts this run; a later save of one of ITS images still does.
+            ...altRepairLocks(
+              group.ownerId,
+              group.entries.map((entry) => entry.resourceId),
+            ),
             contentKind: "product",
             // (shop, product), never a captured cache-row id: the group's
             // images are re-resolved at write time, because this save's own
@@ -548,6 +563,8 @@ export async function flushBulkRepairs(params: {
         ...(shape.lockId ? { lockId: shape.lockId } : {}),
         // Metaobject fields are watched by the drift sweep on a primary baseline.
         ...(group.surface === "metaobject" ? { valueBaseline: true } : {}),
+        ...(shape.alsoMark ? { alsoMark: shape.alsoMark } : {}),
+        ...(shape.entryLockOf ? { entryLockOf: shape.entryLockOf } : {}),
         ...(shape.taskResourceType ? { taskResourceType: shape.taskResourceType } : {}),
         ...(shape.translateAs ? { translateAs: shape.translateAs } : {}),
       });
