@@ -1019,6 +1019,8 @@ describe("estimateCalls: the live read of the untouched SEO half", () => {
       [cell("gid://shopify/Collection/1", "field.seoTitle"), cell("gid://shopify/Collection/1", "field.seoDescription")],
       columns,
     );
-    expect(one).toBe(both + 1);
+    // The one-sided row pays the batched read; the two-sided row pays the possible
+    // second removal call of its two keys instead.
+    expect(one).toBe(both);
   });
 });

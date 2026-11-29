@@ -48,14 +48,17 @@ vi.mock("~/routes/api-ai-handlers/shared", async (importOriginal) => ({
   createAIService: () => ({ translateAltTextsBatch: batch }),
 }));
 
+const { resolveVars } = vi.hoisted(() => ({ resolveVars: vi.fn(async () => ({})) }));
 vi.mock("~/utils/alt-text-template", () => ({
   fillAltTextTemplate: (t: string) => t,
-  resolveVariableValues: async () => ({}),
+  resolveVariableValues: resolveVars,
   createTranslationCache: () => ({}),
 }));
+const { repairAltRemainingLocales } = vi.hoisted(() => ({ repairAltRemainingLocales: vi.fn(async () => ({ taskId: "rt1" })) }));
 vi.mock("~/services/translations/product-alt-repair.server", () => ({
   snapshotProductAlts: vi.fn(async () => new Map()),
   repairAltsAfterWrite: vi.fn(async () => []),
+  repairAltRemainingLocales,
 }));
 
 const MEDIA = "gid://shopify/MediaImage/9";
@@ -74,6 +77,8 @@ interface FakeOpts {
   removeEcho?: boolean;
   /** the re-read after an unechoed removal still shows the key */
   stillPresent?: boolean;
+  /** the alt Shopify holds for the medium right now (accept-and-translate verification) */
+  liveAlt?: string | null;
 }
 
 /** A fake Shopify answering the digest read and translationsRegister. */
@@ -114,6 +119,8 @@ function fakeAdmin(opts: FakeOpts = {}) {
           },
         },
       };
+    } else if (query.includes("liveMediaAlt")) {
+      body = { data: { node: opts.liveAlt === null ? null : { alt: opts.liveAlt ?? "Box" } } };
     } else if (query.includes("translations(locale")) {
       // removal re-read: which keys still carry a translation
       body = {
@@ -176,7 +183,7 @@ beforeEach(() => {
 
 // -------------------------------------------------------------------------------
 describe("alt-text.action handleTranslateAltTextToAllLocales (product path)", () => {
-  async function run(admin: ReturnType<typeof fakeAdmin>, db: any) {
+  async function run(admin: ReturnType<typeof fakeAdmin>, db: any, extra: Record<string, string> = {}) {
     const { handleTranslateAltTextToAllLocales } = await import("~/actions/content/alt-text.action");
     translateProduct.mockResolvedValue({
       de: { altText_0: "Kiste" },
@@ -186,6 +193,7 @@ describe("alt-text.action handleTranslateAltTextToAllLocales (product path)", ()
     fd.set("imageIndex", "0");
     fd.set("sourceAltText", "Box");
     fd.set("targetLocales", JSON.stringify(["de", "fr"]));
+    for (const [k, v] of Object.entries(extra)) fd.set(k, v);
     const res: any = await handleTranslateAltTextToAllLocales(
       {
         admin: admin as never,
@@ -211,6 +219,38 @@ describe("alt-text.action handleTranslateAltTextToAllLocales (product path)", ()
     expect(altWrites(db)).toEqual(["Kiste", "Boite"]);
     expect(markTranslationSaved).toHaveBeenCalledWith(MEDIA);
   });
+
+  it("M8: after accept-and-translate the languages NOT written are repaired; a plain translate-to-all repairs nothing", async () => {
+    const plain = await run(fakeAdmin({ refuse: ["fr"] }), makeDb());
+    expect(repairAltRemainingLocales).not.toHaveBeenCalled();
+    expect(plain.retranslationTaskIds).toBeUndefined();
+
+    const res = await run(fakeAdmin({ refuse: ["fr"] }), makeDb(), {
+      primaryAltChanged: "1",
+      keepLocales: JSON.stringify(["it"]),
+    });
+    expect(repairAltRemainingLocales).toHaveBeenCalledTimes(1);
+    const call = (repairAltRemainingLocales.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    // The echo-confirmed locale and the caller's own exact write are kept; the
+    // refused one (fr) is NOT, so it is repaired like any language not written.
+    expect(call).toMatchObject({ mediaId: MEDIA, alt: "Box", keepLocales: ["de", "it"] });
+    expect(res.retranslationTaskIds).toEqual(["rt1"]);
+  });
+
+  it("M8: the new primary alt is NOT stored at Shopify (failed / running save) => nothing is cleaned up", async () => {
+    const res = await run(fakeAdmin({ liveAlt: "Alter Alt" }), makeDb(), {
+      primaryAltChanged: "1",
+      primaryAltText: "Box",
+    });
+    expect(repairAltRemainingLocales).not.toHaveBeenCalled();
+    expect(res.retranslationTaskIds).toBeUndefined();
+    expect(res.success).toBe(true); // the translations themselves were written
+  }, 20000);
+
+  it("M8: an unreadable live alt cleans nothing up either", async () => {
+    await run(fakeAdmin({ liveAlt: null }), makeDb(), { primaryAltChanged: "1" });
+    expect(repairAltRemainingLocales).not.toHaveBeenCalled();
+  }, 20000);
 
   it("a refused locale is failed and not mirrored", async () => {
     const db = makeDb();
@@ -371,7 +411,7 @@ describe("api-ai alt-text handlers (product path)", () => {
   }
 
   describe("handleTranslateAltTextToAllLocales", () => {
-    async function run(admin: ReturnType<typeof fakeAdmin>, db: any) {
+    async function run(admin: ReturnType<typeof fakeAdmin>, db: any, extra: Record<string, string> = {}) {
       const { handleTranslateAltTextToAllLocales } = await import("~/routes/api-ai-handlers/alt-text.handler");
       batch.mockResolvedValue({ "0": { de: "Kiste", fr: "Boite" } });
       const res: any = await handleTranslateAltTextToAllLocales(
@@ -381,6 +421,7 @@ describe("api-ai alt-text handlers (product path)", () => {
           targetLocales: JSON.stringify(["de", "fr"]),
           primaryLocale: "en",
           productId: PID,
+          ...extra,
         }),
       );
       return res.data ?? res;
@@ -399,6 +440,28 @@ describe("api-ai alt-text handlers (product path)", () => {
       const res = await run(fakeAdmin({ refuse: ["fr"] }), db);
       expect(res.failedLocales).toEqual(["fr"]);
       expect(altWrites(db)).toEqual(["Kiste"]);
+    });
+
+    it("M8 (foreign-language flow, /api/ai): cleans up the languages not written, after Shopify shows the new primary alt", async () => {
+      const res = await run(fakeAdmin({ refuse: ["fr"], liveAlt: "Boite primaire" }), makeDb(), {
+        primaryAltChanged: "1",
+        primaryAltText: "Boite primaire",
+        keepLocales: JSON.stringify(["it"]),
+      });
+      expect(repairAltRemainingLocales).toHaveBeenCalledTimes(1);
+      const call = (repairAltRemainingLocales.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+      expect(call).toMatchObject({ alt: "Boite primaire", keepLocales: ["de", "it"] });
+      expect(res.retranslationTaskIds).toEqual(["rt1"]);
+    });
+
+    it("M8 (/api/ai): a primary alt that is not stored yet (failed save) cleans nothing up", async () => {
+      await run(fakeAdmin({ liveAlt: "Alter Alt" }), makeDb(), { primaryAltChanged: "1", primaryAltText: "Neuer Alt" });
+      expect(repairAltRemainingLocales).not.toHaveBeenCalled();
+    }, 20000);
+
+    it("no flag, no cleanup", async () => {
+      await run(fakeAdmin(), makeDb());
+      expect(repairAltRemainingLocales).not.toHaveBeenCalled();
     });
 
     it("no digest: all locales failed", async () => {
@@ -746,5 +809,61 @@ describe("registerMediaAltAndVerify / removeMediaAltAndVerify", () => {
     expect((await removeMediaAltAndVerify(fakeAdmin({ removeEcho: false, stillPresent: true }), MEDIA, "de")).confirmed).toBe(
       false,
     );
+  });
+});
+
+
+// -------------------------------------------------------------------------------
+describe("api.apply-alt-text-templates action (primary locale, L1)", () => {
+  it("an unexpected throw mid-loop still repairs the alts already CONFIRMED written", async () => {
+    const MEDIA_B = "gid://shopify/MediaImage/10";
+    const admin = {
+      graphql: vi.fn(async (query: string, options?: { variables?: Record<string, any> }) => {
+        const f = options?.variables?.files?.[0];
+        const body = query.includes("fileUpdate(")
+          ? { data: { fileUpdate: { userErrors: [], files: [{ id: f.id, alt: f.alt }] } } }
+          : { data: {} };
+        return { ok: true, status: 200, json: async () => body };
+      }),
+    };
+    const db: any = makeDb();
+    db.mediaLibraryImage = { updateMany: vi.fn(async () => ({ count: 0 })) };
+    db.task.update = vi.fn(async () => ({}));
+    vi.doMock("../../app/shopify.server", () => ({
+      authenticate: { admin: vi.fn(async () => ({ admin, session: { shop: SHOP } })) },
+    }));
+    vi.doMock("../../app/db.server", () => ({
+      db: Object.assign(db, {
+        altTextTemplate: { findMany: vi.fn(async () => [{ position: 1, template: "Kiste", locale: "en" }]) },
+      }),
+    }));
+    // First variant resolves, the second throws OUTSIDE the per-image try.
+    resolveVars.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("variable lookup failed"));
+    const { repairAltsAfterWrite } = await import("~/services/translations/product-alt-repair.server");
+    (repairAltsAfterWrite as unknown as { mockClear: () => void }).mockClear();
+    vi.resetModules();
+    const { action } = await import("../../app/routes/api.apply-alt-text-templates");
+    const { repairAltsAfterWrite: repairAfterReset } = await import("~/services/translations/product-alt-repair.server");
+    const res: any = await action({
+      request: new Request("http://x", {
+        method: "POST",
+        body: JSON.stringify({
+          productId: "p1",
+          locale: "en",
+          primaryLocale: "en",
+          scope: "all",
+          variants: [
+            { title: "A", mainImageGid: MEDIA, galleryFileGids: [], selectedOptions: [] },
+            { title: "B", mainImageGid: MEDIA_B, galleryFileGids: [], selectedOptions: [] },
+          ],
+        }),
+      }),
+    } as never);
+    const out = res.data ?? res;
+    expect(out.success).toBe(false);
+    expect(out.applied).toBe(1);
+    expect(repairAfterReset).toHaveBeenCalledTimes(1);
+    const call = (repairAfterReset as unknown as { mock: { calls: [{ written: unknown }][] } }).mock.calls[0][0];
+    expect(call.written).toEqual([{ mediaId: MEDIA, alt: "Kiste" }]);
   });
 });

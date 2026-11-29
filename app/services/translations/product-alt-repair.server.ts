@@ -420,3 +420,103 @@ export async function repairAltsAfterWrite(params: {
     return [];
   }
 }
+
+/**
+ * "Accept and translate" of a PRIMARY alt text (the editor's gallery, M8 of
+ * docs/reviews/AUTO_TRANSLATION_GAPS.md): the primary alt is saved WITHOUT
+ * `changedAltTextIndices` (a purge in that save would delete the translations
+ * the translate-to-all step writes right after it), and the translate step
+ * only reaches the languages the merchant had SELECTED. Everything else kept
+ * its translation of the OLD alt: a language whose translation failed, a
+ * language outside the selection, and the MARKET overrides of every language
+ * (nothing else re-translates one, and the translate step writes global rows).
+ *
+ * Called by the translate-to-all handler once it knows which locales it really
+ * wrote (`savedLocales` — echo-confirmed, so a locale it only ATTEMPTED is
+ * still in the remaining set). It follows the merchant's policy through the
+ * one repair above, and never touches a locale in `savedLocales` globally:
+ *  - the MARKET layer of the saved locales goes when the global row beside it
+ *    was re-translated (auto-translate on, or the stored "delete" answer);
+ *  - every other foreign locale goes through `repairChangedProductAlts`: it is
+ *    re-translated (auto-translate on) or removed echo-verified (stored delete
+ *    answer for unreconciled surfaces), or left alone ("don't delete").
+ *
+ * Never throws: the primary write and the translations already succeeded.
+ */
+export async function repairAltRemainingLocales(params: {
+  gateway: ShopifyApiGateway;
+  db: PrismaClient;
+  shop: string;
+  productId: string;
+  productTitle: string;
+  imageId: string;
+  mediaId: string;
+  /** The new primary alt text. */
+  alt: string;
+  /** Locales whose new translation THIS request wrote and Shopify echoed. */
+  keepLocales: readonly string[];
+}): Promise<{ taskId?: string }> {
+  const { gateway, db, shop, productId, mediaId } = params;
+  try {
+    const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
+    const policy = await loadTranslationChangePolicy(shop, db);
+    if (!policy.autoTranslateExternalChanges && !policy.purgeUnreconciledSurfaces) return {};
+
+    const [{ fetchShopLocales }, { translationForeignLocales }] = await Promise.all([
+      import("../sync-utils"),
+      import("./stale-translations.shared"),
+    ]);
+    const locales = await fetchShopLocales(gateway.graphql.bind(gateway));
+    const foreignLocales = translationForeignLocales(locales);
+    const primaryLocale = locales.find((l) => l.primary)?.locale ?? "";
+    // An empty list is a FAILED lookup, not "no languages" (getCachedShopLocales
+    // rule): nothing is decided from it.
+    if (foreignLocales.length === 0) return {};
+
+    const keep = new Set(params.keepLocales);
+    const kept = foreignLocales.filter((l) => keep.has(l));
+    const remaining = foreignLocales.filter((l) => !keep.has(l));
+
+    // The product sync's shield, as every alt repair marks it.
+    markTranslationSaved(altTextSyncShieldId(productId));
+
+    if (kept.length > 0) {
+      try {
+        const { purgeMarketOverrides } = await import("./market-layer-purge.server");
+        const { productImageAltMirror } = await import("./stale-translation-sync.server");
+        await purgeMarketOverrides({
+          gateway,
+          mirror: productImageAltMirror(shop, productId),
+          refs: [{ resourceId: mediaId, resourceType: "MediaImage" }],
+          locales: kept,
+          keys: ["alt"],
+          context: "altText",
+        });
+      } catch {
+        // Logged inside; never fails a write that already succeeded.
+      }
+    }
+
+    if (remaining.length === 0) return {};
+    return await repairChangedProductAlts({
+      gateway,
+      db,
+      shop,
+      productId,
+      productTitle: params.productTitle,
+      changes: [{ imageId: params.imageId, mediaId, alt: params.alt }],
+      policy,
+      foreignLocales: remaining,
+      primaryLocale,
+      lockId: mediaAltLockId(productId, mediaId),
+    });
+  } catch (error: unknown) {
+    logger.warn("[AltRepair] Remaining-locale alt repair skipped", {
+      context: "AltRepair",
+      shop,
+      productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return {};
+  }
+}

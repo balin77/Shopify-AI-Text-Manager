@@ -701,12 +701,16 @@ export class ShopifyContentService {
    * silently no-op and a DB that disagrees with Shopify is worse than a stale
    * row. Best-effort: never throws, because the primary save already happened.
    */
-  private async invalidateFeaturedImageAltTranslations(params: {
+  // Public (was private) for the editor's "accept and translate", which cleans
+  // up what its translate step did not write; `globalLocales` narrows the
+  // GLOBAL removal while the market purge still covers every `foreignLocales`.
+  async invalidateFeaturedImageAltTranslations(params: {
     resourceId: string;
     resourceType: 'Collection' | 'Article';
     shop: string;
     db: PrismaClient;
     foreignLocales: readonly string[];
+    globalLocales?: readonly string[];
   }): Promise<void> {
     const { resourceId, resourceType, shop, db, foreignLocales } = params;
     if (foreignLocales.length === 0) return;
@@ -756,14 +760,16 @@ export class ShopifyContentService {
         });
       }
 
+      const globalLocales = params.globalLocales ? [...params.globalLocales] : locales;
+      if (globalLocales.length === 0) return;
       const { confirmedPairs } = await removeAndVerifyAcrossLocales(
         gateway,
         imageResourceId,
         ['alt'],
-        locales,
+        globalLocales,
         "",
       );
-      const confirmed = locales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
+      const confirmed = globalLocales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
       if (confirmed.length === 0) return;
 
       await db.contentTranslation.deleteMany({

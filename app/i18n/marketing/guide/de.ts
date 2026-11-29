@@ -410,7 +410,7 @@ export const guideDe: GuideCopy = {
         },
         {
           heading: "Ihre zwei Optionen",
-          paragraphs: ["Unter Einstellungen → KI-Anweisungen → Übersetzungen:"],
+          paragraphs: ["Das Löschen betrifft alle Sprachen Ihres Shops (auch noch unveröffentlichte) und gilt ebenso in der Massenbearbeitung — auch für Übersetzungen, die Sie direkt in Shopify oder mit einer anderen App angelegt haben. Bei einem Alt-Text, den Sie mit „Übernehmen & übersetzen“ übernehmen, werden Sprachen, die nicht neu übersetzt wurden, und Markt-Überschreibungen nach derselben Einstellung bereinigt.", "Unter Einstellungen → KI-Anweisungen → Übersetzungen:"],
           list: [
             "Übersetzungen löschen bei Änderung (Standard: an) — die veraltete Übersetzung wird entfernt. Der Shop zeigt in dieser Sprache dann den Originaltext, bis Sie neu übersetzen.",
             "Automatisch neu übersetzen (Max-Plan) — die KI übersetzt den neuen Text in alle veröffentlichten Sprachen, auch in solche, die dieses Feld bisher gar nicht hatten. Diese Option ersetzt das Löschen.",

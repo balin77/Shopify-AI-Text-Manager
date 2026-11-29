@@ -237,6 +237,43 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       )
     : new Map();
   const primaryWritten = new Map<string, string>();
+  // The repairs hang on the alts CONFIRMED written (`primaryWritten`), so they
+  // run exactly once and ALSO after an unexpected throw in the loop below: the
+  // alts already written would otherwise keep stale translations (L1 of
+  // docs/reviews/AUTO_TRANSLATION_GAPS.md). Neither repair ever throws.
+  let repairsDone: { retranslationTaskIds: string[]; libraryAltsPurged: string[] } | null = null;
+  const runRepairs = async (): Promise<{ retranslationTaskIds: string[]; libraryAltsPurged: string[] }> => {
+    if (repairsDone) return repairsDone;
+    const written = [...primaryWritten].map(([mediaId, alt]) => ({ mediaId, alt }));
+    let retranslationTaskIds: string[] = [];
+    let libraryAltsPurged: string[] = [];
+    if (written.length > 0) {
+      try {
+        retranslationTaskIds = await repairAltsAfterWrite({
+          gateway: new ShopifyApiGateway(admin as never, session.shop),
+          db,
+          shop: session.shop,
+          snapshot: altSnapshot,
+          written,
+        });
+      } catch {
+        // repairAltsAfterWrite logs; never fails the apply.
+      }
+      try {
+        libraryAltsPurged = await purgeLibraryAltTranslationsAfterWrite({
+          gateway: new ShopifyApiGateway(admin as never, session.shop),
+          db,
+          shop: session.shop,
+          snapshot: libraryAltSnapshot,
+          written,
+        });
+      } catch {
+        // as above
+      }
+    }
+    repairsDone = { retranslationTaskIds, libraryAltsPurged };
+    return repairsDone;
+  };
 
   try {
   for (const variant of variants) {
@@ -364,26 +401,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   // One repair per product for the alts this apply changed; never fails it.
-  const retranslationTaskIds =
-    primaryWritten.size > 0
-      ? await repairAltsAfterWrite({
-          gateway: new ShopifyApiGateway(admin as never, session.shop),
-          db,
-          shop: session.shop,
-          snapshot: altSnapshot,
-          written: [...primaryWritten].map(([mediaId, alt]) => ({ mediaId, alt })),
-        })
-      : [];
-  const libraryAltsPurged =
-    primaryWritten.size > 0
-      ? await purgeLibraryAltTranslationsAfterWrite({
-          gateway: new ShopifyApiGateway(admin as never, session.shop),
-          db,
-          shop: session.shop,
-          snapshot: libraryAltSnapshot,
-          written: [...primaryWritten].map(([mediaId, alt]) => ({ mediaId, alt })),
-        })
-      : [];
+  const { retranslationTaskIds, libraryAltsPurged } = await runRepairs();
 
   // Finalize the running task with the real outcome. status: "failed" when
   // nothing was applied, "completed" otherwise — the navigation logic
@@ -424,6 +442,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // etc.) reached here. Close out the task as failed so the navigation badge
     // stops showing it as perpetually running, then surface the error.
     const msg = fatal instanceof Error ? fatal.message : String(fatal);
+    // What was already written still needs its translations repaired.
+    const partial = await runRepairs();
     if (taskId) {
       try {
         await db.task.update({
@@ -442,7 +462,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
     }
     return json(
-      { success: false, applied, attempted, error: msg },
+      {
+        success: false,
+        applied,
+        attempted,
+        error: msg,
+        ...(partial.retranslationTaskIds.length > 0 ? { retranslationTaskIds: partial.retranslationTaskIds } : {}),
+        ...(partial.libraryAltsPurged.length > 0 ? { libraryAltsPurged: partial.libraryAltsPurged } : {}),
+      },
       { status: 500 }
     );
   }

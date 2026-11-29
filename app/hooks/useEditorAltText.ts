@@ -1162,6 +1162,16 @@ export function useEditorAltText(props: UseEditorAltTextProps): UseEditorAltText
                 sourceAltText: suggestion,
                 targetLocales: JSON.stringify(targetOthers),
                 primaryLocale: L,
+                // The primary alt was just rewritten (step 2): the server
+                // cleans up every language and market override this request
+                // does not write, and leaves `L` (saved exactly in step 1) alone.
+                ...(primaryTranslated && primaryTranslated !== (item.images?.[imageIndex]?.altText ?? "").trim()
+                  ? {
+                      primaryAltChanged: "1",
+                      primaryAltText: primaryTranslated,
+                      keepLocales: JSON.stringify([L]),
+                    }
+                  : {}),
               },
               `altText_${imageIndex}`,
               () => {
@@ -1190,6 +1200,9 @@ export function useEditorAltText(props: UseEditorAltTextProps): UseEditorAltText
     // state gets cleared during revalidation cycles.
     // The in-memory item takes the new primary alt only once its own save
     // went out (below) -- a refused save must leave the item untouched.
+    // Read BEFORE the mirror below moves it: whether this really CHANGES the
+    // primary alt decides if the server cleans up the other languages.
+    const primaryAltBefore = (item.images?.[imageIndex]?.altText ?? "").trim();
     const mirrorPrimaryAlt = () => {
       if (item.images?.[imageIndex]) item.images[imageIndex].altText = suggestion;
     };
@@ -1240,7 +1253,10 @@ export function useEditorAltText(props: UseEditorAltTextProps): UseEditorAltText
       imageIndex: String(imageIndex),
       ...mediaIdField(item.images?.[imageIndex]),
       sourceAltText: suggestion,
-      targetLocales: JSON.stringify(targetLocales)
+      targetLocales: JSON.stringify(targetLocales),
+      // Step 1 changed the PRIMARY alt: the server cleans up the languages and
+      // market overrides this request does not write (M8).
+      ...(primaryAltBefore !== suggestion.trim() ? { primaryAltChanged: "1" } : {}),
     }, { method: "POST" });
   };
 
