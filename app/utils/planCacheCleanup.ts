@@ -292,6 +292,12 @@ async function deleteArticles(shop: string): Promise<{ articles: number; transla
       },
     });
 
+    // FK-less rows of the same resources: the stale-translation baseline and
+    // the retry list, the parent's and its featured alt's (`<id>#featuredAlt`).
+    const withAltA = [...articleIds, ...articleIds.map((id) => `${id}#featuredAlt`)];
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: withAltA } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: withAltA } } });
+
     // Delete articles
     const articleResult = await tx.article.deleteMany({
       where: { shop },
@@ -443,6 +449,12 @@ async function deleteCollectionsOverLimit(shop: string, maxCollections: number):
       },
     });
 
+    // FK-less rows of the same resources: the stale-translation baseline and
+    // the retry list, the parent's and its featured alt's (`<id>#featuredAlt`).
+    const withAltC = [...collectionIds, ...collectionIds.map((id) => `${id}#featuredAlt`)];
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: withAltC } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: withAltC } } });
+
     const collectionResult = await tx.collection.deleteMany({
       where: {
         shop,
@@ -487,6 +499,12 @@ async function deleteArticlesOverLimit(shop: string, maxArticles: number): Promi
         resourceId: { in: articleIds },
       },
     });
+
+    // FK-less rows of the same resources: the stale-translation baseline and
+    // the retry list, the parent's and its featured alt's (`<id>#featuredAlt`).
+    const withAltB = [...articleIds, ...articleIds.map((id) => `${id}#featuredAlt`)];
+    await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: withAltB } } });
+    await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: withAltB } } });
 
     const articleResult = await tx.article.deleteMany({
       where: {

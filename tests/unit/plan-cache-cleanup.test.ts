@@ -32,6 +32,8 @@ const { db } = vi.hoisted(() => {
     themeContent: { deleteMany: deleteMany() },
     themeTranslation: { findMany: findMany(), deleteMany: deleteMany() },
     contentTranslation: { deleteMany: deleteMany() },
+    primaryDigestBaseline: { deleteMany: deleteMany() },
+    autoTranslateRetry: { deleteMany: deleteMany() },
     menu: { deleteMany: deleteMany() },
     metaobject: { deleteMany: deleteMany() },
     metaobjectTranslation: { deleteMany: deleteMany() },
@@ -117,5 +119,15 @@ describe('cleanupCacheForPlan — R2 menus/metaobjects pruning', () => {
     expect(db.metaobject.deleteMany).toHaveBeenCalledWith({ where: { shop } });
     expect(stats.deletedMenus).toBe(2);
     expect(stats.deletedMetaobjects).toBe(3);
+  });
+
+  it('removes the stale-translation baseline and retry rows (and the featured-alt ones) of deleted articles', async () => {
+    db.article.findMany.mockResolvedValue([{ id: 'gid://shopify/Article/1' }]);
+    await cleanupCacheForPlan(shop, 'free');
+    db.article.findMany.mockResolvedValue([]);
+
+    const want = { shop, resourceId: { in: ['gid://shopify/Article/1', 'gid://shopify/Article/1#featuredAlt'] } };
+    expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalledWith({ where: want });
+    expect(db.autoTranslateRetry.deleteMany).toHaveBeenCalledWith({ where: want });
   });
 });

@@ -1236,10 +1236,11 @@ async function persistPrimaryDigestBaseline(
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
-    if (baseline.rollback) {
-      // Taking back OUR claim: only if the row still holds exactly what that
-      // claim wrote. Anyone who advanced it since (another event, a save) has
-      // a newer truth that an unconditional write would overwrite.
+    if (baseline.rollback || baseline.claimed) {
+      // Taking back OUR claim (or putting held keys back after it): only if
+      // the row still holds exactly what that claim wrote. Anyone who advanced
+      // it since (another event, a save) has a newer truth that an
+      // unconditional write would overwrite.
       const { count } = await db.primaryDigestBaseline.updateMany({
         where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
         data: { digests: target },
@@ -1299,6 +1300,7 @@ async function claimPrimaryBaseline(
       return false;
     }
     baseline.stored = claimed;
+    baseline.claimed = true;
     return true;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not claim the primary baseline — not filling", {
@@ -1645,7 +1647,10 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // text edited months ago). Skipped where the decision said so (the
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
-  if (baseline.original !== null && !baseline.skipWrite) {
+  // A claim WE won is settled even when a later step stood down (`skipWrite`):
+  // the claim advanced the row, and only our own conditional write can take it
+  // back (or put held keys back) without overwriting somebody else's.
+  if (baseline.original !== null && (!baseline.skipWrite || (baseline.claimed && baseline.rollback))) {
     await persistPrimaryDigestBaseline(
       params.shop,
       baseline.id,
@@ -1671,6 +1676,8 @@ interface BaselineState {
   /** The run stood down on a managed refusal: whatever a claim advanced is
    *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
   rollback?: boolean;
+  /** This run WON a compare-and-swap claim on the row (`stored` is what it wrote). */
+  claimed?: boolean;
   db: typeof import("../../db.server").db | null;
   /** The `PrimaryDigestBaseline` row id: the resource itself, or the featured
    *  alt's own row. */
@@ -1872,7 +1879,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // their attempt count left alone, and the stand-down is reported once per
     // day. The first entrance's work still reaches the repair, whose own gate
     // stands it down the same way.
-    if (stale.some((entry) => entry.baselineFill)) {
+    if (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0)) {
       const refusal = await managedRepairRefusal(shop, resourceId);
       if (refusal) {
         baseline.skipWrite = true;
@@ -1885,7 +1892,10 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         );
         stale = stale.filter((entry) => !entry.baselineFill);
         await recordManagedStandDown(params, refusal);
-        if (stale.length === 0) {
+        // A featured alt has ONE baseline key for fills and refreshes alike:
+        // no claim may follow (it would advance `alt` past the refresh that
+        // this stand-down leaves undone), so the whole run stands down here.
+        if (stale.length === 0 || surface) {
           return { removed: 0, retranslating: 0, startFailed: true, managedStandDown: refusal };
         }
       }
@@ -1910,7 +1920,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // row is the only evidence it has, and two overlapping webhooks of one
     // admin save would otherwise both refresh/fill the same locales. The loser
     // drops everything (the winner's run is translating the same keys).
-    if (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0)) {
+    // Never after a brake already refused something (`skipWrite`): the row is
+    // deliberately left untouched then, and a claim would advance it.
+    if (!baseline.skipWrite && (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0))) {
       const won = await claimPrimaryBaseline(shop, resourceId, primaryContent, baseline);
       if (!won) {
         stale = surface ? [] : stale.filter((entry) => !entry.baselineFill);

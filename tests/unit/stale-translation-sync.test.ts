@@ -2945,10 +2945,10 @@ describe("the PRIMARY digest baseline — a resource nobody has translated yet",
     expect(ai.translate).not.toHaveBeenCalled();
     // Held, not swallowed: the claim had advanced the row, so the final write
     // puts both keys back to OLD — the next change event can still prove it.
-    expect((db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0].update.digests).toEqual({
-      title: OLD,
-      body_html: OLD,
-    });
+    const putBack = (db.primaryDigestBaseline.updateMany.mock.calls[1] as any[])[0];
+    expect(putBack.where.digests).toEqual({ equals: { title: NEW, body_html: NEW } });
+    expect(putBack.data.digests).toEqual({ title: OLD, body_html: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
     // Visible: one Task row per shop and day, carrying a renderable code that
     // counts RESOURCES.
     expect(db.task.upsert).toHaveBeenCalledTimes(1);
@@ -3080,8 +3080,12 @@ describe("the PRIMARY digest baseline — a resource nobody has translated yet",
     expect(result.retranslating).toBe(1);
     expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`)).toEqual(["de:title"]);
     // body_html's baseline is held back; title's advances.
-    const written = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0].update.digests;
-    expect(written).toEqual({ title: NEW, body_html: OLD });
+    // Put back by a compare-and-swap on what OUR claim wrote — never an
+    // unconditional upsert that could overwrite another event's newer claim.
+    const putBack = (db.primaryDigestBaseline.updateMany.mock.calls[1] as any[])[0];
+    expect(putBack.where.digests).toEqual({ equals: { title: NEW, body_html: NEW } });
+    expect(putBack.data.digests).toEqual({ title: NEW, body_html: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
     // …and it WAS the brake that refused, not the existence check.
     expect(db.autoTranslateFillBudget.updateMany).toHaveBeenCalled();
   });
@@ -3936,6 +3940,62 @@ describe("featured-image alt of a collection / article reconciled from outside (
     await run({}, parent);
     await awaitDetachedRetranslations();
     expect(JSON.stringify(db.$queryRaw.mock.calls)).toContain(`${parent}#featuredAlt`);
+  });
+
+  it("a managed refusal known up front stands the WHOLE alt run down — no claim, no baseline write", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    gate.refusal = "budgetExceeded";
+    const parent = `gid://shopify/Collection/${++nextProductId}8`;
+
+    const result = await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      parent,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBe("budgetExceeded");
+    expect(shopify.registerCalls).toEqual([]);
+    expect(shopify.removeCalls).toEqual([]);
+    // The refresh stays provable: the row was never claimed nor advanced.
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("a refusal that only the repair's own gate raises takes the WON claim back (compare-and-swap)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    gate.refusal = "budgetExceeded";
+    gate.pass = 1; // the pre-check passes, the repair's gate refuses
+    const parent = `gid://shopify/Collection/${++nextProductId}9`;
+
+    const result = await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      parent,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBe("budgetExceeded");
+    expect(shopify.removeCalls).toEqual([]);
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls[0][0].data.digests).toEqual({ alt: NEW });
+    expect(calls[1][0].where.digests).toEqual({ equals: { alt: NEW } });
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("the daily limit refusing the fill never advances the alt's row past it (no claim after a refusal)", async () => {
+    policy.autoTranslateDailyLimit = 1;
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 1 });
+    await run({}, `gid://shopify/Collection/${++nextProductId}10`);
+    await awaitDetachedRetranslations();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 
   it("without a primary locale nothing is translated and nothing is written", async () => {
