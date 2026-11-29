@@ -82,6 +82,7 @@ import {
   mediaAltLockId,
 } from "./translation-locks.shared";
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import { libraryAltRepairShape } from "./library-alt-repair.server";
 import { enqueueTranslationRetry } from "./translation-retry.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
 
@@ -305,11 +306,14 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     }
   }
 
+  // A library file's target is the library repair's shape (one definition,
+  // including the prompt context), not a second copy of it.
+  const libShape = lib ? libraryAltRepairShape(mirror, params.primaryLocale) : null;
   const repairTarget = (mediaIds: readonly string[]) => ({
     client: params.client,
     shop,
     resourceId: productId,
-    resourceType: lib ? "MediaImage" : "Product",
+    resourceType: libShape ? libShape.resourceType : "Product",
     contentKind: "product" as const,
     resourceTitle: params.productTitle || productId,
     // A PRIVATE run key plus each image's own key (M1): a later save of ANOTHER
@@ -320,7 +324,9 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       ? { lockId: productId, alsoMark: [] as string[], entryLockOf: undefined }
       : altRepairLocks(productId, mediaIds)),
     mirror,
-    translateAs: { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
+    translateAs: libShape
+      ? libShape.translateAs
+      : { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
     recheckBeforeWrite: true,
     // This entrance sees a digest move, not the merchant's intent: it never
     // deletes - not for an AI failure, not for a re-check that cannot answer.

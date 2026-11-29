@@ -288,7 +288,7 @@ describe("baseline-only (a shop the sweep was not looking at)", () => {
     const many = Array.from({ length: MEDIA_SWEEP_MAX_PAGES + 1 }, (_, i) => [{ id: mid(1000 + i), digest: `d${i}` }]);
     await sweep(makeGateway(many).gateway, { reconcile: reconcileSpy(), baselineOnly: true });
     const stored = (db.primaryDigestBaseline.upsert.mock.calls.at(-1) as any[])[0];
-    expect(stored.create.digests).toEqual({ cursor: `c${MEDIA_SWEEP_MAX_PAGES - 1}`, baselineOnly: true });
+    expect(stored.create.digests).toEqual({ cursor: `c${MEDIA_SWEEP_MAX_PAGES - 1}`, baselineOnly: true, failures: 0 });
 
     // Night 2: the caller no longer says baselineOnly, but the walk is not done.
     db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: stored.create.digests });
@@ -313,7 +313,7 @@ describe("the cursor", () => {
     const stored = (db.primaryDigestBaseline.upsert.mock.calls.at(-1) as any[])[0];
     expect(stored.where).toEqual({ shop_resourceId: { shop: SHOP, resourceId: "sweep-cursor:MEDIA_IMAGE" } });
     expect(stored.create.resourceType).toBe("SweepCursor");
-    expect(stored.create.digests).toEqual({ cursor: `c${MEDIA_SWEEP_MAX_PAGES - 1}`, baselineOnly: false });
+    expect(stored.create.digests).toEqual({ cursor: `c${MEDIA_SWEEP_MAX_PAGES - 1}`, baselineOnly: false, failures: 0 });
     // A continuing cycle is by design, not an incomplete sweep.
     expect(result.truncatedTypes).toEqual([]);
 
@@ -334,14 +334,55 @@ describe("the cursor", () => {
     expect(gw.calls.filter((c) => c.kind === "page")[0].after).toBeNull();
   });
 
-  it("a cursor Shopify refuses is cleared and reported; tomorrow starts over", async () => {
-    db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: { cursor: "stale", baselineOnly: false } });
-    const gateway = {
-      graphql: vi.fn(async () => ({ json: async () => ({ errors: [{ message: "Invalid cursor" }] }) })),
-    } as never;
-    const result = await sweep(gateway, { reconcile: reconcileSpy() });
+  const failingGateway = () =>
+    ({ graphql: vi.fn(async () => ({ json: async () => ({ errors: [{ message: "Invalid cursor" }] }) })) }) as never;
+  const upserts = () => (db.primaryDigestBaseline.upsert.mock.calls as any[][]).map((c) => c[0].create.digests);
+
+  it("a failed page read ends the night and LEAVES the row: the mode and the cursor survive, the failure is counted", async () => {
+    db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: { cursor: "c5", baselineOnly: true, failures: 0 } });
+    const result = await sweep(failingGateway(), { reconcile: reconcileSpy() });
     expect(result.failedTypes).toEqual(["MEDIA_IMAGE"]);
+    expect(db.primaryDigestBaseline.deleteMany).not.toHaveBeenCalled();
+    expect(upserts()).toEqual([{ cursor: "c5", baselineOnly: true, failures: 1 }]);
+  });
+
+  it("a cursor that fails three nights in a row restarts the walk IN THE SAME MODE (never a normal pass)", async () => {
+    db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: { cursor: "c5", baselineOnly: true, failures: 2 } });
+    await sweep(failingGateway(), { reconcile: reconcileSpy() });
+    expect(upserts()).toEqual([{ cursor: null, baselineOnly: true, failures: 0 }]);
+    expect(db.primaryDigestBaseline.deleteMany).not.toHaveBeenCalled();
+    // ... and a normal-mode walk simply restarts (no row left)
+    db.primaryDigestBaseline.upsert.mockClear();
+    db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: { cursor: "c5", baselineOnly: false, failures: 2 } });
+    await sweep(failingGateway(), { reconcile: reconcileSpy() });
     expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalled();
+  });
+
+  it("an UNREADABLE row means a record-only night: nothing is translated against possibly stale digests", async () => {
+    db.primaryDigestBaseline.findFirst.mockRejectedValue(new Error("db"));
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(mid(1), "old")]);
+    db.productImage.findMany.mockResolvedValue([{ mediaId: mid(1), productId: pid(1), product: { title: "P" } }]);
+    const reconcile = reconcileSpy();
+    await sweep(makeGateway([[{ id: mid(1), digest: "new" }]]).gateway, { reconcile });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect((db.primaryDigestBaseline.updateMany.mock.calls as any[][])[0][0].data).toEqual({ digests: { alt: "new" } });
+  });
+
+  it("a baseline-only night whose MARKER cannot be stored aborts before any baseline is touched", async () => {
+    db.primaryDigestBaseline.upsert.mockRejectedValueOnce(new Error("db"));
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(mid(1), "old")]);
+    const result = await sweep(makeGateway([[{ id: mid(1), digest: "new" }]]).gateway, {
+      reconcile: reconcileSpy(),
+      baselineOnly: true,
+    });
+    expect(result.failedTypes).toEqual(["MEDIA_IMAGE"]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
+  });
+
+  it("a new baseline-only epoch is marked FIRST", async () => {
+    await sweep(makeGateway([[{ id: mid(1), digest: "d" }]]).gateway, { reconcile: reconcileSpy(), baselineOnly: true });
+    expect(upserts()[0]).toEqual({ cursor: null, baselineOnly: true, failures: 0 });
   });
 
   it("a page's answer without a connection is no answer, never an empty shop", async () => {
@@ -482,6 +523,65 @@ describe("the nightly cap follows the merchant's daily limit", () => {
     expect(reconcile).toHaveBeenCalledTimes(6);
     const read = new Set(gw.calls.filter((c) => c.kind === "byIds").flatMap((c) => c.ids!));
     expect(read.size).toBe(6);
+  });
+
+  function twoPages(perPage: number) {
+    const ids = Array.from({ length: perPage * 2 }, (_, i) => i + 1);
+    db.primaryDigestBaseline.findMany.mockResolvedValue(ids.map((i) => baseline(mid(i), "o")));
+    db.productImage.findMany.mockResolvedValue(
+      ids.map((i) => ({ mediaId: mid(i), productId: pid(i), product: { title: `P${i}` } })),
+    );
+    return makeGateway([
+      ids.slice(0, perPage).map((i) => ({ id: mid(i), digest: "n" })),
+      ids.slice(perPage).map((i) => ({ id: mid(i), digest: "n" })),
+    ]);
+  }
+
+  it("moved images the cap left over PIN the cursor to the first page that still holds one", async () => {
+    const reconcile = reconcileSpy();
+    // 30 + 30 units, cap 40: page 1 keeps 20 leftovers -> tomorrow starts at page 1 (cursor "c0")
+    await sweep(twoPages(30).gateway, { reconcile });
+    expect(reconcile).toHaveBeenCalledTimes(MEDIA_HANDOVERS_UNLIMITED);
+    const digests = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).at(-1)![0].create.digests;
+    expect(digests).toEqual({ cursor: "c0", baselineOnly: false, failures: 0 });
+    expect(db.primaryDigestBaseline.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("a leftover on the FIRST page pins to the beginning (row cleared); with no leftover the walk's end clears it too", async () => {
+    await sweep(manyProducts(60).gateway, { reconcile: reconcileSpy() });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalled();
+    db.primaryDigestBaseline.deleteMany.mockClear();
+    await sweep(manyProducts(5).gateway, { reconcile: reconcileSpy() });
+    expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalled();
+  });
+
+  it("nothing pins when no handover is possible (limit spent, stand-down) or the unit was given up - no stall, no loop", async () => {
+    policy.autoTranslateDailyLimit = 10;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 10 });
+    await sweep(twoPages(30).gateway, { reconcile: reconcileSpy() });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    policy.autoTranslateDailyLimit = null;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue(null);
+    await sweep(twoPages(30).gateway, { reconcile: reconcileSpy(), standDown: true });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("the pin makes progress: the next night resumes at the pinned page and finishes the rest", async () => {
+    const reconcile = reconcileSpy();
+    await sweep(twoPages(30).gateway, { reconcile });
+    const pinned = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).at(-1)![0].create.digests;
+    db.primaryDigestBaseline.findFirst.mockResolvedValue({ digests: pinned });
+    reconcile.mockClear();
+    const night2 = twoPages(30);
+    // the 40 handed units advanced their baselines
+    db.primaryDigestBaseline.findMany.mockResolvedValue(
+      Array.from({ length: 60 }, (_, i) => baseline(mid(i + 1), i < 40 ? "n" : "o")),
+    );
+    await sweep(night2.gateway, { reconcile });
+    expect(night2.calls.filter((c) => c.kind === "page")[0].after).toBe("c0");
+    expect(reconcile).toHaveBeenCalledTimes(20);
+    expect(db.primaryDigestBaseline.deleteMany).toHaveBeenCalled();
   });
 
   it("a SPENT limit hands nothing over and reads no language", async () => {

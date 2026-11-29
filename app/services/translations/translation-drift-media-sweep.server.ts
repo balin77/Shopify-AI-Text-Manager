@@ -70,11 +70,20 @@
  * CURSOR. A night walks at most `MEDIA_SWEEP_MAX_PAGES` pages (5000 images).
  * Where the shop has more, the end cursor is kept in a `PrimaryDigestBaseline`
  * row of its own (`resourceType "SweepCursor"`; no schema change, GDPR deletes
- * it with the shop's rows) and the next night continues there. A cursor that is
- * lost, expired or refused by Shopify only ever means "from the beginning" -
- * nothing is marked as done by the cursor itself: what has been compared is
- * recorded in the baselines. Reaching the end clears it, so the next night
- * starts a new cycle.
+ * it with the shop's rows) and the next night continues there. What has been
+ * compared is recorded in the baselines, never by the cursor itself, with two
+ * consequences. (1) Moved images the nightly cap left over sit on pages the
+ * walk has passed, so the cursor is PINNED to the start of the first page that
+ * still holds one (only cap leftovers pin; a unit given up, held, refused or
+ * unplaceable never does, and every night hands over at least `cap` units, so
+ * the pin cannot loop). (2) The MODE is part of the row: a baseline-only epoch
+ * is marked before its first baseline is touched and lives until a pass reaches
+ * the end, so a failed page read, a refused cursor or an unreadable row can
+ * never turn the next night into a normal pass against months-old digests - a
+ * failed read ends the night and leaves the row alone, a cursor that fails
+ * `MAX_CURSOR_FAILURES` nights in a row restarts the walk IN THE SAME MODE, and
+ * an unreadable row means a record-only night. Reaching the end (with no pin)
+ * clears the row, so the next night starts a new cycle.
  *
  * The MARKET layer is deliberately not read (like the content sweep): the
  * override purge is an allowlist of overrides Shopify reports `outdated`, and
@@ -100,7 +109,11 @@ import {
   seedMediaAltBaselines,
 } from "./media-alt-baseline.server";
 import { isLibraryUsageKind } from "./library-alt-repair.server";
-import { MAX_SAME_SIGNATURE_HANDOVERS, isValueSurfaceDisabled, type ValueScanResult } from "./translation-drift-value-surfaces.server";
+import {
+  MAX_SAME_SIGNATURE_HANDOVERS,
+  isValueSurfaceDisabled,
+  type ValueScanResult,
+} from "./translation-drift-value-surfaces.server";
 
 const MEDIA_TYPE = "MEDIA_IMAGE";
 
@@ -117,7 +130,9 @@ const CURSOR_ROW_ID = "sweep-cursor:MEDIA_IMAGE";
 const CURSOR_ROW_TYPE = "SweepCursor";
 
 /** The static cost estimate of one MEDIA_IMAGE page, for the test that pins the ceiling. */
-export function mediaSweepPageCost(pageSize: number = MEDIA_SWEEP_PAGE_SIZE): number {
+export function mediaSweepPageCost(
+  pageSize: number = MEDIA_SWEEP_PAGE_SIZE,
+): number {
   return 2 + pageSize * 3;
 }
 
@@ -129,7 +144,11 @@ export function mediaHandoverCap(limit: number | null, used: number): number {
 
 interface MediaNode {
   resourceId: string;
-  translatableContent: Array<{ key: string; value: string | null; digest: string | null }> | null;
+  translatableContent: Array<{
+    key: string;
+    value: string | null;
+    digest: string | null;
+  }> | null;
 }
 
 interface MovedImage {
@@ -138,6 +157,8 @@ interface MovedImage {
   digest: string;
   /** The digest the baseline held (what a conditional advance expects). */
   previous: string;
+  /** Index of the page of tonight's walk this image was read on (see the cursor pin). */
+  pageIndex?: number;
 }
 
 interface Unit {
@@ -179,10 +200,16 @@ function utcDay(): string {
 }
 
 interface CursorState {
+  /** Where the next night continues; `null` = from the beginning. */
   cursor: string | null;
   /** The pass in progress records baselines only (see the header). */
   baselineOnly: boolean;
+  /** Nights in a row the page read at this cursor failed. */
+  failures: number;
 }
+
+/** Failed nights at one cursor before the walk restarts from the beginning (the cursor may be refused for good). */
+const MAX_CURSOR_FAILURES = 3;
 
 export async function scanMediaImages(params: {
   gateway: ShopifyApiGateway;
@@ -211,44 +238,78 @@ export async function scanMediaImages(params: {
   try {
     await run();
   } catch (error: unknown) {
-    if (!result.failedTypes.includes(MEDIA_TYPE)) result.failedTypes.push(MEDIA_TYPE);
-    logger.warn("[DriftScan] MEDIA_IMAGE sweep failed - the images stay unchecked tonight", {
-      context: "DriftScan",
-      shop,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    if (!result.failedTypes.includes(MEDIA_TYPE))
+      result.failedTypes.push(MEDIA_TYPE);
+    logger.warn(
+      "[DriftScan] MEDIA_IMAGE sweep failed - the images stay unchecked tonight",
+      {
+        context: "DriftScan",
+        shop,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
   }
   return result;
 
   async function run(): Promise<void> {
     const { db } = await import("../../db.server");
     const reconcile =
-      params.reconcile ?? (await import("./external-alt-sync.server")).reconcileExternalAltChanges;
+      params.reconcile ??
+      (await import("./external-alt-sync.server")).reconcileExternalAltChanges;
 
     // The policy, once, and only where a handover is possible. A FAILED read
     // (`DEFAULT_POLICY`) writes nothing at all: advancing a baseline on it would
     // swallow moves the next night could still prove.
-    let policy: Awaited<ReturnType<typeof import("./translation-change-policy.server").loadTranslationChangePolicy>> | null = null;
+    let policy: Awaited<
+      ReturnType<
+        typeof import("./translation-change-policy.server").loadTranslationChangePolicy
+      >
+    > | null = null;
     if (!params.baselineOnly) {
-      const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
+      const { loadTranslationChangePolicy, DEFAULT_POLICY } =
+        await import("./translation-change-policy.server");
       const loaded = await loadTranslationChangePolicy(shop);
       if (loaded === DEFAULT_POLICY) {
         result.failedTypes.push(MEDIA_TYPE);
-        logger.warn("[DriftScan] MEDIA_IMAGE sweep skipped - the policy could not be read", { context: "DriftScan", shop });
+        logger.warn(
+          "[DriftScan] MEDIA_IMAGE sweep skipped - the policy could not be read",
+          { context: "DriftScan", shop },
+        );
         return;
       }
       policy = loaded;
     }
 
     const stored = await readCursor();
+    // An UNREADABLE row is a row whose mode is unknown: the safe direction is a
+    // record-only night, never a normal pass against possibly months-old digests.
+    const storedRow = stored === "error" ? null : stored;
     // The mode of a pass in progress wins over the caller's: a baseline-only
     // pass that did not reach the end must finish before moves are proven.
-    let baselineOnly = params.baselineOnly === true || (!!stored?.cursor && stored.baselineOnly);
+    let baselineOnly =
+      params.baselineOnly === true ||
+      stored === "error" ||
+      !!storedRow?.baselineOnly;
     if (policy && !policy.autoTranslateExternalChanges) baselineOnly = true;
     // A NEW baseline-only epoch (the caller says the shop was not being swept)
     // restarts the walk: a normal-mode cursor must not carry on in it.
-    let cursor: string | null =
-      params.baselineOnly === true && !(stored?.cursor && stored.baselineOnly) ? null : (stored?.cursor ?? null);
+    const startCursor: string | null =
+      params.baselineOnly === true && !storedRow?.baselineOnly
+        ? null
+        : (storedRow?.cursor ?? null);
+    let cursor: string | null = startCursor;
+    // The epoch is marked BEFORE the first baseline is touched: a night that
+    // dies half way must not leave the next one comparing against old digests.
+    if (baselineOnly && !storedRow?.baselineOnly) {
+      if (
+        !(await writeCursor({ cursor: null, baselineOnly: true, failures: 0 }))
+      ) {
+        throw new Error(
+          "the baseline-only marker of the MEDIA_IMAGE sweep could not be stored",
+        );
+      }
+    }
+    const pageStarts: Array<string | null> = [];
 
     result.queriedTypes.push(MEDIA_TYPE);
     const moved: MovedImage[] = [];
@@ -258,24 +319,44 @@ export async function scanMediaImages(params: {
 
     for (; pages < MEDIA_SWEEP_MAX_PAGES; pages++) {
       let page: { nodes: MediaNode[]; next: string | null };
+      pageStarts[pages] = cursor;
       try {
         page = await fetchPage(cursor);
       } catch (error: unknown) {
-        if (cursor !== null) {
-          // A cursor Shopify refuses is "from the beginning" tomorrow.
-          await writeCursor(null);
-          logger.warn("[DriftScan] MEDIA_IMAGE cursor refused - the next sweep starts from the beginning", {
-            context: "DriftScan",
-            shop,
-            error: error instanceof Error ? error.message : String(error),
+        // A failed read ends the night and leaves the row (and its mode) where
+        // it was. Only a cursor that keeps failing is given up, and then the
+        // walk restarts in the SAME mode - never as a normal pass.
+        if (startCursor !== null) {
+          const failures = (storedRow?.failures ?? 0) + 1;
+          const giveUp = failures >= MAX_CURSOR_FAILURES;
+          await writeCursor({
+            cursor: giveUp ? null : startCursor,
+            baselineOnly,
+            failures: giveUp ? 0 : failures,
           });
+          if (giveUp) {
+            logger.warn(
+              "[DriftScan] MEDIA_IMAGE cursor failed repeatedly - the next sweep starts from the beginning",
+              {
+                context: "DriftScan",
+                shop,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            );
+          }
         }
         throw error;
       }
       const candidates = page.nodes
         .map((node) => {
-          const alt = node.translatableContent?.find((item) => item.key === MEDIA_ALT_KEY);
-          return { id: node.resourceId, value: alt?.value ?? "", digest: alt?.digest ?? "" };
+          const alt = node.translatableContent?.find(
+            (item) => item.key === MEDIA_ALT_KEY,
+          );
+          return {
+            id: node.resourceId,
+            value: alt?.value ?? "",
+            digest: alt?.digest ?? "",
+          };
         })
         // An empty alt has no `translatableContent` entry at all - the same
         // answer as a node that came back unread - so it is never evidence and
@@ -286,17 +367,41 @@ export async function scanMediaImages(params: {
       if (candidates.length > 0) {
         // The page's baselines in ONE query. A failed read throws and fails the
         // sweep: going on would write baselines over ones it could not compare.
-        const baselines = await loadMediaAltBaselines(shop, candidates.map((c) => c.id), db);
-        if (baselines === null) throw new Error("the media alt baselines could not be read");
+        const baselines = await loadMediaAltBaselines(
+          shop,
+          candidates.map((c) => c.id),
+          db,
+        );
+        if (baselines === null)
+          throw new Error("the media alt baselines could not be read");
         const unseen = candidates.filter((c) => !baselines.has(c.id));
-        if (unseen.length > 0) await seedMediaAltBaselines(shop, unseen.map((c) => ({ mediaId: c.id, digest: c.digest })), db);
+        if (unseen.length > 0)
+          await seedMediaAltBaselines(
+            shop,
+            unseen.map((c) => ({ mediaId: c.id, digest: c.digest })),
+            db,
+          );
         for (const c of candidates) {
           const previous = baselines.get(c.id);
           if (previous === undefined || previous === c.digest) continue;
           if (baselineOnly) {
-            await advance({ mediaId: c.id, value: c.value, digest: c.digest, previous });
-          } else if (moved.length < MEDIA_SWEEP_MAX_PAGES * MEDIA_SWEEP_PAGE_SIZE) {
-            moved.push({ mediaId: c.id, value: c.value, digest: c.digest, previous });
+            await advance({
+              mediaId: c.id,
+              value: c.value,
+              digest: c.digest,
+              previous,
+            });
+          } else if (
+            moved.length <
+            MEDIA_SWEEP_MAX_PAGES * MEDIA_SWEEP_PAGE_SIZE
+          ) {
+            moved.push({
+              mediaId: c.id,
+              value: c.value,
+              digest: c.digest,
+              previous,
+              pageIndex: pages,
+            });
           }
         }
       }
@@ -308,199 +413,283 @@ export async function scanMediaImages(params: {
       cursor = page.next;
     }
 
-    // Where the cursor goes for the next night.
-    if (reachedEnd) await writeCursor(null);
-    else {
-      await writeCursor({ cursor, baselineOnly });
-      logger.info("[DriftScan] MEDIA_IMAGE sweep continues tomorrow from its cursor", {
-        context: "DriftScan",
-        shop,
-        pages,
-        baselineOnly,
-      });
-    }
-
-    if (baselineOnly || moved.length === 0) {
-      logger.info("[DriftScan] MEDIA_IMAGE swept", { context: "DriftScan", shop, seen, moved: moved.length, baselineOnly, pages });
-      return;
-    }
-
-    // --- Who owns the images that moved ------------------------------------
-    const ids = moved.map((m) => m.mediaId);
-    const productRows = (await db.productImage.findMany({
-      where: { mediaId: { in: ids }, product: { shop } },
-      select: { mediaId: true, productId: true, product: { select: { title: true } } },
-    })) as Array<{ mediaId: string | null; productId: string; product?: { title?: string | null } | null }>;
-    const productOf = new Map<string, { productId: string; title: string }>();
-    for (const row of productRows) {
-      if (!row.mediaId) continue;
-      const known = productOf.get(row.mediaId);
-      // One MediaImage may be cached under several products: it is ONE Shopify
-      // resource, and the repair's mirror writes every product's row of it, so
-      // any one product is a correct owner - the smallest id, so that the same
-      // one is chosen every night.
-      if (!known || row.productId < known.productId) {
-        productOf.set(row.mediaId, { productId: row.productId, title: row.product?.title ?? "" });
-      }
-    }
-    const rest = ids.filter((id) => !productOf.has(id));
-    const libraryRows =
-      rest.length > 0
-        ? ((await db.mediaLibraryImage.findMany({
-            where: { shop, id: { in: rest } },
-            select: { id: true, usageKind: true, filename: true },
-          })) as Array<{ id: string; usageKind?: string | null; filename?: string | null }>)
-        : [];
-    const libraryOf = new Map(
-      libraryRows.filter((row) => isLibraryUsageKind(row.usageKind)).map((row) => [row.id, row.filename || row.id]),
-    );
-
-    const unitsByKey = new Map<string, Unit>();
-    const unplaced: MovedImage[] = [];
-    for (const image of moved) {
-      const product = productOf.get(image.mediaId);
-      const key = product ? product.productId : libraryOf.has(image.mediaId) ? image.mediaId : null;
-      if (key === null) {
-        unplaced.push(image);
-        continue;
-      }
-      const unit = unitsByKey.get(key) ?? {
-        key,
-        library: !product,
-        title: product ? product.title || key : (libraryOf.get(image.mediaId) as string),
-        media: [],
-        signature: "",
-      };
-      unit.media.push(image);
-      unitsByKey.set(key, unit);
-    }
-    for (const unit of unitsByKey.values()) unit.signature = signatureOf(unit.media);
-    if (unplaced.length > 0) {
-      // Neither product media nor a library file in any cache: nothing to
-      // mirror the translations into where an editor would look. Only the
-      // baseline moves (conditionally), see the header.
-      // HELD, not advanced: the caches may simply lag, and the move is proven
-      // again tomorrow. They are only read - no unit, no cap slot, no language read.
-      logger.info("[DriftScan] MEDIA_IMAGE images no cache can place - held, baseline untouched", {
-        context: "DriftScan",
-        shop,
-        count: unplaced.length,
-      });
-    }
-    if (seen > 0 && unitsByKey.size === 0 && unplaced.length === moved.length) {
-      logger.warn("[DriftScan] No moved MEDIA_IMAGE matched a cache - check the id spelling or the media sync", {
-        context: "DriftScan",
-        shop,
-        moved: moved.length,
-      });
-    }
-    result.changed += unitsByKey.size;
-    if (unitsByKey.size === 0) return;
-
-    // --- The cap and the order --------------------------------------------
-    const policyNow = policy!;
-    let used = 0;
-    if (policyNow.autoTranslateDailyLimit !== null) {
-      try {
-        const row = await db.autoTranslateFillBudget.findUnique({
-          where: { shop_day: { shop, day: utcDay() } },
-          select: { used: true },
-        });
-        used = row?.used ?? 0;
-      } catch {
-        // Unreadable: the reservation inside the repair is the authority.
-        used = 0;
-      }
-    }
-    const cap = mediaHandoverCap(policyNow.autoTranslateDailyLimit, used);
-    const before = handedMemory.get(shop) ?? new Map<string, HandedEntry>();
-    const isRepeat = (u: Unit) => before.get(u.key)?.signature === u.signature;
-    const givenUp = (u: Unit) => isRepeat(u) && before.get(u.key)!.streak >= MAX_SAME_SIGNATURE_HANDOVERS;
-    const all = [...unitsByKey.values()];
-    for (const unit of all) {
-      if (givenUp(unit)) {
-        logger.warn("[DriftScan] An image unit keeps coming back with the same stale alt - not handed over again until it changes", {
-          context: "DriftScan",
-          shop,
-          unit: unit.key,
-          nights: before.get(unit.key)!.streak,
-        });
-      }
-    }
-    const ordered = [
-      ...all.filter((u) => !isRepeat(u)),
-      ...all.filter((u) => isRepeat(u) && !givenUp(u)).sort((a, b) => before.get(a.key)!.at - before.get(b.key)!.at),
-    ];
-    if (cap === 0) {
-      logger.info("[DriftScan] MEDIA_IMAGE handover skipped - the merchant's daily limit is spent", { context: "DriftScan", shop });
-      return;
-    }
-    const chosen = result.managedStandDown ? [] : ordered.slice(0, cap);
-    if (chosen.length === 0) return;
-
-    // --- The languages of the images that moved, and only those ------------
-    const chosenMedia = chosen.flatMap((u) => u.media.map((m) => m.mediaId));
-    const read = await readTranslations(chosenMedia);
-
-    const clock = ++handoverClock;
-    const handedNow = new Set<string>();
-    const stoodDown = new Set<string>();
-    for (const unit of chosen) {
-      if (result.managedStandDown) break;
-      // A language of this unit that could not be read holds the whole unit.
-      if (unit.media.some((m) => read.unreadMedia.has(m.mediaId))) {
-        logger.info("[DriftScan] A MEDIA_IMAGE unit is held - its translations could not be read tonight", {
-          context: "DriftScan",
-          shop,
-          unit: unit.key,
-        });
-        continue;
-      }
-      result.handed++;
-      handedNow.add(unit.key);
-      const outcome = await reconcile({
-        client: gateway as never,
-        shop,
-        productId: unit.key,
-        productTitle: unit.title,
-        content: new Map(unit.media.map((m) => [m.mediaId, { value: m.value, digest: m.digest }])),
-        translations: read.rows.filter((row) => unit.media.some((m) => m.mediaId === row.mediaId)),
-        foreignLocales,
-        unreadLocales: [],
-        primaryLocale,
-        ...(unit.library ? { library: true } : {}),
-      });
-      if (outcome?.managedStandDown) {
-        // Shop-wide and settles nothing: the rest is left exactly as it is.
-        result.managedStandDown = true;
-        stoodDown.add(unit.key);
-      }
-    }
-
-    const remembered = new Map<string, HandedEntry>();
-    for (const unit of all) {
-      if (handedNow.has(unit.key)) {
-        const prior = isRepeat(unit) ? before.get(unit.key)!.streak : 0;
-        // A refusal is not a failed night: it does not count.
-        remembered.set(unit.key, {
-          signature: unit.signature,
-          at: clock,
-          streak: stoodDown.has(unit.key) ? prior : prior + 1,
-        });
-      } else if (isRepeat(unit)) remembered.set(unit.key, before.get(unit.key)!);
-    }
-    if (remembered.size === 0) handedMemory.delete(shop);
-    else handedMemory.set(shop, remembered);
+    // Where the cursor goes is decided AFTER the hand-over (see `persistCursor`):
+    // it must not move past a page whose moved images are still waiting.
+    let pinPage: number | null = null;
+    if (!baselineOnly && moved.length > 0) await handOver();
+    await persistCursor();
     logger.info("[DriftScan] MEDIA_IMAGE swept", {
       context: "DriftScan",
       shop,
       seen,
       moved: moved.length,
-      units: all.length,
-      handed: handedNow.size,
-      cap,
+      baselineOnly,
       pages,
+      pinned: pinPage !== null,
+      continues: !reachedEnd || pinPage !== null,
     });
+    return;
+
+    /**
+     * The cursor for tomorrow. Normally the end of tonight's walk (or "from the
+     * beginning" when the walk reached the end). But moved images left over by
+     * the nightly cap sit on pages the walk has already passed: moving on would
+     * leave them until a whole cycle later, so the cursor stays at the START of
+     * the first page that still holds one (`pinPage`). No endless loop: only
+     * units the cap left out count - a unit given up, held for an unreadable
+     * language, refused by a managed stand-down or unplaceable is never pinned -
+     * and every night hands over at least `cap` units, whose baselines advance.
+     */
+    async function persistCursor(): Promise<void> {
+      if (pinPage !== null) {
+        const at = pageStarts[pinPage] ?? null;
+        await writeCursor({ cursor: at, baselineOnly: false, failures: 0 });
+        return;
+      }
+      if (reachedEnd) await writeCursor(null);
+      else await writeCursor({ cursor, baselineOnly, failures: 0 });
+    }
+
+    async function handOver(): Promise<void> {
+      // --- Who owns the images that moved ------------------------------------
+      const ids = moved.map((m) => m.mediaId);
+      const productRows = (await db.productImage.findMany({
+        where: { mediaId: { in: ids }, product: { shop } },
+        select: {
+          mediaId: true,
+          productId: true,
+          product: { select: { title: true } },
+        },
+      })) as Array<{
+        mediaId: string | null;
+        productId: string;
+        product?: { title?: string | null } | null;
+      }>;
+      const productOf = new Map<string, { productId: string; title: string }>();
+      for (const row of productRows) {
+        if (!row.mediaId) continue;
+        const known = productOf.get(row.mediaId);
+        // One MediaImage may be cached under several products: it is ONE Shopify
+        // resource, and the repair's mirror writes every product's row of it, so
+        // any one product is a correct owner - the smallest id, so that the same
+        // one is chosen every night.
+        if (!known || row.productId < known.productId) {
+          productOf.set(row.mediaId, {
+            productId: row.productId,
+            title: row.product?.title ?? "",
+          });
+        }
+      }
+      const rest = ids.filter((id) => !productOf.has(id));
+      const libraryRows =
+        rest.length > 0
+          ? ((await db.mediaLibraryImage.findMany({
+              where: { shop, id: { in: rest } },
+              select: { id: true, usageKind: true, filename: true },
+            })) as Array<{
+              id: string;
+              usageKind?: string | null;
+              filename?: string | null;
+            }>)
+          : [];
+      const libraryOf = new Map(
+        libraryRows
+          .filter((row) => isLibraryUsageKind(row.usageKind))
+          .map((row) => [row.id, row.filename || row.id]),
+      );
+
+      const unitsByKey = new Map<string, Unit>();
+      const unplaced: MovedImage[] = [];
+      for (const image of moved) {
+        const product = productOf.get(image.mediaId);
+        const key = product
+          ? product.productId
+          : libraryOf.has(image.mediaId)
+            ? image.mediaId
+            : null;
+        if (key === null) {
+          unplaced.push(image);
+          continue;
+        }
+        const unit = unitsByKey.get(key) ?? {
+          key,
+          library: !product,
+          title: product
+            ? product.title || key
+            : (libraryOf.get(image.mediaId) as string),
+          media: [],
+          signature: "",
+        };
+        unit.media.push(image);
+        unitsByKey.set(key, unit);
+      }
+      for (const unit of unitsByKey.values())
+        unit.signature = signatureOf(unit.media);
+      if (unplaced.length > 0) {
+        // Neither product media nor a library file in any cache: nothing to
+        // mirror the translations into where an editor would look. Only the
+        // baseline moves (conditionally), see the header.
+        // HELD, not advanced: the caches may simply lag, and the move is proven
+        // again tomorrow. They are only read - no unit, no cap slot, no language read.
+        logger.info(
+          "[DriftScan] MEDIA_IMAGE images no cache can place - held, baseline untouched",
+          {
+            context: "DriftScan",
+            shop,
+            count: unplaced.length,
+          },
+        );
+      }
+      if (
+        seen > 0 &&
+        unitsByKey.size === 0 &&
+        unplaced.length === moved.length
+      ) {
+        logger.warn(
+          "[DriftScan] No moved MEDIA_IMAGE matched a cache - check the id spelling or the media sync",
+          {
+            context: "DriftScan",
+            shop,
+            moved: moved.length,
+          },
+        );
+      }
+      result.changed += unitsByKey.size;
+      if (unitsByKey.size === 0) return;
+
+      // --- The cap and the order --------------------------------------------
+      const policyNow = policy!;
+      let used = 0;
+      if (policyNow.autoTranslateDailyLimit !== null) {
+        try {
+          const row = await db.autoTranslateFillBudget.findUnique({
+            where: { shop_day: { shop, day: utcDay() } },
+            select: { used: true },
+          });
+          used = row?.used ?? 0;
+        } catch {
+          // Unreadable: the reservation inside the repair is the authority.
+          used = 0;
+        }
+      }
+      const cap = mediaHandoverCap(policyNow.autoTranslateDailyLimit, used);
+      const before = handedMemory.get(shop) ?? new Map<string, HandedEntry>();
+      const isRepeat = (u: Unit) =>
+        before.get(u.key)?.signature === u.signature;
+      const givenUp = (u: Unit) =>
+        isRepeat(u) &&
+        before.get(u.key)!.streak >= MAX_SAME_SIGNATURE_HANDOVERS;
+      const all = [...unitsByKey.values()];
+      for (const unit of all) {
+        if (givenUp(unit)) {
+          logger.warn(
+            "[DriftScan] An image unit keeps coming back with the same stale alt - not handed over again until it changes",
+            {
+              context: "DriftScan",
+              shop,
+              unit: unit.key,
+              nights: before.get(unit.key)!.streak,
+            },
+          );
+        }
+      }
+      const ordered = [
+        ...all.filter((u) => !isRepeat(u)),
+        ...all
+          .filter((u) => isRepeat(u) && !givenUp(u))
+          .sort((a, b) => before.get(a.key)!.at - before.get(b.key)!.at),
+      ];
+      // The units the cap leaves out stay on pages the walk has passed: the
+      // cursor is pinned to the first of those pages (see `persistCursor`).
+      if (cap > 0 && !result.managedStandDown) {
+        const leftoverPages = ordered
+          .slice(cap)
+          .flatMap((u) => u.media.map((m) => m.pageIndex))
+          .filter((index): index is number => typeof index === "number");
+        if (leftoverPages.length > 0) pinPage = Math.min(...leftoverPages);
+      }
+      if (cap === 0) {
+        logger.info(
+          "[DriftScan] MEDIA_IMAGE handover skipped - the merchant's daily limit is spent",
+          { context: "DriftScan", shop },
+        );
+        return;
+      }
+      const chosen = result.managedStandDown ? [] : ordered.slice(0, cap);
+      if (chosen.length === 0) return;
+
+      // --- The languages of the images that moved, and only those ------------
+      const chosenMedia = chosen.flatMap((u) => u.media.map((m) => m.mediaId));
+      const read = await readTranslations(chosenMedia);
+
+      const clock = ++handoverClock;
+      const handedNow = new Set<string>();
+      const stoodDown = new Set<string>();
+      for (const unit of chosen) {
+        if (result.managedStandDown) break;
+        // A language of this unit that could not be read holds the whole unit.
+        if (unit.media.some((m) => read.unreadMedia.has(m.mediaId))) {
+          logger.info(
+            "[DriftScan] A MEDIA_IMAGE unit is held - its translations could not be read tonight",
+            {
+              context: "DriftScan",
+              shop,
+              unit: unit.key,
+            },
+          );
+          continue;
+        }
+        result.handed++;
+        handedNow.add(unit.key);
+        const outcome = await reconcile({
+          client: gateway as never,
+          shop,
+          productId: unit.key,
+          productTitle: unit.title,
+          content: new Map(
+            unit.media.map((m) => [
+              m.mediaId,
+              { value: m.value, digest: m.digest },
+            ]),
+          ),
+          translations: read.rows.filter((row) =>
+            unit.media.some((m) => m.mediaId === row.mediaId),
+          ),
+          foreignLocales,
+          unreadLocales: [],
+          primaryLocale,
+          ...(unit.library ? { library: true } : {}),
+        });
+        if (outcome?.managedStandDown) {
+          // Shop-wide and settles nothing: the rest is left exactly as it is.
+          result.managedStandDown = true;
+          stoodDown.add(unit.key);
+        }
+      }
+
+      const remembered = new Map<string, HandedEntry>();
+      for (const unit of all) {
+        if (handedNow.has(unit.key)) {
+          const prior = isRepeat(unit) ? before.get(unit.key)!.streak : 0;
+          // A refusal is not a failed night: it does not count.
+          remembered.set(unit.key, {
+            signature: unit.signature,
+            at: clock,
+            streak: stoodDown.has(unit.key) ? prior : prior + 1,
+          });
+        } else if (isRepeat(unit))
+          remembered.set(unit.key, before.get(unit.key)!);
+      }
+      if (remembered.size === 0) handedMemory.delete(shop);
+      else handedMemory.set(shop, remembered);
+      logger.info("[DriftScan] MEDIA_IMAGE units handed over", {
+        context: "DriftScan",
+        shop,
+        units: all.length,
+        handed: handedNow.size,
+        cap,
+      });
+    }
   }
 
   /** Record a seen digest over the one the baseline held (compare-and-swap; a newer one survives). */
@@ -515,45 +704,75 @@ export async function scanMediaImages(params: {
     );
   }
 
-  async function readCursor(): Promise<CursorState | null> {
+  /** `null` = no row, `"error"` = the row could not be read (its mode is then unknown). */
+  async function readCursor(): Promise<CursorState | null | "error"> {
     try {
       const { db } = await import("../../db.server");
       const row = (await db.primaryDigestBaseline.findFirst({
         where: { shop, resourceId: CURSOR_ROW_ID },
         select: { digests: true },
       })) as { digests?: unknown } | null;
-      const digests = row?.digests as { cursor?: unknown; baselineOnly?: unknown } | null | undefined;
-      if (!digests || typeof digests.cursor !== "string" || !digests.cursor) return null;
-      return { cursor: digests.cursor, baselineOnly: digests.baselineOnly === true };
+      if (!row) return null;
+      const digests = row.digests as
+        | { cursor?: unknown; baselineOnly?: unknown; failures?: unknown }
+        | null
+        | undefined;
+      return {
+        cursor:
+          typeof digests?.cursor === "string" && digests.cursor
+            ? digests.cursor
+            : null,
+        baselineOnly: digests?.baselineOnly === true,
+        failures: typeof digests?.failures === "number" ? digests.failures : 0,
+      };
     } catch {
-      // A lost cursor means "from the beginning" and nothing else.
-      return null;
+      return "error";
     }
   }
 
-  async function writeCursor(state: CursorState | null): Promise<void> {
+  /**
+   * Store the state (`null`, or a state with no cursor and no baseline-only
+   * mode, deletes the row). Answers whether it was stored: a lost WRITE of a
+   * baseline-only marker aborts the night (see the call site).
+   */
+  async function writeCursor(state: CursorState | null): Promise<boolean> {
     try {
       const { db } = await import("../../db.server");
-      if (!state || !state.cursor) {
-        await db.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: CURSOR_ROW_ID } });
-        return;
+      if (!state || (!state.cursor && !state.baselineOnly)) {
+        await db.primaryDigestBaseline.deleteMany({
+          where: { shop, resourceId: CURSOR_ROW_ID },
+        });
+        return true;
       }
-      const digests = { cursor: state.cursor, baselineOnly: state.baselineOnly };
+      const digests = {
+        cursor: state.cursor,
+        baselineOnly: state.baselineOnly,
+        failures: state.failures,
+      };
       await db.primaryDigestBaseline.upsert({
         where: { shop_resourceId: { shop, resourceId: CURSOR_ROW_ID } },
-        create: { shop, resourceId: CURSOR_ROW_ID, resourceType: CURSOR_ROW_TYPE, digests },
+        create: {
+          shop,
+          resourceId: CURSOR_ROW_ID,
+          resourceType: CURSOR_ROW_TYPE,
+          digests,
+        },
         update: { digests },
       });
+      return true;
     } catch (error: unknown) {
-      logger.warn("[DriftScan] Could not store the MEDIA_IMAGE cursor - the next sweep starts from the beginning", {
+      logger.warn("[DriftScan] Could not store the MEDIA_IMAGE cursor", {
         context: "DriftScan",
         shop,
         error: error instanceof Error ? error.message : String(error),
       });
+      return false;
     }
   }
 
-  async function fetchPage(after: string | null): Promise<{ nodes: MediaNode[]; next: string | null }> {
+  async function fetchPage(
+    after: string | null,
+  ): Promise<{ nodes: MediaNode[]; next: string | null }> {
     const response = await gateway.graphql(
       `#graphql
         query mediaImageDriftSweep($first: Int!, $after: String) {
@@ -573,17 +792,26 @@ export async function scanMediaImages(params: {
       data?: {
         translatableResources?: {
           edges?: Array<{ node: MediaNode }> | null;
-          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null;
+          pageInfo?: {
+            hasNextPage?: boolean;
+            endCursor?: string | null;
+          } | null;
         } | null;
       };
       errors?: Array<{ message?: string }>;
     };
-    if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+    if (payload.errors?.length)
+      throw new Error(payload.errors[0]?.message || "GraphQL error");
     const connection = payload.data?.translatableResources;
-    if (!connection) throw new Error("translatableResources(MEDIA_IMAGE) answered without a connection");
+    if (!connection)
+      throw new Error(
+        "translatableResources(MEDIA_IMAGE) answered without a connection",
+      );
     return {
       nodes: (connection.edges ?? []).map((edge) => edge.node),
-      next: connection.pageInfo?.hasNextPage ? (connection.pageInfo.endCursor ?? null) : null,
+      next: connection.pageInfo?.hasNextPage
+        ? (connection.pageInfo.endCursor ?? null)
+        : null,
     };
   }
 
@@ -593,10 +821,22 @@ export async function scanMediaImages(params: {
    * the chunk unread - the unit is held, never filled over an unread language.
    */
   async function readTranslations(mediaIds: readonly string[]): Promise<{
-    rows: Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }>;
+    rows: Array<{
+      mediaId: string;
+      locale: string;
+      altText: string;
+      marketId: string;
+      outdated?: boolean;
+    }>;
     unreadMedia: Set<string>;
   }> {
-    const rows: Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }> = [];
+    const rows: Array<{
+      mediaId: string;
+      locale: string;
+      altText: string;
+      marketId: string;
+      outdated?: boolean;
+    }> = [];
     const unreadMedia = new Set<string>();
     for (let i = 0; i < mediaIds.length; i += BY_IDS_CHUNK) {
       const chunk = mediaIds.slice(i, i + BY_IDS_CHUNK);
@@ -620,7 +860,14 @@ export async function scanMediaImages(params: {
             data?: {
               translatableResourcesByIds?: {
                 edges?: Array<{
-                  node: { resourceId: string; translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null };
+                  node: {
+                    resourceId: string;
+                    translations?: Array<{
+                      key: string;
+                      value: string | null;
+                      outdated?: boolean | null;
+                    }> | null;
+                  };
                 }> | null;
               } | null;
             };
@@ -632,7 +879,9 @@ export async function scanMediaImages(params: {
             continue;
           }
           for (const edge of edges) {
-            const row = edge.node.translations?.find((t) => t.key === MEDIA_ALT_KEY);
+            const row = edge.node.translations?.find(
+              (t) => t.key === MEDIA_ALT_KEY,
+            );
             // `value: null` is a key with no translation in that locale, not a translation.
             if (!row?.value) continue;
             rows.push({
@@ -640,7 +889,9 @@ export async function scanMediaImages(params: {
               locale,
               altText: row.value,
               marketId: "",
-              ...(typeof row.outdated === "boolean" ? { outdated: row.outdated } : {}),
+              ...(typeof row.outdated === "boolean"
+                ? { outdated: row.outdated }
+                : {}),
             });
           }
         } catch {
