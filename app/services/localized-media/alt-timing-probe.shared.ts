@@ -41,6 +41,7 @@ export interface AltTimingReport {
   restoreSentAt: string | null;
   previousRestoreSentAt: string | null;
   recovered: string[];
+  foreignChange: boolean;
   restoreConfirmed: boolean;
   restoreFailed: boolean;
   verdict: string[];
@@ -112,7 +113,7 @@ export function computeWebhookVerdict(
   const updates = rows.filter((x) => normalizeTopic(x.topic) === "products/update");
   const before = updates.filter((x) => x.beforeRestore);
   if (before.length > 0) {
-    return [`ANSWER${w}: YES - ${before.length} products/update arrived for this product BEFORE the restore was sent, first at ${Math.min(...before.map((x) => x.secondsAfterWrite))} s after the write. The alt write fires the webhook.`];
+    return [`ANSWER${w}: YES - ${before.length} products/update arrived for this product BEFORE the restore was sent, first at ${Math.min(...before.map((x) => x.secondsAfterWrite))} s after the write. The alt write fires the webhook (valid only if nobody else edited this product in the window).`];
   }
   if (updates.length > 0) {
     return [`UNCLEAR${w}: ${updates.length} products/update arrived only after the restore was sent (first at ${Math.min(...updates.map((x) => x.secondsAfterWrite))} s). It may come from the restore, not the first write. Re-run the check later or repeat the measurement.`];

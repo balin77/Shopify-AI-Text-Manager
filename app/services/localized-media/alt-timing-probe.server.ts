@@ -41,8 +41,6 @@ const MARKER = " [timing-probe]";
 type ProbeDb = {
   productImage: {
     updateMany: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown>;
-    findMany?: (args: Record<string, unknown>) => Promise<Array<{ id: string; altTextModifiedAt: Date | null }>>;
-    update?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown>;
   };
   mediaLibraryImage?: { updateMany: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<unknown> };
   webhookLog?: {
@@ -54,9 +52,10 @@ let probeRunning = false;
 // End of the last run's restore (this process): a second run too soon would make
 // the webhook window of this run overlap with the restore webhook of the last.
 let lastRestoreAtMs: number | null = null;
-export const MIN_PAUSE_BETWEEN_RUNS_MS = 90_000;
 export const WEBHOOK_WINDOW_S = 60;
 const LOOKBACK_S = 120;
+// Equal to the webhook lookback: a run closer than that would find the last run's restore webhook.
+export const MIN_PAUSE_BETWEEN_RUNS_MS = LOOKBACK_S * 1000;
 export function resetAltTimingStateForTests() { lastRestoreAtMs = null; probeRunning = false; }
 
 // Prose stays out of the documents (CLAUDE.md: #graphql literals are sent verbatim).
@@ -151,6 +150,8 @@ async function pickCandidate(graphql: Graphql, leftovers: Leftover[]): Promise<C
       const alt = m.alt ?? "";
       // An alt that is not trimmed would come back normalised and read as a failed restore.
       if (!alt.trim() || alt !== alt.trim() || alt.endsWith(MARKER)) continue;
+      // original + marker must still fit Shopify's 512 character alt limit.
+      if (alt.length > 512 - MARKER.length) continue;
       return { productId: p.id, mediaId: m.id, alt };
     }
   }
@@ -200,7 +201,7 @@ export interface AltTimingOpts {
 function emptyReport(phase: AltTimingPhase): AltTimingReport {
   return {
     phase, ranAt: new Date().toISOString(), productId: null, mediaId: null, originalAlt: null, markerAlt: null,
-    previousRestoreSentAt: lastRestoreAtMs ? new Date(lastRestoreAtMs).toISOString() : null, recovered: [],
+    previousRestoreSentAt: lastRestoreAtMs ? new Date(lastRestoreAtMs).toISOString() : null, recovered: [], foreignChange: false,
     baselineDigest: null, baselineValue: null, writeSentAt: null, writeConfirmed: false, samples: [],
     firstValueNewS: null, firstDigestNewS: null, restoreSentAt: null, restoreConfirmed: false, restoreFailed: false,
     verdict: [], error: null,
@@ -219,7 +220,7 @@ export async function runAltTimingProbe(graphql: Graphql, phase: AltTimingPhase,
     const r = emptyReport(phase);
     const wait = Math.ceil((MIN_PAUSE_BETWEEN_RUNS_MS - (t - lastRestoreAtMs)) / 1000);
     r.error = "too soon after the last run";
-    r.verdict = [`INCONCLUSIVE: the last run ended less than 90 s ago, its restore would disturb this run's webhook window. Wait ${wait} more seconds.`];
+    r.verdict = [`INCONCLUSIVE: the last run ended less than 120 s ago, its restore would disturb this run's webhook window. Wait ${wait} more seconds.`];
     return r;
   }
   probeRunning = true;
@@ -249,7 +250,6 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
     }
   };
 
-  const priorStamps: Array<{ id: string; at: Date | null }> = [];
   let candidate: Candidate | null = null;
   const leftovers: Leftover[] = [];
   try {
@@ -285,16 +285,6 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
 
     // Shield the cached row: the write may fire products/update, whose sync
     // would adopt the marker (altTextModifiedAt keeps it off for 5 min).
-    try {
-      cacheDb ??= (await import("~/db.server")).db as unknown as ProbeDb;
-      const rows = await cacheDb.productImage.findMany?.({
-        where: { mediaId: candidate.mediaId, ...(opts.shop ? { product: { shop: opts.shop } } : {}) },
-        select: { id: true, altTextModifiedAt: true },
-      });
-      for (const r of rows ?? []) priorStamps.push({ id: r.id, at: r.altTextModifiedAt });
-    } catch (error) {
-      logger.warn("[alt-timing-probe] could not read prior stamps", { error: error instanceof Error ? error.message : String(error) });
-    }
     await cacheUpdate(candidate.mediaId, {}, { altTextModifiedAt: new Date() });
 
     touched = true;
@@ -331,10 +321,17 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
   } finally {
     if (touched) {
       report.restoreSentAt = new Date(now()).toISOString();
+      // Somebody else may have edited the alt in the meantime: never overwrite that.
+      let current: string | null = null;
+      try { current = (await readState(graphql, candidate.mediaId)).mediaAlt ?? ""; } catch { current = null; }
+      if (current !== null && current !== report.markerAlt) {
+        report.foreignChange = current !== originalAlt;
+        report.restoreConfirmed = current === originalAlt;
+      }
       // Restore through the writer under test first, then through the other
       // one; either confirmation counts. A throw is retried once.
       const order: AltTimingPhase[] = phase === "fileUpdate" ? ["fileUpdate", "productUpdateMedia"] : ["productUpdateMedia", "fileUpdate"];
-      for (let attempt = 0; attempt < 2 && !report.restoreConfirmed; attempt++) {
+      for (let attempt = 0; attempt < 2 && !report.restoreConfirmed && !report.foreignChange; attempt++) {
         for (const via of order) {
           try {
             if (await writeAlt(graphql, via, candidate.productId, candidate.mediaId, originalAlt)) { report.restoreConfirmed = true; break; }
@@ -344,7 +341,7 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
         }
         if (!report.restoreConfirmed && attempt === 0) await sleep(2000);
       }
-      if (!report.restoreConfirmed) {
+      if (!report.restoreConfirmed && !report.foreignChange) {
         try {
           const st = await readState(graphql, candidate.mediaId);
           report.restoreConfirmed = (st.mediaAlt ?? "") === originalAlt;
@@ -362,23 +359,16 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
       } catch (error) {
         logger.warn("[alt-timing-probe] library cache restore failed", { error: error instanceof Error ? error.message : String(error) });
       }
-      // Put the shield stamp back to what it was before the probe, but only after a
-      // confirmed restore (the 5-min shield must outlive an unconfirmed one).
-      if (report.restoreConfirmed) {
-        for (const st of priorStamps) {
-          try {
-            await cacheDb?.productImage.update?.({ where: { id: st.id }, data: { altTextModifiedAt: st.at } });
-          } catch (error) {
-            logger.warn("[alt-timing-probe] stamp reset failed", { error: error instanceof Error ? error.message : String(error) });
-          }
-        }
-      }
-      report.restoreFailed = !report.restoreConfirmed;
+      // The shield stamp (altTextModifiedAt) is left alone: it expires by itself after 5 min.
+      report.restoreFailed = !report.restoreConfirmed && !report.foreignChange;
     }
   }
 
   report.verdict = computeTimingVerdict(report);
   for (const note of report.recovered) report.verdict.push(`RECOVERED a leftover marker from an interrupted run: ${note}`);
+  if (report.foreignChange) {
+    report.verdict.unshift(`FOREIGN CHANGE, NOT RESTORED: the alt of ${report.mediaId} was changed by someone else during the run, so the probe left it alone. Original before the probe: ${JSON.stringify(report.originalAlt)}.`);
+  }
   if (report.restoreFailed) {
     report.verdict.unshift(
       `RESTORE FAILED: set the alt of ${report.mediaId} (product ${report.productId}) back by hand to exactly: ${JSON.stringify(report.originalAlt)}`,
@@ -392,7 +382,7 @@ async function inner(graphql: Graphql, phase: AltTimingPhase, opts: AltTimingOpt
  * write) and `to`. `restoreSentAt` splits attributable rows from ambiguous ones.
  */
 export async function checkAltWebhooks(
-  args: { shop: string; productId: string; from: Date; restoreSentAt: Date | null; phase?: string; previousRestoreSentAt?: Date | null; windowS?: number; now?: () => number },
+  args: { shop: string; productId: string; from: Date; restoreSentAt: Date | null; phase?: string; previousRestoreSentAt?: Date | null; recoveredInRun?: boolean; windowS?: number; now?: () => number },
   db?: ProbeDb,
 ): Promise<WebhookCheckReport> {
   const conn = db ?? ((await import("~/db.server")).db as unknown as ProbeDb);
@@ -408,6 +398,7 @@ export async function checkAltWebhooks(
   let contaminationReason: string | undefined;
   if (before.length > 0) contaminationReason = `${before.length} webhook row(s) for this product in the ${LOOKBACK_S} s before the write (another edit or an earlier probe run)`;
   else if (args.previousRestoreSentAt && args.from.getTime() - args.previousRestoreSentAt.getTime() < 60_000) contaminationReason = "the previous run's restore was sent less than 60 s before this run's write";
+  if (!contaminationReason && args.recoveredInRun) contaminationReason = "the run recovered a leftover marker (an extra alt write that can fire its own webhook)";
   const contaminated = !!contaminationReason;
   const rows = (await conn.webhookLog!.findMany({
     where: { shop: args.shop, productId: args.productId, createdAt: { gte: args.from, lte: to } },
@@ -457,6 +448,7 @@ export async function runAltTimingProbeRoute({
         restoreSentAt: restore && !Number.isNaN(restore.getTime()) ? restore : null,
         previousRestoreSentAt: prevDate && !Number.isNaN(prevDate.getTime()) ? prevDate : null,
         phase: String(formData?.get("writer") ?? ""),
+        recoveredInRun: formData?.get("recoveredInRun") === "true",
       }),
     });
   }

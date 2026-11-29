@@ -131,7 +131,7 @@ describe("alt timing probe hardening", () => {
     expect(r.recovered[0]).toContain("restored to");
   });
 
-  it("refuses a second run within 90 s", async () => {
+  it("refuses a second run within 120 s", async () => {
     let t = 1_000_000;
     const a = makeAdmin();
     const o = { ...fast, now: () => t };
@@ -143,7 +143,32 @@ describe("alt timing probe hardening", () => {
     expect((await runAltTimingProbe(a.graphql, "fileUpdate", o)).error).toBeNull();
   });
 
-  it("puts the shield stamp and the library cache back", async () => {
+  it("does not restore over a foreign edit made during the run", async () => {
+    const a = makeAdmin({ lagReads: 0 });
+    let reads = 0;
+    const inner = a.graphql;
+    const g = vi.fn(async (q: string, o?: { variables?: Record<string, unknown> }) => {
+      const res = await inner(q, o);
+      if (q.includes("altTimingRead") && ++reads === 6) {
+        // after all 4 polls (baseline + 4) the next read is the pre-restore read
+        return reply({ node: { id: IMG, alt: "Someone else" }, translatableResource: { translatableContent: [{ key: "alt", value: "x", digest: "d", locale: "en" }] } });
+      }
+      return res;
+    });
+    const r = await runAltTimingProbe(g, "fileUpdate", fast);
+    expect(r.foreignChange).toBe(true);
+    expect(a.writes).toEqual(["Red shoe [timing-probe]"]);
+    expect(r.restoreFailed).toBe(false);
+    expect(r.verdict[0]).toContain("FOREIGN CHANGE");
+  });
+
+  it("skips an alt too long to carry the marker", async () => {
+    const a = makeAdmin({ startAlt: "x".repeat(510) });
+    await runAltTimingProbe(a.graphql, "fileUpdate", fast);
+    expect(a.writes).toEqual([]);
+  });
+
+  it("library cache is put back", async () => {
     const prior = new Date("2026-01-01T00:00:00Z");
     const update = vi.fn(async () => ({}));
     const lib = vi.fn(async () => ({}));
@@ -152,7 +177,7 @@ describe("alt timing probe hardening", () => {
       mediaLibraryImage: { updateMany: lib },
     };
     await runAltTimingProbe(makeAdmin().graphql, "fileUpdate", { ...fast, db });
-    expect(update).toHaveBeenCalledWith({ where: { id: "pi1" }, data: { altTextModifiedAt: prior } });
+    expect(update).not.toHaveBeenCalled();
     expect(lib).toHaveBeenCalledWith({ where: { id: IMG, altText: "Red shoe [timing-probe]" }, data: { altText: "Red shoe" } });
   });
 
@@ -209,6 +234,11 @@ describe("webhook check", () => {
     expect(a.verdict[0]).toContain("contaminated");
     const b = await checkAltWebhooks({ shop: "s", productId: PRODUCT, from, restoreSentAt: restore, previousRestoreSentAt: new Date(from.getTime() - 20_000), now: late }, mk([{ s: 3 }]));
     expect(b.contaminated).toBe(true);
+  });
+
+  it("is contaminated when the run recovered a leftover", async () => {
+    const rep = await checkAltWebhooks({ shop: "s", productId: PRODUCT, from, restoreSentAt: restore, recoveredInRun: true, now: late }, mk([{ s: 3 }]));
+    expect(rep.contaminated).toBe(true);
   });
 
   it("marks NO as provisional while the window is open", async () => {

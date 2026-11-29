@@ -51,9 +51,9 @@ export function AltTimingProbeCard() {
           many seconds translatableResource shows the new alt value and digest. Each run takes about 35 s,
           sets ONE image alt to its current alt plus &quot; [timing-probe]&quot; and restores it. Run
           fileUpdate first, then click &quot;Check webhooks&quot; (it reads the webhook log of the 60 s
-          after the write and unlocks when that window is over). Wait at least 90 s between runs. If a run was
+          after the write and unlocks when that window is over). Wait at least 120 s between runs. If a run was
           cut off by a redeploy, the next run finds the leftover &quot; [timing-probe]&quot; suffix and puts the
-          original alt back by itself. Then optionally productUpdateMedia.
+          original alt back by itself (dev build, one instance; an alt that really ends with that suffix is never used as a sample). Then optionally productUpdateMedia.
         </Text>
         <InlineStack gap="200">
           <Button onClick={() => post({ phase: "fileUpdate", confirm: "true" }, "fileUpdate")} loading={loading === "fileUpdate"} disabled={!!loading}>
@@ -67,6 +67,7 @@ export function AltTimingProbeCard() {
               restoreSentAt: report.restoreSentAt ?? "",
               previousRestoreSentAt: report.previousRestoreSentAt ?? "",
               writer: report.phase,
+              recoveredInRun: String(report.recovered.length > 0),
             }, "webhooks")}
             loading={loading === "webhooks"}
             disabled={!!loading || !canCheck}
