@@ -91,6 +91,11 @@ const status = (code: number, message = "x") => Object.assign(new Error(message)
 const installOf = (shop: string) => h.install.find((r) => r.shop === shop)!;
 
 beforeEach(() => {
+  // The sweep mixes the tick's `now` with `Date.now()` (fences, recovery
+  // windows). Pin the clock to NOW, or the suite breaks the day the real date
+  // moves past NOW plus a window.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
   h.install.length = 0;
   h.sessions.length = 0;
   h.migrations.length = 0;
@@ -115,6 +120,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env.SHOP_CONNECTION_BACKFILL_DISABLED;
+  vi.useRealTimers();
 });
 
 describe("probe of blocked shops", () => {
