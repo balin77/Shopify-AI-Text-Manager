@@ -2603,16 +2603,20 @@ export async function recordOwnMediaAltBaselines(
 export async function recordOwnSubResourceBaselines(
   client: ShopifyGraphQLClient,
   shop: string,
-  ids: readonly string[],
+  items: ReadonlyArray<{ id: string; expected: string }>,
 ): Promise<void> {
   try {
-    const wanted = [...new Set(ids.filter((id) => subResourceTypeOfGid(id) !== null))];
+    const wanted = [...new Set(items.map((item) => item.id).filter((id) => subResourceTypeOfGid(id) !== null))];
     if (wanted.length === 0) return;
     const content = await currentPrimaryContent(gatewayFor(client, shop), wanted);
     for (const id of wanted) {
       const type = subResourceTypeOfGid(id)!;
       const entry = content.get(id)?.[SUB_RESOURCE_KEY[type]];
       if (!entry?.digest || !entry.value.trim()) continue;
+      // Only a read-back that shows what this save wrote counts (a lagging read
+      // would record the OLD digest as seen).
+      const want = items.find((item) => item.id === id)?.expected;
+      if (want === undefined || !sameWrittenValue(entry.value, want)) continue;
       await advancePrimaryBaselineAfterSave(shop, id, type, { [SUB_RESOURCE_KEY[type]]: entry }, EVERY_TRANSLATION_KEY);
     }
   } catch (error: unknown) {
@@ -5682,20 +5686,29 @@ async function runRetranslation(
         // that writes the primary alt and then its own translations is
         // exactly the case - the AI request above took seconds, and what it
         // wrote meanwhile must not be translated and registered again.
-        let recheck: Map<string, { value: string; outdated: boolean | null }> | null | undefined;
+        // PER KEY: a sub-resource translates `name` or `value`, an alt `alt`;
+        // asking the default key for them read "empty" and let a translation
+        // delivered meanwhile be overwritten.
+        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null }> | null>();
         if (params.recheckBeforeWrite) {
-          recheck = await localeStatesOnShopify(
-            gateway,
-            [...byResource.values()].map((group) => group.ref.resourceId),
-            locale,
-          );
+          const idsByKey = new Map<string, Set<string>>();
+          for (const group of byResource.values()) {
+            for (const write of group.writes) {
+              const ids = idsByKey.get(write.entry.key) ?? new Set<string>();
+              ids.add(group.ref.resourceId);
+              idsByKey.set(write.entry.key, ids);
+            }
+          }
+          for (const [key, ids] of idsByKey) {
+            recheckByKey.set(key, await localeStatesOnShopify(gateway, [...ids], locale, key));
+          }
         }
 
         for (const { ref, writes: resourceWrites } of byResource.values()) {
           if (params.recheckBeforeWrite) {
-            const state = recheck?.get(ref.resourceId);
             const keep: typeof resourceWrites = [];
             for (const write of resourceWrites) {
+              const state = recheckByKey.get(write.entry.key)?.get(ref.resourceId);
               if (!state) {
                 // Unknown: register nothing over a state we could not see. A
                 // fill goes back on the retry list, a refresh to the fallback.

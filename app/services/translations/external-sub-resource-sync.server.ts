@@ -78,7 +78,12 @@ import {
   subResourceTypeOfGid,
   type SubResourceType,
 } from "./sub-resource-baseline.server";
-import { marketLayerLockId, subResourceLockId, subResourceSyncShieldId } from "./translation-locks.shared";
+import {
+  marketLayerLockId,
+  subResourceExternalRunLockId,
+  subResourceLockId,
+  subResourceSyncShieldId,
+} from "./translation-locks.shared";
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
 import { marketOverrideKey } from "./market-layer-purge.server";
 import { isBatchTranslatableValueType } from "../metaobject-fields.shared";
@@ -157,7 +162,8 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
   if (
     isTranslationRecentlySaved(subResourceLockId(productId)) ||
     isTranslationRecentlySaved(marketLayerLockId(subResourceLockId(productId))) ||
-    isTranslationRecentlySaved(subResourceSyncShieldId(productId))
+    isTranslationRecentlySaved(subResourceSyncShieldId(productId)) ||
+    isTranslationRecentlySaved(subResourceExternalRunLockId(productId))
   ) {
     return NONE;
   }
@@ -333,11 +339,11 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
     resourceType: "Product",
     contentKind: "product" as const,
     resourceTitle: params.productTitle || productId,
-    // The in-app repair's own key: a card save or bulk save of this product's
-    // sub-resources supersedes this run, and the sync's cache rewrite stays off
-    // the rows it registers. The Task row names the product, the lock does not
-    // (claiming the product itself would make its field reconciliation bail).
-    lockId: subResourceLockId(productId),
+    // A PRIVATE run key, asked only by the sub-resource cache rewrite's shield
+    // (translation-locks.shared.ts): `subResourceLockId` would also freeze the
+    // product's field cache for 30 s. The run watches each sub-resource GID it
+    // writes, and the options & metafields card marks those on every save.
+    lockId: subResourceExternalRunLockId(productId),
     // The default mirror: ContentTranslation rows on each sub-resource's own GID.
     translateAs: { kind: "values" as const, context: "product options and metafield values", sourceLocale: params.primaryLocale },
     recheckBeforeWrite: true,

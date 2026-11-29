@@ -25,7 +25,7 @@ import {
   type ShopifyProductAttributes,
   type ShopifyProductCollections,
 } from './attribute-sync.shared';
-import { subResourceLockId, subResourceSyncShieldId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translations/translation-locks.shared";
+import { subResourceLockId, subResourceExternalRunLockId, subResourceSyncShieldId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translations/translation-locks.shared";
 import { translationForeignLocales } from "./translations/stale-translations.shared";
 
 /** GraphQL error shape */
@@ -219,6 +219,7 @@ export function productTranslationCacheShielded(productId: string): boolean {
 export function subResourceTranslationCacheShielded(productId: string): boolean {
   return (
     isTranslationRecentlySaved(subResourceSyncShieldId(productId)) ||
+    isTranslationRecentlySaved(subResourceExternalRunLockId(productId)) ||
     isTranslationRecentlySaved(subResourceLockId(productId)) ||
     isTranslationRecentlySaved(marketLayerLockId(subResourceLockId(productId)))
   );

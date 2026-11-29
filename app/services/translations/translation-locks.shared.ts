@@ -98,6 +98,19 @@ export function subResourceLockId(productId: string): string {
 }
 
 /**
+ * The run key of the EXTERNAL sub-resource entrance (options, option values,
+ * metafields changed outside the app). Deliberately NOT `subResourceLockId`:
+ * that one also shields the product's FIELD translation cache
+ * (`productTranslationCacheShielded`), and an option edited in the admin must
+ * not freeze the title's cache for 30 s. This key is asked only by the
+ * sub-resource rewrite's shield; the run still watches each sub-resource GID
+ * it writes, which the options & metafields card marks on every save.
+ */
+export function subResourceExternalRunLockId(productId: string): string {
+  return `${productId}#subResourcesExternal`;
+}
+
+/**
  * The key the PRODUCT SYNC's shield asks for beside `subResourceLockId` —
  * marked by every INTERACTIVE sub-resource write or clear (the card's save,
  * its translate buttons, translate-to-all, "clear all", a primary save's

@@ -5,7 +5,13 @@
  * - on a CHANGE EVENT only. A full sync only seeds baselines (create-only).
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { ProductSyncService } from "~/services/product-sync.service";
+import {
+  ProductSyncService,
+  productTranslationCacheShielded,
+  subResourceTranslationCacheShielded,
+} from "~/services/product-sync.service";
+import { markTranslationSaved } from "~/utils/translation-save-lock.server";
+import { subResourceExternalRunLockId } from "~/services/translations/translation-locks.shared";
 import { createMockShopifyAdmin } from "../mocks/shopify-graphql.mock";
 
 const { external, mockDb } = vi.hoisted(() => {
@@ -224,5 +230,15 @@ describe("the FULL sync only SEEDS sub-resource baselines (create-only)", () => 
       expect(call[0].skipDuplicates).toBe(true);
     }
     expect(external.call).not.toHaveBeenCalled();
+  });
+});
+
+describe("the external run's private lock", () => {
+  it("shields ONLY the sub-resource cache rewrite, never the product's field translation cache", () => {
+    const product = "gid://shopify/Product/lock-test";
+    expect(subResourceTranslationCacheShielded(product)).toBe(false);
+    markTranslationSaved(subResourceExternalRunLockId(product));
+    expect(subResourceTranslationCacheShielded(product)).toBe(true);
+    expect(productTranslationCacheShielded(product)).toBe(false);
   });
 });

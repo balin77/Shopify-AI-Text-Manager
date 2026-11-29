@@ -82,7 +82,7 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
 
 import { reconcileExternalSubResourceChanges } from "../../app/services/translations/external-sub-resource-sync.server";
 import { markTranslationSaved } from "../../app/utils/translation-save-lock.server";
-import { subResourceLockId, subResourceSyncShieldId } from "../../app/services/translations/translation-locks.shared";
+import { subResourceExternalRunLockId, subResourceLockId, subResourceSyncShieldId } from "../../app/services/translations/translation-locks.shared";
 
 const SHOP = "s.myshopify.com";
 let PRODUCT = "gid://shopify/Product/1";
@@ -207,7 +207,7 @@ describe("a moved digest", () => {
     expect(repairs[0].target).toMatchObject({
       resourceId: PRODUCT,
       resourceType: "Product",
-      lockId: subResourceLockId(PRODUCT),
+      lockId: subResourceExternalRunLockId(PRODUCT),
       neverPurge: true,
       recheckBeforeWrite: true,
       translateAs: { kind: "values", sourceLocale: "de" },

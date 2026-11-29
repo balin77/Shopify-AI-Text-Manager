@@ -1812,7 +1812,12 @@ describe("a group spanning several resources (sub-resources)", () => {
   it("recordOwnSubResourceBaselines records what a save that skipped the repair wrote - sub-resource GIDs only", async () => {
     db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
     db.primaryDigestBaseline.upsert.mockClear();
-    await recordOwnSubResourceBaselines(client() as never, SHOP, [OPTION, METAFIELD, "gid://shopify/Product/1"]);
+    await recordOwnSubResourceBaselines(client() as never, SHOP, [
+      { id: OPTION, expected: "Farbe" },
+      { id: METAFIELD, expected: "Massivholz" },
+      { id: VALUE, expected: "something else" },
+      { id: "gid://shopify/Product/1", expected: "x" },
+    ]);
     const ids = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).map((call) => call[0].where.shop_resourceId.resourceId).sort();
     expect(ids).toEqual([METAFIELD, OPTION].sort());
   });
@@ -1923,6 +1928,44 @@ describe("a group spanning several resources (sub-resources)", () => {
     await awaitDetachedRetranslations();
 
     expect(shopify.removeTargets.sort()).toEqual([METAFIELD, OPTION, VALUE].sort());
+  });
+
+  it("recheckBeforeWrite on SUB-RESOURCES asks per KEY (name / value): a value delivered while the AI worked is not overwritten", async () => {
+    translated = {};
+    ai.translateValues = vi.fn(async (values: string[]) => {
+      // The merchant / a script writes its own French meanwhile.
+      translated = { fr: [OPTION, METAFIELD] };
+      return values.map((v) => `${v}!`);
+    });
+    const entry = (resourceId: string, resourceType: string, key: string) => ({
+      key,
+      locale: "fr",
+      resourceId,
+      resourceType,
+      reason: "outdated" as const,
+      primaryValue: "x",
+      digest: NEW,
+      filled: true,
+    });
+    await repairStaleTranslations(
+      {
+        client: client() as never,
+        shop: SHOP,
+        resourceId: PRODUCT,
+        resourceType: "Product",
+        contentKind: "product" as const,
+        resourceTitle: "Box",
+        lockId: `${PRODUCT}#subResourcesExternal`,
+        translateAs: { kind: "values" as const, context: "options", sourceLocale: "de" },
+        recheckBeforeWrite: true,
+      } as never,
+      [entry(OPTION, "ProductOption", "name"), entry(METAFIELD, "Metafield", "value")],
+      policy as never,
+      { keys: ["name", "value"], locales: ["fr"] },
+    );
+    await awaitDetachedRetranslations();
+    expect(shopify.registerCalls).toEqual([]);
+    expect(shopify.removeCalls).toEqual([]);
   });
 
   describe("ALT texts ride the retry list (H2)", () => {
