@@ -108,7 +108,13 @@ export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translation
  * adds the EVIDENCE the sync-side detection needs on top of it; the in-app save
  * carries none of that, because it is the change event itself.
  */
-export type UndeliveredReason = "managedRefusal" | "startFailed" | "runFailed" | "notDelivered";
+export type UndeliveredReason =
+  | "managedRefusal"
+  | "startFailed"
+  | "runFailed"
+  | "notDelivered"
+  | "superseded"
+  | "purgeUnconfirmed";
 
 /**
  * The ONE hand-back of a primary-baseline claim: a compare-and-swap that
@@ -268,10 +274,14 @@ export interface RepairTarget {
    * claim for this move can hand it back. Never throws (a throwing hook is
    * swallowed and logged); not awaited for the run's bookkeeping beyond itself.
    *
-   * `reason`: "managedRefusal" (nothing was tried), "startFailed" (the run could
-   * not start), "runFailed" (the run threw, outcome unknown) — `entries` is then
-   * EVERYTHING the run was handed — and "notDelivered" (some entries failed;
-   * `entries` is only those). FILL entries (`entry.filled`) are covered by the
+   * `reason`: "managedRefusal" (nothing was tried; the hook MUST roll back, even
+   * for fills: a stand-down settles nothing), "startFailed" (the run could not
+   * start), "runFailed" (the run threw, outcome unknown) — `entries` is then
+   * EVERYTHING the run was handed — "notDelivered" (some entries failed;
+   * `entries` is only those), "superseded" (a merchant save overtook the run:
+   * `entries` is everything NOT registered, which includes entries dropped
+   * mid-run one by one) and "purgeUnconfirmed" (the fallback removal of failed
+   * entries was not fully confirmed; `entries` is the failed set). FILL entries (`entry.filled`) are covered by the
    * retry list, which fills EMPTY locales, so a hook only needs to act when
    * `entries` holds a non-filled one: a REFRESH of an existing translation is
    * not the retry list's job, and with the claim left advanced it is never
@@ -2064,8 +2074,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
             ...params,
             // A featured alt's refreshes live on its baseline row alone: hand
             // the claim back when anything non-fill went undelivered.
-            onUndelivered: async (entries) => {
-              if (entries.every((entry) => entry.filled)) return;
+            onUndelivered: async (entries, reason) => {
+              // A managed stand-down settles nothing, fills included.
+              if (reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
               await rollbackBaselineClaim({
                 shop,
                 baselineId: baseline.id,
@@ -3771,7 +3782,13 @@ async function repairStaleTranslations(
           outcome.failed.length > 0 &&
           !superseded
         ) {
-          await purgeStaleEntries(runGateway, target, mirror, outcome.failed);
+          const removed = await purgeStaleEntries(runGateway, target, mirror, outcome.failed);
+          const expected = new Set(
+            outcome.failed
+              .filter((entry) => !entry.filled)
+              .map((entry) => `${entry.resourceId ?? resourceId}${IN_FLIGHT_SEP}${entry.locale}${IN_FLIGHT_SEP}${entry.key}`),
+          ).size;
+          if (removed < expected) await notifyUndelivered(target, outcome.failed, "purgeUnconfirmed");
         }
         if (outcome.registered.length > 0) markTranslationSaved(lockId);
         // A MANAGED refusal is not "could not deliver": nothing was tried.
@@ -3796,7 +3813,17 @@ async function repairStaleTranslations(
           return;
         }
         if (outcome.startFailed) await notifyUndelivered(target, retranslate, "startFailed");
-        else if (!superseded && outcome.failed.length > 0) await notifyUndelivered(target, outcome.failed, "notDelivered");
+        else if (superseded) {
+          // The merchant's save overtook the run: everything NOT registered is
+          // undelivered, including entries dropped one by one mid-run.
+          await notifyUndelivered(
+            target,
+            retranslate.filter((entry) => !outcome.registered.includes(entry)),
+            "superseded",
+          );
+        } else if (outcome.failed.length > 0) {
+          await notifyUndelivered(target, outcome.failed, "notDelivered");
+        }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
         // their value is newer than anything decided here.

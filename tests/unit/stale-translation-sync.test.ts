@@ -4062,6 +4062,63 @@ describe("featured-image alt of a collection / article reconciled from outside (
     expect(calls[1][0].data.digests).toEqual({ alt: OLD });
   });
 
+  it("a merchant save that overtakes the run hands the claim back (nothing registered)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const parent = `gid://shopify/Collection/${++nextProductId}16`;
+    ai.translateValues = vi.fn(async (values: string[]) => {
+      markTranslationSaved(`${parent}#featuredAlt`);
+      return values.map((v) => `xx-${v}`);
+    });
+
+    await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      parent,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(shopify.registerCalls).toEqual([]);
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+  });
+
+  it("an unconfirmed fallback removal hands the claim back", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    shopify.removeConfirms = { de: [] };
+    ai.translateValues = vi.fn(async () => {
+      throw new Error("provider down");
+    });
+
+    await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      `gid://shopify/Collection/${++nextProductId}17`,
+    );
+    await awaitDetachedRetranslations();
+
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls.at(-1)![0].data.digests).toEqual({ alt: OLD });
+  });
+
+  it("a managed refusal in the run hands the claim back even when only FILLS were owed", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    ai.translateValues = vi.fn(async () => {
+      throw new ManagedAiRefusedError("budgetExceeded");
+    });
+
+    await run({}, `gid://shopify/Collection/${++nextProductId}18`);
+    await awaitDetachedRetranslations();
+
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+  });
+
   it("a run that delivered stays claimed — nothing is handed back", async () => {
     db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
     await run(
