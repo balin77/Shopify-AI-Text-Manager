@@ -1624,10 +1624,13 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
       resourceId,
       error: error instanceof Error ? error.message : String(error),
     });
-    // The baseline is NOT advanced on this path (beyond a claim that already
-    // won, see `claimPrimaryBaseline`): whatever failed (the policy read, the
-    // repair itself) may have been the only chance to act on this move, and
-    // keeping the old digest keeps the evidence for the next look.
+    // The baseline is NOT advanced on this path: whatever failed (the policy
+    // read, the repair itself) may have been the only chance to act on this
+    // move, and keeping the old digest keeps the evidence for the next look.
+    // A claim this run already WON has advanced the row, so it is taken back
+    // by compare-and-swap (the retry list only fills EMPTY locales, so a
+    // refresh lost here would never be proven again).
+    if (baseline.claimed) await settleLostClaim(params, baseline, primaryContent);
     return NOTHING;
   }
 
@@ -1636,6 +1639,11 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // any claim of this run (the held keys' rule), or the move is no longer
   // provable the night the budget is back.
   if (outcome.managedStandDown) {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+  } else if (outcome.startFailed && baseline.claimed) {
+    // The run could not even start after we claimed the move: nothing was
+    // translated, so the claim is taken back like a stand-down's.
     for (const key of Object.keys(primaryContent)) baseline.held.add(key);
     baseline.rollback = true;
   }
@@ -1647,10 +1655,11 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // text edited months ago). Skipped where the decision said so (the
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
-  // `skipWrite` is only ever set BEFORE a claim (a save in flight, a brake that
-  // refused) or by a LOST claim, so a won claim never coexists with it: no
-  // stand-down can leave an advanced row behind that this write would skip.
-  if (baseline.original !== null && !baseline.skipWrite) {
+  // `skipWrite` can coexist with a claim WE won (a featured alt claims its
+  // refreshes after a brake refused the fills): the claim advanced the row, so
+  // the write must still run — through the compare-and-swap, which puts held
+  // keys back and can never overwrite another event's newer claim.
+  if (baseline.original !== null && (!baseline.skipWrite || baseline.claimed)) {
     await persistPrimaryDigestBaseline(
       params.shop,
       baseline.id,
@@ -1660,6 +1669,28 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     );
   }
   return outcome;
+}
+
+/** Take a claim this run won back (every key held, conditional on what the
+ *  claim wrote). Best-effort, never throws. */
+async function settleLostClaim(
+  params: ReconcileParams,
+  baseline: BaselineState,
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
+): Promise<void> {
+  try {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+    await persistPrimaryDigestBaseline(
+      params.shop,
+      baseline.id,
+      params.featuredAlt ? featuredAltBaselineType(params.resourceType) : params.resourceType,
+      baseline,
+      primaryContent,
+    );
+  } catch {
+    // The claim stays advanced; the next event costs at most one repeated proof.
+  }
 }
 
 /**
