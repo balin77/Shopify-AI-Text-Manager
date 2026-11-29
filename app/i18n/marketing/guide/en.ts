@@ -742,6 +742,8 @@ export const guideEn: GuideCopy = {
           heading: "Showing them in the shop",
           paragraphs: [
             "For visitors to see the variant galleries, switch on the “Variant gallery” app embed in the theme editor. It adopts your theme gallery's settings. If two galleries appear on top of each other, enter your theme gallery's CSS selector in the embed.",
+            "In another language, the variant gallery in the shop prefers the translated alt text from the product's own images where it is available; otherwise the alt text stays as it was. For a variant's main image its own alt text is used where possible, otherwise the variant title. Images that exist only in your file library still show the alt text of your main language.",
+            "The order of the images in the shop follows your arrangement in the image manager; links and 3D models appear at their position between the images.",
           ],
         },
       ],

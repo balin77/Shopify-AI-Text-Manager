@@ -750,6 +750,8 @@ export const guideDe: GuideCopy = {
           heading: "Im Shop anzeigen",
           paragraphs: [
             "Damit Besucher die Varianten-Galerien sehen, schalten Sie die App-Einbettung „Varianten-Galerie“ im Theme-Editor ein. Sie übernimmt die Einstellungen Ihrer Theme-Galerie. Erscheinen zwei Galerien übereinander, tragen Sie in der Einbettung den CSS-Selektor der Galerie Ihres Themes ein.",
+            "In einer Fremdsprache nimmt die Varianten-Galerie im Shop für ein Bild bevorzugt den übersetzten Alt-Text aus den Produktbildern, sofern er dort verfügbar ist; sonst bleibt der bisherige Alt-Text. Für das Hauptbild einer Variante wird nach Möglichkeit sein eigener Alt-Text verwendet, sonst der Titel der Variante. Bilder, die nur in Ihrer Dateibibliothek liegen, zeigen weiterhin den Alt-Text Ihrer Hauptsprache.",
+            "Die Reihenfolge der Bilder im Shop entspricht Ihrer Anordnung im Bildmanager; Links und 3D-Modelle erscheinen an ihrer Position zwischen den Bildern.",
           ],
         },
       ],
