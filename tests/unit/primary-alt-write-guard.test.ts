@@ -34,6 +34,12 @@ interface Entry {
 }
 
 const ALLOWLIST: Record<string, Entry> = {
+  "app/services/localized-media/alt-timing-probe.server.ts": {
+    why:
+      "Owner measurement probe (dev build only): writes a marker alt and restores the ORIGINAL value in a finally, " +
+      "so the primary text never ends changed and there is nothing to repair.",
+    requires: ["restore"],
+  },
   "app/actions/product/update.actions.ts": {
     why: "The product editor's save (productUpdateMedia): purges or re-translates the changed alts of the images it wrote.",
     requires: ["repairChangedProductAlts"],
