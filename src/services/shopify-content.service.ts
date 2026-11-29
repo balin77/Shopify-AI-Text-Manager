@@ -1881,17 +1881,56 @@ export class ShopifyContentService {
           (!!changePolicy?.purgeUnreconciledSurfaces ||
             !!changePolicy?.autoTranslateExternalChanges));
       let foreignLocales: string[] = [];
+      // The lookup failed twice (M4): the work is deferred or reported below
+      // instead of silently dropped.
+      let shopLocalesUnreadable = false;
+      let localesDeferred = false;
       if (needsForeignLocales) {
-        try {
-          const { shopLocales } = await this.loadShopLocales();
-          foreignLocales = shopLocales
-            .filter((l: { locale: string; primary: boolean; published: boolean }) => !l.primary)
-            .map((l: { locale: string }) => l.locale);
-        } catch (localeError: unknown) {
-          loggers.translation('warn', '[updateContent] Could not load shop locales — translations left untouched', {
+        let lastLocaleError: unknown = null;
+        for (let attempt = 0; attempt < 2 && !foreignLocales.length && !shopLocalesUnreadable; attempt++) {
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 600));
+          try {
+            const { shopLocales } = await this.loadShopLocales();
+            if (!Array.isArray(shopLocales) || shopLocales.length === 0) throw new Error('empty shop locale list');
+            foreignLocales = shopLocales
+              .filter((l: { locale: string; primary: boolean; published: boolean }) => !l.primary)
+              .map((l: { locale: string }) => l.locale);
+            // A shop with only its primary locale answered fine: nothing to do.
+            if (foreignLocales.length === 0) break;
+          } catch (localeError: unknown) {
+            lastLocaleError = localeError;
+          }
+          if (attempt === 1 && lastLocaleError && foreignLocales.length === 0) shopLocalesUnreadable = true;
+        }
+        if (shopLocalesUnreadable) {
+          loggers.translation('warn', '[updateContent] Could not load shop locales after a second try — translations not updated', {
             resourceId,
-            error: localeError instanceof Error ? localeError.message : String(localeError),
+            error: lastLocaleError instanceof Error ? lastLocaleError.message : String(lastLocaleError),
           });
+          if (changePolicy?.autoTranslateExternalChanges) {
+            const { deferToRetryAllLocales } = await import(
+              '../../app/services/translations/shop-locales-resilient.server'
+            );
+            const kind =
+              resourceType === 'Collection' ? 'collection'
+              : resourceType === 'Blog' || resourceType === 'Article' ? 'blog'
+              : 'page';
+            if (changedTranslationKeys.length > 0) {
+              await deferToRetryAllLocales({ shop, resourceId, resourceType, contentKind: kind, keys: changedTranslationKeys });
+              localesDeferred = true;
+            }
+            // The featured image's alt rides on its own retry row.
+            if (featuredAltChanged) {
+              await deferToRetryAllLocales({
+                shop,
+                resourceId: `${resourceId}#featuredAlt`,
+                resourceType,
+                contentKind: kind,
+                keys: ['alt'],
+              });
+              localesDeferred = true;
+            }
+          }
         }
       }
 
@@ -1919,7 +1958,13 @@ export class ShopifyContentService {
       // Delete translations for changed fields across ALL foreign locales.
       // With the purge off the old translations stay and Shopify flags them
       // "outdated" in its own editor instead.
-      let purgeWarning: string | undefined;
+      let purgeWarning: string | undefined = shopLocalesUnreadable
+        ? (localesDeferred
+            ? "Saved, but the shop's languages could not be read, so the translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
+            : (changedTranslationKeys.length > 0 || featuredAltChanged)
+              ? "Saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live in Shopify - please save again."
+              : undefined)
+        : undefined;
       // Keys whose MARKET overrides that purge cleared (reported to the page).
       let marketPurgedKeys: string[] = [];
       if (purgeChangedFields && changedTranslationKeys.length > 0 && foreignLocales.length > 0) {

@@ -75,3 +75,37 @@ describe("saveImageAltTextPrimary — the image manager's alt save repairs trans
     expect(repairAltsAfterWrite).not.toHaveBeenCalled();
   });
 });
+
+describe("saveImageAltTextPrimary - the echo rule (L4)", () => {
+  it("a top-level errors array is a failed save, not a success", async () => {
+    const { admin, db } = setup();
+    admin.graphql.mockResolvedValueOnce({ json: async () => ({ errors: [{ message: "Throttled" }], data: null }) } as never);
+    const result = await saveImageAltTextPrimary({ admin: admin as never, db: db as never, shop: "s", mediaId: MEDIA, altText: "x" });
+    expect(result).toMatchObject({ saved: false, userErrors: ["Throttled"] });
+    expect(db.productImage.updateMany).not.toHaveBeenCalled();
+    expect(repairAltsAfterWrite).not.toHaveBeenCalled();
+  });
+
+  it("userErrors: [] without the echoed file is accepted-not-stored: nothing mirrored or repaired", async () => {
+    const { admin, db } = setup();
+    admin.graphql.mockResolvedValueOnce({ json: async () => ({ data: { fileUpdate: { files: [], userErrors: [] } } }) });
+    const result = await saveImageAltTextPrimary({ admin: admin as never, db: db as never, shop: "s", mediaId: MEDIA, altText: "x" });
+    expect(result.saved).toBe(false);
+    expect(db.productImage.updateMany).not.toHaveBeenCalled();
+    expect(repairAltsAfterWrite).not.toHaveBeenCalled();
+  });
+
+  it("an echo with another alt is no confirmation either", async () => {
+    const { admin, db } = setup("something else");
+    const result = await saveImageAltTextPrimary({ admin: admin as never, db: db as never, shop: "s", mediaId: MEDIA, altText: "x" });
+    expect(result.saved).toBe(false);
+    expect(repairAltsAfterWrite).not.toHaveBeenCalled();
+  });
+
+  it("a null payload (data.fileUpdate null) is no confirmation", async () => {
+    const { admin, db } = setup();
+    admin.graphql.mockResolvedValueOnce({ json: async () => ({ data: { fileUpdate: null } }) } as never);
+    const result = await saveImageAltTextPrimary({ admin: admin as never, db: db as never, shop: "s", mediaId: MEDIA, altText: "x" });
+    expect(result.saved).toBe(false);
+  });
+});

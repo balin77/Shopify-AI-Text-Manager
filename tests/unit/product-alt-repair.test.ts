@@ -23,13 +23,14 @@ const policy = { purgeOnPrimaryChange: false, purgeUnreconciledSurfaces: false, 
 vi.mock("~/services/translations/translation-change-policy.server", () => ({
   loadTranslationChangePolicy: vi.fn(async () => policy),
 }));
-vi.mock("~/services/sync-utils", () => ({
-  fetchShopLocales: vi.fn(async () => [
-    { locale: "de", primary: true, published: true },
-    { locale: "en", primary: false, published: true },
-    { locale: "fr", primary: false, published: false },
-  ]),
-}));
+const fetchShopLocales = vi.fn(async () => [
+  { locale: "de", primary: true, published: true },
+  { locale: "en", primary: false, published: true },
+  { locale: "fr", primary: false, published: false },
+]);
+vi.mock("~/services/sync-utils", () => ({ fetchShopLocales }));
+const enqueueTranslationRetry = vi.fn(async () => undefined);
+vi.mock("~/services/translations/translation-retry.server", () => ({ enqueueTranslationRetry }));
 const removeAndVerifyAcrossLocales = vi.fn(async (_g: unknown, _id: string, _k: string[], locales: string[]) => ({
   confirmedPairs: new Set(locales.map((l) => `${l}\u0000alt`)),
   userErrors: [],
@@ -494,5 +495,35 @@ describe("repairAltRemainingLocales (accept-and-translate, M8)", () => {
     expect(purgeMarketOverrides).not.toHaveBeenCalled();
     expect(removeAndVerifyAcrossLocales).not.toHaveBeenCalled();
     expect(reconcileAfterPrimarySave).not.toHaveBeenCalled();
+  });
+});
+
+describe("M4: the shop languages are unreadable", () => {
+  const snap = new Map([["gid://shopify/MediaImage/1", { imageId: "a", productId: "p1", altText: "alt", productTitle: "One" }]]);
+  it("a second read saves the repair; two failures with auto-translate on queue the medium for every locale", async () => {
+    const { gateway, db } = deps();
+    const fresh = [
+      { locale: "de", primary: true, published: true },
+      { locale: "en", primary: false, published: true },
+    ];
+    fetchShopLocales.mockRejectedValueOnce(new Error("429")).mockResolvedValueOnce(fresh);
+    policy.autoTranslateExternalChanges = true;
+    const ids = await repairAltsAfterWrite({ gateway: gateway as never, db: db as never, shop: "s", snapshot: snap, written: [{ mediaId: "gid://shopify/MediaImage/1", alt: "neu" }] });
+    expect(ids).toEqual(["t1"]);
+
+    vi.clearAllMocks();
+    fetchShopLocales.mockRejectedValue(new Error("down"));
+    const none = await repairAltsAfterWrite({ gateway: gateway as never, db: db as never, shop: "s", snapshot: snap, written: [{ mediaId: "gid://shopify/MediaImage/1", alt: "neu" }] });
+    expect(none).toEqual([]);
+    expect(reconcileAfterPrimarySave).not.toHaveBeenCalled();
+    expect(enqueueTranslationRetry).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: "gid://shopify/MediaImage/1", resourceType: "MediaImage", pairs: [{ key: "alt", locale: "*" }] }),
+    );
+    fetchShopLocales.mockReset();
+    fetchShopLocales.mockResolvedValue([
+      { locale: "de", primary: true, published: true },
+      { locale: "en", primary: false, published: true },
+      { locale: "fr", primary: false, published: false },
+    ]);
   });
 });

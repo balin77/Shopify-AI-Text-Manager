@@ -986,6 +986,57 @@ async function updateTranslatedProduct(
  * Also deletes translations for changed fields in all foreign languages
  */
 /**
+ * The shop's languages could not be read (twice): with the auto-translation on,
+ * the product's changed fields and the changed alt texts go on the retry list
+ * for EVERY foreign locale, resolved at retry time (M4,
+ * shop-locales-resilient.server.ts) - the save used to do nothing and say
+ * nothing. Never throws.
+ */
+async function deferProductRepairsAfterLocaleFailure(args: {
+  db: PrismaClient;
+  shop: string;
+  productId: string;
+  title: string;
+  policy: TranslationChangePolicy | null | undefined;
+  changedFields: readonly string[];
+  changedAltTextIndices: readonly number[];
+  params: UpdateProductParams;
+}): Promise<void> {
+  try {
+    if (!args.policy?.autoTranslateExternalChanges) return;
+    const { deferToRetryAllLocales, deferAltsToRetryAllLocales } = await import(
+      "~/services/translations/shop-locales-resilient.server"
+    );
+    const keys = args.changedFields
+      .map((field) => FIELD_TO_TRANSLATION_KEY[field])
+      .filter((key): key is string => !!key);
+    await deferToRetryAllLocales({
+      shop: args.shop,
+      resourceId: args.productId,
+      resourceType: "Product",
+      contentKind: "product",
+      resourceTitle: args.title,
+      keys,
+    });
+    if (args.changedAltTextIndices.length > 0) {
+      const dbProduct = await args.db.product.findUnique({
+        where: { shop_id: { shop: args.shop, id: args.productId } },
+        include: { images: { orderBy: { position: "asc" } } },
+      });
+      const mediaIds = args.changedAltTextIndices
+        .map((index) => dbProduct?.images?.[index]?.mediaId ?? "")
+        .filter((id) => !!id);
+      await deferAltsToRetryAllLocales(args.shop, mediaIds, args.title);
+    }
+  } catch (error: unknown) {
+    loggers.product("warn", "Could not queue the repairs for a shop whose languages are unreadable", {
+      productId: args.productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
  * The repair of the alt texts a primary save wrote: purge or re-translate, by
  * the ONE implementation the image manager's per-image save calls too
  * (product-alt-repair.server.ts). Shared by `updatePrimaryProduct`'s normal end
@@ -1064,8 +1115,22 @@ async function repairAltsAfterAbortedPrimaryUpdate(args: {
   try {
     const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
     const policy = await loadTranslationChangePolicy(args.shop, args.db);
-    const { fetchShopLocales } = await import("~/services/sync-utils");
-    const shopLocales = await fetchShopLocales(args.gateway.graphql.bind(args.gateway));
+    const { readShopLocalesResilient } = await import("~/services/translations/shop-locales-resilient.server");
+    const shopLocales = await readShopLocalesResilient(args.gateway.graphql.bind(args.gateway));
+    if (!shopLocales) {
+      // M4: two reads failed - the changed alts go on the retry list.
+      await deferProductRepairsAfterLocaleFailure({
+        db: args.db,
+        shop: args.shop,
+        productId: args.productId,
+        title: args.productId,
+        policy,
+        changedFields: [],
+        changedAltTextIndices: args.changedAltTextIndices,
+        params: args.params,
+      });
+      return [];
+    }
     const foreignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);
     const primaryLocale = shopLocales.find((l) => l.primary)?.locale ?? "";
     const retranslate = altRepairRetranslates(policy, foreignLocales, primaryLocale);
@@ -1551,20 +1616,39 @@ async function updatePrimaryProduct(
   // group - and the `products/update` webhook is the only reconciler left.
   const contentRepairWanted =
     changedFields.length > 0 && !!changePolicy?.autoTranslateExternalChanges;
+  // The shop's languages could not be read, even after a second try (M4).
+  let shopLocalesUnreadable = false;
   if ((changedAltTextIndices.length > 0 || contentRepairWanted) && changePolicy) {
     try {
-      const { fetchShopLocales } = await import("~/services/sync-utils");
-      const shopLocales = await fetchShopLocales(gateway.graphql.bind(gateway));
-      altForeignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);
-      altPrimaryLocale = shopLocales.find((l) => l.primary)?.locale ?? "";
+      const { readShopLocalesResilient } = await import("~/services/translations/shop-locales-resilient.server");
+      const shopLocales = await readShopLocalesResilient(gateway.graphql.bind(gateway));
+      if (shopLocales) {
+        altForeignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);
+        altPrimaryLocale = shopLocales.find((l) => l.primary)?.locale ?? "";
+      } else {
+        shopLocalesUnreadable = true;
+      }
     } catch (localeError: unknown) {
       // Non-fatal: the primary write has already gone through, so throwing here
       // would report a completed save as failed.
+      shopLocalesUnreadable = true;
       loggers.product("warn", "Could not load shop locales — alt-text translations untouched", {
         productId,
         error: localeError instanceof Error ? localeError.message : String(localeError),
       });
     }
+  }
+  if (shopLocalesUnreadable) {
+    await deferProductRepairsAfterLocaleFailure({
+      db,
+      shop,
+      productId,
+      title: (data.data.productUpdate.product?.title as string) || productId,
+      policy: changePolicy,
+      changedFields,
+      changedAltTextIndices,
+      params,
+    });
   }
   // The budget slot is taken only now that it is known a run CAN start (it
   // needs a foreign locale); a single-language shop never spends one.
@@ -1584,6 +1668,13 @@ async function updatePrimaryProduct(
   // Warnings the purge below raises. The primary write has already succeeded,
   // so they travel as `warning` on a successful answer, never as a failure.
   const purgeWarnings: string[] = [];
+  if (shopLocalesUnreadable && (hasTranslatableChange || changedAltTextIndices.length > 0)) {
+    purgeWarnings.push(
+      changePolicy?.autoTranslateExternalChanges
+        ? "The primary text was saved, but the shop's languages could not be read, so its translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
+        : "The primary text was saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify — please save again.",
+    );
+  }
   // Translation keys whose MARKET overrides the purge below really cleared; the
   // answer names the matching editor fields so the page hides market values
   // only where Shopify no longer serves them.
