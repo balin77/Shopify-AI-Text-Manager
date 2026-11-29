@@ -3998,6 +3998,83 @@ describe("featured-image alt of a collection / article reconciled from outside (
     expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 
+  it("a refusal that only the repair's own gate raises takes the claim back even with the daily limit spent", async () => {
+    policy.autoTranslateDailyLimit = 1;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 1 });
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    gate.refusal = "budgetExceeded";
+    gate.pass = 1;
+
+    const result = await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      `gid://shopify/Collection/${++nextProductId}12`,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(result.managedStandDown).toBe("budgetExceeded");
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls[1][0].where.digests).toEqual({ equals: { alt: NEW } });
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("a managed refusal INSIDE the detached run hands the alt's claim back (refreshes are not the retry list's)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    ai.translateValues = vi.fn(async () => {
+      throw new ManagedAiRefusedError("budgetExceeded");
+    });
+
+    await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      `gid://shopify/Collection/${++nextProductId}13`,
+    );
+    await awaitDetachedRetranslations();
+
+    expect(shopify.removeCalls).toEqual([]);
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].data.digests).toEqual({ alt: NEW });
+    expect(calls[1][0].where.digests).toEqual({ equals: { alt: NEW } });
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+  });
+
+  it("a run that cannot START hands the alt's claim back", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    db.task.create.mockRejectedValueOnce(new Error("connection pool exhausted"));
+
+    await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      `gid://shopify/Collection/${++nextProductId}14`,
+    );
+    await awaitDetachedRetranslations();
+
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0].data.digests).toEqual({ alt: OLD });
+  });
+
+  it("a run that delivered stays claimed — nothing is handed back", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    await run(
+      {
+        client: imageHolding({ de: ["alt"] }),
+        rows: [{ key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true }],
+      },
+      `gid://shopify/Collection/${++nextProductId}15`,
+    );
+    await awaitDetachedRetranslations();
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+  });
+
   it("without a primary locale nothing is translated and nothing is written", async () => {
     db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
     const result = await run({ sourceLocale: undefined });

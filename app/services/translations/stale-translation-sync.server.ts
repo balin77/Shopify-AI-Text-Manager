@@ -108,6 +108,39 @@ export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translation
  * adds the EVIDENCE the sync-side detection needs on top of it; the in-app save
  * carries none of that, because it is the change event itself.
  */
+export type UndeliveredReason = "managedRefusal" | "startFailed" | "runFailed" | "notDelivered";
+
+/**
+ * The ONE hand-back of a primary-baseline claim: a compare-and-swap that
+ * restores `previous` only while the row still holds exactly what the claim
+ * wrote (`claimed`), so a newer baseline (another event, an own save) is never
+ * overwritten. Best-effort, never throws; returns whether it restored.
+ */
+export async function rollbackBaselineClaim(params: {
+  shop: string;
+  baselineId: string;
+  previous: Readonly<Record<string, string>>;
+  claimed: Readonly<Record<string, string>>;
+  db?: typeof import("../../db.server").db | null;
+}): Promise<boolean> {
+  try {
+    const db = params.db ?? (await import("../../db.server")).db;
+    const { count } = await db.primaryDigestBaseline.updateMany({
+      where: { shop: params.shop, resourceId: params.baselineId, digests: { equals: params.claimed } },
+      data: { digests: params.previous },
+    });
+    return count === 1;
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not hand the baseline claim back", {
+      context: "StaleTranslations",
+      shop: params.shop,
+      resourceId: params.baselineId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 export interface RepairTarget {
   /** Anything with `.graphql` — `admin` or an existing gateway. */
   client: ShopifyGraphQLClient;
@@ -229,6 +262,22 @@ export interface RepairTarget {
    * shop.
    */
   handleRedirect?: HandleRedirectResolver;
+  /**
+   * UNDELIVERED HOOK — called by the detached run (after it started) with what
+   * it could NOT deliver and why, so a caller that advanced a PRIMARY BASELINE
+   * claim for this move can hand it back. Never throws (a throwing hook is
+   * swallowed and logged); not awaited for the run's bookkeeping beyond itself.
+   *
+   * `reason`: "managedRefusal" (nothing was tried), "startFailed" (the run could
+   * not start), "runFailed" (the run threw, outcome unknown) — `entries` is then
+   * EVERYTHING the run was handed — and "notDelivered" (some entries failed;
+   * `entries` is only those). FILL entries (`entry.filled`) are covered by the
+   * retry list, which fills EMPTY locales, so a hook only needs to act when
+   * `entries` holds a non-filled one: a REFRESH of an existing translation is
+   * not the retry list's job, and with the claim left advanced it is never
+   * provable again. Use `rollbackBaselineClaim` as the hand-back.
+   */
+  onUndelivered?: (entries: readonly StaleTranslation[], reason: UndeliveredReason) => Promise<void>;
 }
 
 /**
@@ -1641,11 +1690,6 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   if (outcome.managedStandDown) {
     for (const key of Object.keys(primaryContent)) baseline.held.add(key);
     baseline.rollback = true;
-  } else if (outcome.startFailed && baseline.claimed) {
-    // The run could not even start after we claimed the move: nothing was
-    // translated, so the claim is taken back like a stand-down's.
-    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
-    baseline.rollback = true;
   }
 
   // AFTER the decision, on every path that reached one — including "nothing
@@ -1669,6 +1713,25 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     );
   }
   return outcome;
+}
+
+/** Call a target's `onUndelivered` hook; a throw never escapes. */
+async function notifyUndelivered(
+  target: RepairTarget,
+  entries: readonly StaleTranslation[],
+  reason: UndeliveredReason,
+): Promise<void> {
+  if (!target.onUndelivered || entries.length === 0) return;
+  try {
+    await target.onUndelivered(entries, reason);
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] onUndelivered hook failed", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /** Take a claim this run won back (every key held, conditional on what the
@@ -1992,7 +2055,29 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       autoTranslate: policy.autoTranslateExternalChanges,
     });
 
-    return await repairStaleTranslations(await withHandleResolver(params, policy), stale, policy, {
+    // The DETACHED run reports what it could not deliver (`onUndelivered`), so
+    // a claim we won can be handed back for a surface that has no retry for
+    // refreshes. Settled against what the claim wrote.
+    const repairParams: ReconcileParams =
+      surface && baseline.claimed && baseline.original !== null
+        ? {
+            ...params,
+            // A featured alt's refreshes live on its baseline row alone: hand
+            // the claim back when anything non-fill went undelivered.
+            onUndelivered: async (entries) => {
+              if (entries.every((entry) => entry.filled)) return;
+              await rollbackBaselineClaim({
+                shop,
+                baselineId: baseline.id,
+                previous: baseline.original ?? {},
+                claimed: baseline.stored ?? {},
+                db: baseline.db,
+              });
+            },
+          }
+        : params;
+
+    return await repairStaleTranslations(await withHandleResolver(repairParams, policy), stale, policy, {
       keys: [...new Set(stale.map((entry) => entry.key))],
       // Every locale this shop could hold an override in: the rows the sync
       // fetched (all layers, so a market-only locale is in there) plus the
@@ -3707,8 +3792,11 @@ async function repairStaleTranslations(
           } else if (!superseded) {
             await deferManagedRefusal(target, retranslate, outcome.managedRefusal);
           }
+          await notifyUndelivered(target, retranslate, "managedRefusal");
           return;
         }
+        if (outcome.startFailed) await notifyUndelivered(target, retranslate, "startFailed");
+        else if (!superseded && outcome.failed.length > 0) await notifyUndelivered(target, outcome.failed, "notDelivered");
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
         // their value is newer than anything decided here.
@@ -3726,6 +3814,7 @@ async function repairStaleTranslations(
           error: error instanceof Error ? error.message : String(error),
         });
         await recordUndelivered(target, retranslate, retranslate, "run_failed");
+        await notifyUndelivered(target, retranslate, "runFailed");
       }
     };
 
