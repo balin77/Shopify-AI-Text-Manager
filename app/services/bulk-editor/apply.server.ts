@@ -901,6 +901,20 @@ async function invalidateStaleImageAltTranslations(
           });
       if (collected) return;
     }
+    // Auto-translate is on but no repair run was taken (the group cap, or no
+    // primary locale): the alt this save wrote still has to reach the baseline,
+    // or the `products/update` webhook of this very save proves our own change
+    // and starts the translation the cap refused.
+    if (autoTranslate) {
+      try {
+        const { recordOwnMediaAltBaselines } = await import("../translations/stale-translation-sync.server");
+        await recordOwnMediaAltBaselines(gateway, deps.shop, [
+          { mediaId, ...(expectedAlt !== undefined ? { expected: expectedAlt } : {}) },
+        ]);
+      } catch {
+        // best-effort
+      }
+    }
     if (!deps.purgeStaleSubResourceTranslations) return;
 
     // The market layer, before the global lookup's early exit — two stores, the

@@ -2024,6 +2024,69 @@ describe("a group spanning several resources (sub-resources)", () => {
         expect(row.create.pairs.map((p: any) => p.locale).sort()).toEqual(["de", "fr"]);
       });
 
+      describe("this entrance NEVER deletes (neverPurge)", () => {
+        const refresh = () => [altEntry(MEDIA, "fr")]; // an existing, outdated translation
+        const run = (extra: Record<string, unknown>) =>
+          repairStaleTranslations(
+            target({ ...altRepairLocks(PRODUCT, [MEDIA]), recheckBeforeWrite: true, ...extra }) as never,
+            refresh(),
+            // auto-translate on AND the deletion answer on: every purge gate open
+            { ...policy, autoTranslateExternalChanges: true, purgeOnPrimaryChange: true, purgeUnreconciledSurfaces: true } as never,
+            { keys: ["alt"], locales: ["fr"] },
+          );
+
+        it("a re-check that cannot answer deletes NOTHING", async () => {
+          translated = { fr: [MEDIA] };
+          const base = (target() as any).client.graphql;
+          const client = {
+            graphql: vi.fn(async (q: string, o?: any) =>
+              q.includes("localeStatesPresent") ? { json: async () => ({ errors: [{ message: "Throttled" }] }) } : base(q, o),
+            ),
+          };
+          await run({ client, neverPurge: true });
+          await awaitDetachedRetranslations();
+          expect(shopify.registerCalls).toEqual([]);
+          expect(shopify.removeCalls).toEqual([]);
+          expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
+        });
+
+        it("a failing AI deletes NOTHING - the same failure DOES purge without the flag (the flag is what protects)", async () => {
+          translated = { fr: [MEDIA] };
+          ai.translateValues = vi.fn(async () => {
+            throw new Error("provider down");
+          });
+          await run({ neverPurge: true });
+          await awaitDetachedRetranslations();
+          expect(shopify.removeCalls).toEqual([]);
+
+          await run({});
+          await awaitDetachedRetranslations();
+          expect(shopify.removeCalls.length).toBeGreaterThan(0);
+        });
+      });
+
+      it("a run whose entries were ALL superseded by a later save ends as completed, not failed", async () => {
+        const product = `${PRODUCT}-sup`;
+        translated = {};
+        const locks = altRepairLocks(product, [MEDIA]);
+        ai.translateValues = vi.fn(async (values: string[]) => {
+          markTranslationSaved(locks.entryLockOf(MEDIA));
+          return values.map((v) => `${v}!`);
+        });
+        db.task.update.mockClear();
+        await repairStaleTranslations(
+          target({ resourceId: product, ...locks, mirror: productImageAltMirror(SHOP, product) }) as never,
+          [altEntry(MEDIA, "fr", { filled: true })],
+          policy as never,
+          { keys: ["alt"], locales: ["fr"] },
+        );
+        await awaitDetachedRetranslations();
+        expect(shopify.registerCalls).toEqual([]);
+        const finals = (db.task.update.mock.calls as any[][]).map((c) => c[0].data.status).filter(Boolean);
+        expect(finals.at(-1)).toBe("completed");
+        expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+      });
+
       it("recordOwnMediaAltBaselines writes the digest of the text that is there now", async () => {
         db.primaryDigestBaseline.upsert.mockClear();
         await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "Alt neu" }]);
@@ -2160,6 +2223,35 @@ describe("a group spanning several resources (sub-resources)", () => {
       // The PRODUCT mirror: the cache row is resolved from (product, media).
       expect(db.productImage.findMany).toHaveBeenCalled();
       expect(db.contentTranslation.upsert).not.toHaveBeenCalled();
+    });
+
+    it("retry of a PRODUCT medium advances the image's alt baseline and books the unit on the PRODUCT, once for its siblings", async () => {
+      policy.autoTranslateDailyLimit = 10;
+      const product = "gid://shopify/Product/9777";
+      db.productImage.findMany.mockResolvedValue([{ productId: product, product: { title: "Box" } }] as never);
+      db.primaryDigestBaseline.upsert.mockClear();
+      db.autoTranslateFillBudget.updateMany.mockClear();
+      const run = (media: string) =>
+        retryAutoTranslation({
+          ...(retryRow({ reason: "limit" }) as any),
+          client: retryClient({ present: ["de"] }),
+          resourceId: media,
+          resourceType: "MediaImage",
+          contentKind: "product",
+        });
+      await run("gid://shopify/MediaImage/9001");
+      await awaitDetachedRetranslations();
+      await run("gid://shopify/MediaImage/9002");
+      await awaitDetachedRetranslations();
+      expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { shop_resourceId: { shop: SHOP, resourceId: "gid://shopify/MediaImage/9001" } },
+          update: { digests: { alt: NEW } },
+        }),
+      );
+      expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledTimes(2);
+      // ONE unit for the product, not one per image.
+      expect(db.autoTranslateFillBudget.updateMany).toHaveBeenCalledTimes(1);
     });
 
     it("retry of a LIBRARY file writes the library mirror", async () => {

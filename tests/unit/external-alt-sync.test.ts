@@ -368,3 +368,13 @@ describe("our own saves are never proven twice", () => {
     expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
   });
 });
+
+describe("the marks of the save paths are the keys a repair watches", () => {
+  it("the image manager's foreign alt save marks the bare MediaImage id (global layer) - the key a run watches per entry", async () => {
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync("app/actions/content/alt-text.action.ts", "utf8");
+    expect(source).toContain("markTranslationSaved(dbImage.mediaId)");
+    expect(source).toContain("markTranslationSaved(marketId ? marketLayerLockId(mediaId) : mediaId)");
+    // A market write marks the market variant, which a run (global rows only) deliberately does not watch.
+  });
+});

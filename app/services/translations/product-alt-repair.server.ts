@@ -88,7 +88,28 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
   const retranslate =
     params.allowRetranslate !== false && altRepairRetranslates(policy, foreignLocales, primaryLocale);
   const purge = retranslate ? policy.purgeOnPrimaryChange : policy.purgeUnreconciledSurfaces;
-  if (!retranslate && !purge) return {};
+  /** Auto-translate ON but nothing translates here: the digest we wrote must
+   *  still reach the baseline, or the webhook of this very write proves it. */
+  const recordOwnBaselines = async () => {
+    if (!policy.autoTranslateExternalChanges) return;
+    try {
+      const { recordOwnMediaAltBaselines } = await import("./stale-translation-sync.server");
+      await recordOwnMediaAltBaselines(
+        gateway,
+        shop,
+        changes.filter((c) => !!c.mediaId).map((c) => ({
+          mediaId: c.mediaId as string,
+          ...(typeof c.alt === "string" ? { expected: c.alt } : {}),
+        })),
+      );
+    } catch {
+      // Best-effort; logged inside.
+    }
+  };
+  if (!retranslate && !purge) {
+    await recordOwnBaselines();
+    return {};
+  }
   // The product sync's shield — watched by no repair, so marking it never
   // aborts a sibling run (translation-locks.shared.ts).
   markTranslationSaved(altTextSyncShieldId(productId));
@@ -103,21 +124,7 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
     // the alt digest we just wrote still has to reach the baseline, or the
     // `products/update` webhook of this very write proves our own change and
     // starts the translation the budget refused.
-    if (policy.autoTranslateExternalChanges) {
-      try {
-        const { recordOwnMediaAltBaselines } = await import("./stale-translation-sync.server");
-        await recordOwnMediaAltBaselines(
-          gateway,
-          shop,
-          changes.filter((c) => !!c.mediaId).map((c) => ({
-            mediaId: c.mediaId as string,
-            ...(typeof c.alt === "string" ? { expected: c.alt } : {}),
-          })),
-        );
-      } catch {
-        // Best-effort; logged inside.
-      }
-    }
+    await recordOwnBaselines();
     return {};
   }
 

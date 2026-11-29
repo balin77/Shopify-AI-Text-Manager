@@ -62,16 +62,16 @@ function admin() {
         json: async () => ({
           data: {
             translatableResourcesByIds: {
-              edges: [
-                {
-                  node: {
-                    resourceId: "gid://shopify/MediaImage/111",
-                    translatableContent: [{ key: "alt", value: "Neuer Alt", digest: "D-alt" }],
-                    translations:
-                      locale === "en" ? [{ key: "alt", value: "Old alt", outdated: true }] : [{ key: "alt", value: null, outdated: null }],
-                  },
+              edges: (opts?.variables?.resourceIds ?? ["gid://shopify/MediaImage/111"]).map((id: string) => ({
+                node: {
+                  resourceId: id,
+                  ...(opts?.variables?.withSource === false
+                    ? {}
+                    : { translatableContent: [{ key: "alt", value: "Neuer Alt", digest: "D-alt" }] }),
+                  translations:
+                    locale === "en" ? [{ key: "alt", value: "Old alt", outdated: true }] : [{ key: "alt", value: null, outdated: null }],
                 },
-              ],
+              })),
             },
           },
         }),
@@ -94,6 +94,20 @@ describe("syncProduct and the external alt entrance", () => {
       expect(query).toContain("translatableContent");
       expect(query).toContain("outdated");
     }
+  });
+
+  it("the alt SOURCE is read only by a change event, and only until every image has answered", async () => {
+    const withSource = async (opts: any) => {
+      const a = admin();
+      await new ProductSyncService(a as any, SHOP).syncProduct(PRODUCT, false, opts);
+      return (a.graphql.mock.calls as any[][])
+        .filter((c) => String(c[0]).includes("query getMediaImageTranslationsBulk"))
+        .map((c) => c[1].variables.withSource);
+    };
+    expect((await withSource({})).every((v: boolean) => v === false)).toBe(true);
+    const flags = await withSource({ reconcileTranslations: true });
+    expect(flags[0]).toBe(true);
+    expect(flags.slice(1).every((v: boolean) => v === false)).toBe(true);
   });
 
   it("a CHANGE EVENT hands the source, the rows and the unread locales over", async () => {

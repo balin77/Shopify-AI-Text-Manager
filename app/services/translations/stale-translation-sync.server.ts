@@ -190,6 +190,17 @@ export interface RepairTarget {
    */
   recheckBeforeWrite?: boolean;
   /**
+   * This entrance NEVER deletes: no inline purge and no fallback purge for what
+   * the AI could not deliver, and a re-check that cannot answer is no removal
+   * either ("a failed READ is not a removal"). For the entrance that did not
+   * author the change (external alt texts): it sees a digest move, not the
+   * merchant's intent, so a throttled read or a failed AI call must leave the
+   * stale translation exactly where it is. What it could not deliver goes on
+   * the retry list (which only FILLS empty locales - a refresh that failed
+   * stays undone until the next change; stated in KNOWN_ISSUES).
+   */
+  neverPurge?: boolean;
+  /**
    * Set when this repair IS a retry from the retry list
    * (translation-retry.server.ts): the run then SETTLES that row with what it
    * could not deliver, instead of putting it on the list a second time.
@@ -3535,7 +3546,7 @@ export async function repairStaleTranslations(
   }
 
   let removed = 0;
-  if (mayPurge && toPurge.length > 0) {
+  if (mayPurge && !target.neverPurge && toPurge.length > 0) {
     removed = await purgeStaleEntries(gateway, target, mirror, toPurge);
     // Protect what we just changed from a racing webhook sync that re-fetches
     // Shopify before it is consistent again — under the SAME key as every other
@@ -3648,6 +3659,7 @@ export async function repairStaleTranslations(
         // event repairs whatever is genuinely still stale.
         if (
           mayPurge &&
+          !target.neverPurge &&
           !outcome.startFailed &&
           failedLive.length > 0 &&
           !superseded
@@ -3913,6 +3925,20 @@ async function recordUndelivered(
   }
 }
 
+/** Products whose daily unit a retry row already booked today (in-process; resets on a new UTC day). */
+const retryUnits = { day: "", keys: new Set<string>() };
+function retryUnitBookedToday(shop: string, owner: string): boolean {
+  if (retryUnits.day !== utcDay()) return false;
+  return retryUnits.keys.has(`${shop}${IN_FLIGHT_SEP}${owner}`);
+}
+function retryUnitBooked(shop: string, owner: string): void {
+  if (retryUnits.day !== utcDay()) {
+    retryUnits.day = utcDay();
+    retryUnits.keys.clear();
+  }
+  retryUnits.keys.add(`${shop}${IN_FLIGHT_SEP}${owner}`);
+}
+
 /**
  * One retry from the retry list. Re-reads the resource from SHOPIFY — the row
  * says what was owed, not what is true now — and FILLS each stored (key,
@@ -4109,14 +4135,27 @@ export async function retryAutoTranslation(params: {
   // on first sight — a retry is not a way around the merchant's cap.
   const dailyLimit = policy.autoTranslateDailyLimit;
   if (dailyLimit !== null && params.reason === "limit") {
-    const granted = await reserveFirstFillBudget(shop, resourceId, null, dailyLimit);
-    if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+    // An alt row's unit belongs to the PRODUCT (the first treatment books one
+    // per product, however many images moved): the first row of a product that
+    // reaches here today books it, its siblings ride along.
+    const unitOwner = alt ? alt.target.resourceId : resourceId;
+    if (!alt || !retryUnitBookedToday(shop, unitOwner)) {
+      const granted = await reserveFirstFillBudget(shop, unitOwner, null, dailyLimit);
+      if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+      if (alt) retryUnitBooked(shop, unitOwner);
+    }
   }
 
   // The retry list owns this move from here: advance the held baseline for the
   // keys it retries, or the next change event proves the move again beside it.
   const retriedKeys = new Set(entries.map((entry) => entry.key));
-  // Alt rows have no primary baseline (no detection ever reads one for them).
+  // A product medium's alt has its own baseline row (media-alt-baseline.server.ts):
+  // the digest this retry read is the one it now owns - left behind, the next
+  // `products/update` proves the same move beside it.
+  if (alt?.mediaId && isMediaImageGid(alt.mediaId)) {
+    const digest = content[MEDIA_ALT_KEY]?.digest;
+    if (digest) await advanceMediaAltBaselines(shop, [{ mediaId: alt.mediaId, digest }]);
+  }
   const previousBaseline = alt ? null : await loadPrimaryDigestBaseline(shop, resourceId);
   if (previousBaseline !== null) {
     await persistPrimaryDigestBaseline(
@@ -4515,6 +4554,8 @@ async function runRetranslation(
   const failed: StaleTranslation[] = [];
   /** Entries the pre-register re-check found delivered by somebody else. */
   const alreadyDelivered: StaleTranslation[] = [];
+  /** Entries left alone because the merchant (or a later save) wrote them since. */
+  let supersededEntries = 0;
   /**
    * Translations Shopify CONFIRMED but the local mirror refused.
    *
@@ -4795,6 +4836,7 @@ async function runRetranslation(
       const untouched = localeEntries.filter(
         (entry) => !supersededByMerchant(entry.resourceId ?? resourceId),
       );
+      supersededEntries += localeEntries.length - untouched.length;
       const translatable = asValues
         ? untouched
         : untouched.filter((entry) => {
@@ -4998,6 +5040,7 @@ async function runRetranslation(
               resourceId: ref.resourceId,
               locale,
             });
+            supersededEntries += resourceWrites.length;
             continue;
           }
           const { confirmedKeys, confirmedValues } = await registerAndVerify(
@@ -5115,7 +5158,7 @@ async function runRetranslation(
       registered.length === 0 &&
       failed.length === 0 &&
       keptHandles.length === 0 &&
-      (supersededByMerchant() || alreadyDelivered.length > 0);
+      (supersededByMerchant() || alreadyDelivered.length > 0 || supersededEntries > 0);
     // A run whose only undelivered entries are handles the slug rules threw
     // away ON PURPOSE did what it should: leaving the working old URL alone is
     // the designed outcome, and a red task for it is a defect report about

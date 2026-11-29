@@ -940,12 +940,12 @@ export class ProductSyncService {
                   try {
                     const response = await this.admin.graphql(
                       `#graphql
-                        query getBulkImageAltTranslations($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+                        query getBulkImageAltTranslations($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withDigest: Boolean!) {
                           translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                             edges {
                               node {
                                 resourceId
-                                translatableContent {
+                                translatableContent @include(if: $withDigest) {
                                   key
                                   digest
                                 }
@@ -957,7 +957,7 @@ export class ProductSyncService {
                             }
                           }
                         }`,
-                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null } }
+                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null, withDigest: marketId === "" && batch.some((id) => !altBaselinesSeen.has(id)) } }
                     );
 
                     const data = await response.json() as TranslatableResourcesByIdsResponse;
@@ -1206,7 +1206,7 @@ export class ProductSyncService {
       // 4. Fetch image alt-text translations (API 2025-10+)
       const altFailedMarketIds = new Set<string>();
       const altFailedGlobalLocales = new Set<string>();
-      const altReadout: ImageAltReadout = { content: new Map() };
+      const altReadout: ImageAltReadout | undefined = options.reconcileTranslations ? { content: new Map() } : undefined;
       const imageAltTranslations = await this.fetchImageAltTextTranslations(
         productData,
         locales.filter((l) => !l.primary),
@@ -1300,7 +1300,7 @@ export class ProductSyncService {
             shop: this.shop,
             productId,
             productTitle: productData.title,
-            content: altReadout.content,
+            content: altReadout?.content ?? new Map(),
             translations: imageAltTranslations,
             foreignLocales: translationForeignLocales(locales),
             unreadLocales: [...altFailedGlobalLocales],
@@ -1365,12 +1365,12 @@ export class ProductSyncService {
         try {
           const response = await this.admin.graphql(
             `#graphql
-              query getMediaImageTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+              query getMediaImageTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withSource: Boolean!) {
                 translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                   edges {
                     node {
                       resourceId
-                      translatableContent {
+                      translatableContent @include(if: $withSource) {
                         key
                         value
                         digest
@@ -1384,7 +1384,17 @@ export class ProductSyncService {
                   }
                 }
               }`,
-            { variables: { resourceIds: mediaIds, locale: locale.locale, marketId: marketId || null } }
+            {
+              variables: {
+                resourceIds: mediaIds,
+                locale: locale.locale,
+                marketId: marketId || null,
+                // The alt SOURCE does not depend on locale or layer: only a
+                // change-event sync needs it, and only until every image has
+                // answered once (the cost of the later passes is unchanged).
+                withSource: !!readout && mediaIds.some((id) => !readout.content.has(id)),
+              },
+            }
           );
 
           const data = await response.json();

@@ -26,9 +26,17 @@
  *    each register - a script that writes its own translations after the alt
  *    must not be translated twice). An EXISTING translation is only refreshed
  *    when Shopify itself flags it `outdated` - never overwritten on the strength
- *    of the digest alone. Nothing is ever DELETED here: an alt that was cleared
- *    outside (no `translatableContent` entry) is indistinguishable from a node
- *    that came back unread, so a cleared alt is left alone.
+ *    of the digest alone. This entrance NEVER deletes (`neverPurge` on the
+ *    repair target): not for a cleared alt (no `translatableContent` entry looks
+ *    exactly like a node that came back unread), not for an AI failure and not
+ *    for a re-check that could not answer - what it could not deliver goes on
+ *    the retry list, and a refresh that failed stays undone (the retry only
+ *    fills empty languages). The only deletion near it is the MARKET override
+ *    purge, limited to overrides Shopify reports outdated, in the languages
+ *    this run treated.
+ *  - **One run per product**, not per image: one AI request per language batch
+ *    and one Task row, with a private run key and each image's own key watched
+ *    per entry (`altRepairLocks`), so a save of another image never aborts it.
  *  - **The brake** is the second entrance's, in the same order: today's limit is
  *    read first, managed AI is asked, Shopify is asked whether the languages are
  *    empty, the baseline row is CLAIMED with a compare-and-swap (one admin save
@@ -277,6 +285,9 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     mirror,
     translateAs: { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
     recheckBeforeWrite: true,
+    // This entrance sees a digest move, not the merchant's intent: it never
+    // deletes - not for an AI failure, not for a re-check that cannot answer.
+    neverPurge: true,
   });
 
   const movedMedia = (mediaId: string) => moved.find((m) => m.mediaId === mediaId)!;
@@ -446,7 +457,9 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   try {
     const outcome = await repairStaleTranslations(target, entries, policy, {
       keys: [MEDIA_ALT_KEY],
-      locales: [...foreignLocales],
+      // Only the languages this run really treated: an override in a language
+      // it did not touch describes nothing this look proved stale.
+      locales: [...new Set(entries.map((entry) => entry.locale))],
       currentOverrides,
     });
     if (outcome.managedStandDown) {

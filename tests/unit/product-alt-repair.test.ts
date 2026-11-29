@@ -166,6 +166,23 @@ describe("repairChangedProductAlts", () => {
     ]);
   });
 
+  it("auto-translate ON, deletion OFF and the budget spent: the EARLY exit still records the digest", async () => {
+    const { gateway, db } = deps();
+    await repairChangedProductAlts({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      changes: [{ imageId: "a", mediaId: "gid://shopify/MediaImage/1", alt: "Eins" }],
+      policy: { ...base, autoTranslateExternalChanges: true } as never,
+      foreignLocales: ["en"],
+      primaryLocale: "de",
+      allowRetranslate: false,
+    });
+    expect(recordOwnMediaAltBaselines).toHaveBeenCalledTimes(1);
+  });
+
   it("auto-translate OFF: no baseline is written (the next change event only records it)", async () => {
     const { gateway, db } = deps();
     await repairChangedProductAlts({

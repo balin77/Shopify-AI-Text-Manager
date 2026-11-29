@@ -525,6 +525,21 @@ describe("updateImageAltTexts -- foreign alt translations", () => {
     expect(marked.some((id) => id !== PRODUCT)).toBe(true);
   });
 
+  it("the marks this save sets are keys a running alt repair of that image WATCHES - so the hand-written alt supersedes it", async () => {
+    const { altRepairLocks } = await import("~/services/translations/translation-locks.shared");
+    marked.length = 0;
+    const w = installAdmin();
+    makeDb();
+    await saveForeign(w.admin, { imageAltTexts: JSON.stringify({ 0: "Alt fr" }) });
+    // What a run covering this image observes per ENTRY: its resource id (the
+    // bare MediaImage GID the editor marks) and its per-medium key.
+    const locks = altRepairLocks(PRODUCT, [MEDIA]);
+    const observed = new Set([MEDIA, locks.entryLockOf(MEDIA)]);
+    expect(marked.some((id) => observed.has(id))).toBe(true);
+    // ...and it does not need the product-wide key to do so.
+    expect(observed.has(`${PRODUCT}#altText`)).toBe(false);
+  });
+
   it("an empty alt removes the translation and deletes the mirror row", async () => {
     const w = installAdmin();
     const db = makeDb();
