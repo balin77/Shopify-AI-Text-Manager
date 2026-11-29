@@ -1884,6 +1884,7 @@ export class ShopifyContentService {
       // The lookup failed twice (M4): the work is deferred or reported below
       // instead of silently dropped.
       let shopLocalesUnreadable = false;
+      let localesDeferred = false;
       if (needsForeignLocales) {
         let lastLocaleError: unknown = null;
         for (let attempt = 0; attempt < 2 && !foreignLocales.length && !shopLocalesUnreadable; attempt++) {
@@ -1906,20 +1907,29 @@ export class ShopifyContentService {
             resourceId,
             error: lastLocaleError instanceof Error ? lastLocaleError.message : String(lastLocaleError),
           });
-          if (changePolicy?.autoTranslateExternalChanges && changedTranslationKeys.length > 0) {
+          if (changePolicy?.autoTranslateExternalChanges) {
             const { deferToRetryAllLocales } = await import(
               '../../app/services/translations/shop-locales-resilient.server'
             );
-            await deferToRetryAllLocales({
-              shop,
-              resourceId,
-              resourceType,
-              contentKind:
-                resourceType === 'Collection' ? 'collection'
-                : resourceType === 'Blog' || resourceType === 'Article' ? 'blog'
-                : 'page',
-              keys: changedTranslationKeys,
-            });
+            const kind =
+              resourceType === 'Collection' ? 'collection'
+              : resourceType === 'Blog' || resourceType === 'Article' ? 'blog'
+              : 'page';
+            if (changedTranslationKeys.length > 0) {
+              await deferToRetryAllLocales({ shop, resourceId, resourceType, contentKind: kind, keys: changedTranslationKeys });
+              localesDeferred = true;
+            }
+            // The featured image's alt rides on its own retry row.
+            if (featuredAltChanged) {
+              await deferToRetryAllLocales({
+                shop,
+                resourceId: `${resourceId}#featuredAlt`,
+                resourceType,
+                contentKind: kind,
+                keys: ['alt'],
+              });
+              localesDeferred = true;
+            }
           }
         }
       }
@@ -1949,9 +1959,11 @@ export class ShopifyContentService {
       // With the purge off the old translations stay and Shopify flags them
       // "outdated" in its own editor instead.
       let purgeWarning: string | undefined = shopLocalesUnreadable
-        ? (changePolicy?.autoTranslateExternalChanges
+        ? (localesDeferred
             ? "Saved, but the shop's languages could not be read, so the translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
-            : "Saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live in Shopify - please save again.")
+            : (changedTranslationKeys.length > 0 || featuredAltChanged)
+              ? "Saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live in Shopify - please save again."
+              : undefined)
         : undefined;
       // Keys whose MARKET overrides that purge cleared (reported to the page).
       let marketPurgedKeys: string[] = [];

@@ -443,36 +443,70 @@ export async function processTranslationRetries(
   const published = new Set(params.foreignLocales);
 
   for (const row of rows) {
-    // A WILDCARD pair (the work was recorded while the shop's languages could
-    // not be read, shop-locales-resilient.server.ts) becomes one pair per
-    // foreign locale HERE, in the stored row too: the settle step works as a
-    // difference against what the row holds, so the row must hold exactly what
-    // the retry is handed. Without a locale list the row waits untouched - never
-    // filtered to nothing and deleted.
-    let stored = retryPairsOf(row.pairs);
-    if (stored.some((pair) => pair.locale === ALL_LOCALES)) {
-      const expanded = expandWildcardPairs(stored, params.foreignLocales);
-      if (!expanded) {
-        stats.postponed++;
+    // One row's DB trouble must not end the loop for the rows behind it.
+    let pairs: RetryPair[];
+    try {
+      // A WILDCARD pair (the work was recorded while the shop's languages could
+      // not be read, shop-locales-resilient.server.ts) becomes one pair per
+      // foreign locale HERE, in the stored row too: the settle step works as a
+      // difference against what the row holds, so the row must hold exactly what
+      // the retry is handed. The row is read FRESH and written with a
+      // compare-and-swap on the pairs read: a run that appended pairs meanwhile
+      // (a webhook) is never overwritten, the expansion is redone on them. The
+      // sweep's locale list comes from a SUCCESSFUL read, so an empty one is a
+      // single-language shop and a wildcard row owes nothing.
+      let stored = retryPairsOf(row.pairs);
+      let done: "settled" | "postponed" | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const fresh = attempt === 0 ? row : await db.autoTranslateRetry.findUnique({ where: { id: row.id } });
+        if (!fresh) {
+          done = "settled";
+          break;
+        }
+        stored = retryPairsOf(fresh.pairs);
+        if (!stored.some((pair) => pair.locale === ALL_LOCALES)) break;
+        const expanded = expandWildcardPairs(stored, params.foreignLocales);
+        if (!expanded) {
+          await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
+          done = "settled";
+          break;
+        }
+        const { count } = await db.autoTranslateRetry.updateMany({
+          where: { id: row.id, pairs: { equals: stored as unknown as object } },
+          data: { pairs: expanded as unknown as object },
+        });
+        if (count === 1) {
+          stored = expanded;
+          break;
+        }
+        if (attempt === 2) {
+          done = "postponed";
+        }
+      }
+      if (done) {
+        stats[done]++;
         continue;
       }
-      stored = expanded;
+      // A locale the shop no longer publishes is owed nothing.
+      pairs = stored.filter((pair) => published.has(pair.locale));
+      if (pairs.length === 0) {
+        await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
+        stats.settled++;
+        continue;
+      }
       await db.autoTranslateRetry.update({
         where: { id: row.id },
-        data: { pairs: stored as unknown as object },
+        data: { status: "running", attempts: { increment: 1 }, startedAt: new Date() },
       });
-    }
-    // A locale the shop no longer publishes is owed nothing.
-    const pairs = stored.filter((pair) => published.has(pair.locale));
-    if (pairs.length === 0) {
-      await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
-      stats.settled++;
+    } catch (error: unknown) {
+      logger.warn("[TranslationRetry] Could not prepare a retry row - skipped", {
+        context: "TranslationRetry",
+        shop: params.shop,
+        resourceId: row.resourceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       continue;
     }
-    await db.autoTranslateRetry.update({
-      where: { id: row.id },
-      data: { status: "running", attempts: { increment: 1 }, startedAt: new Date() },
-    });
     try {
       const outcome = await retry({
         client: params.client,

@@ -71,6 +71,12 @@ function fakeDb() {
       rows.splice(rows.indexOf(byKey(where)!), 1);
     }),
     findMany: vi.fn(async () => rows.filter((r) => r.status === "pending")),
+    updateMany: vi.fn(async ({ where, data }: any) => {
+      const row = rows.find((r) => r.id === where.id);
+      if (!row || (where.pairs && JSON.stringify(row.pairs) !== JSON.stringify(where.pairs.equals))) return { count: 0 };
+      Object.assign(row, data);
+      return { count: 1 };
+    }),
   };
   const db: any = { autoTranslateRetry: table };
   db.$transaction = async (cb: (tx: unknown) => Promise<unknown>) => cb(db);
@@ -298,7 +304,7 @@ describe("a wildcard row (work recorded while the shop languages were unreadable
     expect(fake.rows[0].pairs).toEqual([pair("de"), pair("fr")]);
   });
 
-  it("without a locale list it waits untouched (never filtered to nothing and deleted)", async () => {
+  it("a successfully read EMPTY foreign list (single-language shop): the wildcard row owes nothing and is settled", async () => {
     const fake = fakeDb();
     await enqueueTranslationRetry(
       { shop: SHOP, resourceId: PRODUCT, resourceType: "Product", contentKind: "product", pairs: [{ key: "title", locale: "*" }], reason: "failed" },
@@ -307,8 +313,45 @@ describe("a wildcard row (work recorded while the shop languages were unreadable
     const retry = vi.fn();
     const stats = await processTranslationRetries({ shop: SHOP, client: {} as never, foreignLocales: [], retry: retry as never }, fake.db);
     expect(retry).not.toHaveBeenCalled();
-    expect(stats.postponed).toBe(1);
-    expect(fake.rows).toHaveLength(1);
-    expect(fake.rows[0]).toMatchObject({ status: "pending", attempts: 0 });
+    expect(stats.settled).toBe(1);
+    expect(fake.rows).toHaveLength(0);
+  });
+
+  it("pairs a webhook run appended between the read and the expansion are kept (compare-and-swap)", async () => {
+    const fake = fakeDb();
+    await enqueueTranslationRetry(
+      { shop: SHOP, resourceId: PRODUCT, resourceType: "Product", contentKind: "product", pairs: [{ key: "title", locale: "*" }], reason: "failed" },
+      fake.db,
+    );
+    const real = fake.table.updateMany.getMockImplementation()!;
+    let first = true;
+    fake.table.updateMany.mockImplementation(async (args: any) => {
+      if (first) {
+        first = false;
+        fake.rows[0].pairs = [{ key: "title", locale: "*" }, { key: "body_html", locale: "de" }];
+      }
+      return real(args);
+    });
+    const retry = vi.fn(async () => "started" as const);
+    await processTranslationRetries({ shop: SHOP, client: {} as never, foreignLocales: ["de", "fr"], retry }, fake.db);
+    expect((retry.mock.calls[0] as any[])[0].pairs).toEqual([pair("de"), pair("fr"), pair("de", "body_html")]);
+  });
+
+  it("one row's DB failure does not end the loop for the rows behind it", async () => {
+    const fake = fakeDb();
+    for (const id of ["gid://shopify/Product/1", "gid://shopify/Product/2"]) {
+      await enqueueTranslationRetry(
+        { shop: SHOP, resourceId: id, resourceType: "Product", contentKind: "product", pairs: [pair("de")], reason: "failed" },
+        fake.db,
+      );
+    }
+    const real = fake.table.update.getMockImplementation()!;
+    fake.table.update.mockImplementationOnce(async () => {
+      throw new Error("db blink");
+    });
+    const retry = vi.fn(async () => "started" as const);
+    await processTranslationRetries({ shop: SHOP, client: {} as never, foreignLocales: ["de"], retry }, fake.db);
+    expect(retry).toHaveBeenCalledTimes(1);
+    void real;
   });
 });

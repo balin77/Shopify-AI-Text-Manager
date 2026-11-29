@@ -4025,10 +4025,13 @@ async function resolveAltRetryTarget(params: {
       },
     };
   }
-  // A library file needs PROOF (no ProductImage row AND a library cache row of
-  // an explicit library kind): a gap in the product cache (an initial sync
-  // deletes and recreates the rows) or a `product`/`unknown` library row must
-  // never send a product medium's alt into the library mirror (a stray row).
+  // A library file needs a cache row to stand on (no ProductImage row AND a
+  // library cache row whose usageKind is anything but `product`, L2: the media
+  // sync only ever assigns product / metaobject / unknown, so `unknown` IS the
+  // usual library file). A gap in the product cache (an initial sync deletes
+  // and recreates the rows) is covered by `product`-kind rows staying on the
+  // product path, and a medium in neither cache falls to the Shopify lookup
+  // below - it is never sent into the library mirror unproven.
   const { isLibraryOnlyMedia } = await import("./library-alt-repair.server");
   if (await isLibraryOnlyMedia(db, shop, mediaId)) {
     return {
