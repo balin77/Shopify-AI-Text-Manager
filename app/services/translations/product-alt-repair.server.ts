@@ -128,6 +128,8 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
     return {};
   }
 
+  /** Set once the repair has answered: after that the work is in ITS hands (a run, or its own deferral). */
+  let repairAnswered = false;
   try {
     // A cached image with no `mediaId` has no Shopify resource to address at
     // all, so it is a DECLINE, not a failure, and it follows the merchant's
@@ -182,6 +184,7 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       mirror: productImageAltMirror(shop, productId),
       translateAs: { kind: "values", context: "product image alt texts", sourceLocale: primaryLocale },
     });
+    repairAnswered = true;
     // Only a MANAGED stand-down holds the local delete back — that is the
     // refusal-never-deletes rule. Any other start failure (a DB blink on a
     // shop using its own key) keeps the behaviour this had before: the
@@ -195,6 +198,20 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       productId,
       error: error instanceof Error ? error.message : String(error),
     });
+    // The caller has stood its own purge down, so the work must not vanish
+    // here (M2): every changed medium goes on the retry list for ALL languages
+    // (the wildcard is resolved by the nightly pass). Best-effort, never throws.
+    try {
+      if (repairAnswered) return {};
+      const { deferAltsToRetryAllLocales } = await import("./shop-locales-resilient.server");
+      await deferAltsToRetryAllLocales(
+        shop,
+        changes.map((c) => c.mediaId ?? ""),
+        params.productTitle,
+      );
+    } catch {
+      // logged inside
+    }
     return {};
   }
 }

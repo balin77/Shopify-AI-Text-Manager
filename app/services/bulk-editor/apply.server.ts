@@ -652,6 +652,8 @@ interface InvalidateOptions {
   /** An image alt: what this save WROTE, handed to the repair as the value its
    *  read-back must show (M3 - a lagging read is waited for, not translated). */
   expectedAlt?: string;
+  /** A sub-resource: what this save WROTE, so the own-save baseline is recorded only if the read-back shows it. */
+  expectedValue?: string;
 }
 
 /**
@@ -749,6 +751,20 @@ async function invalidateStaleForeignTranslations(
   // exactly what this surface did before.
   if (deps.policy.autoTranslateExternalChanges) {
     if (collectRepairForKeys(deps, rowType, resourceId, keys, opts)) return;
+    // Refused for an option, option value or metafield (the group cap, or no
+    // primary locale): the text this save wrote still has to reach the
+    // sub-resource baseline, or the `products/update` webhook of this very save
+    // proves our own change and starts the translation the cap refused.
+    if (resourceTypeOverride) {
+      try {
+        const { recordOwnSubResourceBaselines } = await import("../translations/stale-translation-sync.server");
+        if (opts.expectedValue !== undefined) {
+          await recordOwnSubResourceBaselines(gateway, shop, [{ id: resourceId, expected: opts.expectedValue }]);
+        }
+      } catch {
+        // best-effort
+      }
+    }
     // Refused (the group cap). Everything else falls back to the deletion,
     // but a `handle` the merchant opted into re-translating does NOT: it is
     // the one key whose stale translation is still a WORKING URL, and the
@@ -1533,6 +1549,7 @@ async function persistProductMetafields(
         // live on the METAFIELD gid, so they need their own invalidation.
         await invalidateStaleForeignTranslations(deps, "product", echo.id, ["value"], {
           resourceTypeOverride: "Metafield",
+          expectedValue: echo.value,
           // The RUN belongs to the product, not to this metafield.
           ownerId: group.rowId,
           // Only a single-line text survives the generic value prompt — a
@@ -1780,12 +1797,14 @@ async function persistProductOptions(
       if (optionInput.name !== undefined) {
         await invalidateStaleForeignTranslations(deps, "product", option.id, ["name"], {
           resourceTypeOverride: "ProductOption",
+          expectedValue: optionInput.name,
           ownerId: group.rowId,
         });
       }
       for (const update of valueUpdates ?? []) {
         await invalidateStaleForeignTranslations(deps, "product", update.id, ["name"], {
           resourceTypeOverride: "ProductOptionValue",
+          expectedValue: update.name,
           ownerId: group.rowId,
         });
       }

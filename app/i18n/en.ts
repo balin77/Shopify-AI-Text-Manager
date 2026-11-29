@@ -2461,6 +2461,8 @@ export const en: Translation = {
         "The other half of the SEO text (title or description) could not be read from Shopify, so nothing was saved. Your text is kept - please try again.",
       translationsNotMirrored:
         "{count} translation(s) were saved on Shopify but could not be written to this app's cache — reload the item to see them here.",
+      translationRepairIncomplete:
+        "The automatic translation could not be carried out for {count} field(s) because the changed text could not be read from Shopify. Existing translations were not deleted but may be out of date — save the item again or reload it.",
       autoTranslateDailyLimit:
         "Automatic first translations paused for today: your daily limit of {cap} items was reached, and {count} further items are on the retry list. They are translated in the nightly retry as soon as the limit allows.",
       batchSubmitRefused:

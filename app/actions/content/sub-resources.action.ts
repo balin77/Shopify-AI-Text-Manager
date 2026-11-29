@@ -2236,6 +2236,11 @@ async function handleSavePrimarySubResourcesUnlocked(
               context: "product options and metafield values",
               sourceLocale: shopPrimaryLocale,
             },
+            // The `products/update` webhook of this very save must not prove
+            // our own change a second time as an outside edit: the repair
+            // records the digest of each text it wrote as that sub-resource's
+            // baseline (external-sub-resource-sync.server.ts).
+            valueBaseline: true,
           });
           // The run is detached, so its Task id is the only handle the page has
           // on it. Without it a merchant watched an option name's translations

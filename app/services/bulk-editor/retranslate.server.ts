@@ -562,7 +562,10 @@ export async function flushBulkRepairs(params: {
         mirror,
         ...(shape.lockId ? { lockId: shape.lockId } : {}),
         // Metaobject fields are watched by the drift sweep on a primary baseline.
-        ...(group.surface === "metaobject" ? { valueBaseline: true } : {}),
+        // Sub-resources (options, option values, metafields) too: the
+        // `products/update` sync compares their digests with the same baseline
+        // (external-sub-resource-sync.server.ts).
+        ...(group.surface === "metaobject" || group.surface === "subResource" ? { valueBaseline: true } : {}),
         ...(shape.alsoMark ? { alsoMark: shape.alsoMark } : {}),
         ...(shape.entryLockOf ? { entryLockOf: shape.entryLockOf } : {}),
         ...(shape.taskResourceType ? { taskResourceType: shape.taskResourceType } : {}),
