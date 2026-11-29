@@ -2113,8 +2113,12 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
             // A featured alt's refreshes live on its baseline row alone: hand
             // the claim back when anything non-fill went undelivered.
             onUndelivered: async (entries, reason) => {
-              // A managed stand-down settles nothing, fills included.
-              if (reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
+              // A managed stand-down settles nothing, fills included. A VALUE
+              // surface is not on the retry list either, so for it a failed
+              // FILL hands the claim back too: the next night then proves the
+              // move again and fills only the languages that are still empty
+              // (the delivered ones hold a value by then).
+              if (!params.valueBaseline && reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
               await rollbackBaselineClaim({
                 shop,
                 baselineId: baseline.id,

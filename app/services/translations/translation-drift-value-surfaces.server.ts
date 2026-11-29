@@ -97,6 +97,18 @@ export const VALUE_HANDOVERS = {
   flat: 2,
 } as const;
 
+/**
+ * Keys ONE handover may carry. A theme update can move hundreds of default
+ * texts at once (LOCALE_CONTENT), and with the merchant's daily limit unset by
+ * default every moved key times every language would be translated in one
+ * unattended night. Past this many proven keys the REST is deferred: removed
+ * from what the reconciliation sees, so its baseline is neither advanced nor
+ * claimed (held) and the next night proves it again and carries on. The
+ * handover cap per type and the rotation stay as they are. Keys x languages is
+ * the real size of a run, which stays bounded by this times the locale count.
+ */
+export const MAX_KEYS_PER_HANDOVER = 60;
+
 /** Kill switch per surface without a redeploy: comma list of surface ids. */
 function disabledSurfaces(): Set<string> {
   return new Set(
@@ -417,6 +429,11 @@ export const THEME_SURFACE: ValueSurface = {
             (row) => !wantedTheme || row.themeId === wantedTheme || row.themeId === "",
           );
           if (rows.length === 0) continue;
+          // ASSUMPTION, NOT MEASURED: a key belongs to exactly ONE theme group
+          // (the group `getGroupIdForKey` derives from the key pattern, which is
+          // how the sync fills ThemeContent). If two cached rows of one resource
+          // listed the same key, the later one would win here and the mirror
+          // would write under that group only.
           const groupByKey = new Map<string, string>();
           for (const row of rows) {
             if (!Array.isArray(row.translatableContent)) continue;
@@ -448,7 +465,7 @@ export const THEME_SURFACE: ValueSurface = {
  * shop metadata. The app never edits their original (only the Shopify admin
  * does), so this is the ONLY thing that can notice a change - and a filter
  * label or a shop meta description is as translatable as a page's. The shop
- * NAME is a brand: it is declined (never translated by the AI) until the owner
+ * NAME is a brand: it is ignored (never translated, never purged) until the owner
  * says otherwise. One group per resource, so the standard mirror fits.
  */
 function flatSurface(id: "filter" | "shop", shopify: "FILTER" | "SHOP"): ValueSurface {
@@ -470,8 +487,10 @@ function flatSurface(id: "filter" | "shop", shopify: "FILTER" | "SHOP"): ValueSu
               context: id === "shop" ? "shop metadata for the storefront" : "storefront filter labels",
               resourceTitle: row.groupName || row.groupId,
               mirror: themeTranslationMirror(shop, row.groupId, "online_store_extras"),
-              ...(id === "shop" ? { declinedKeys: new Set(["name"]) } : {}),
-              ignoreKey: (_key, value) => looksLikeLinkValue(value),
+              // The shop NAME is a brand: IGNORED (no baseline, no repair, no
+              // purge), not declined - a hand-written translation of it must
+              // never be deleted by an automatic sweep either.
+              ignoreKey: (key, value) => (id === "shop" && key === "name") || looksLikeLinkValue(value),
             });
           }
           return out;
@@ -744,6 +763,36 @@ export async function scanValueSurfaces(params: {
      * repeats after them in rotation (see the header and `scanTranslationDrift`):
      * nothing is filtered, only ordered, and the memory is a process-local hint.
      */
+    /**
+     * At most MAX_KEYS_PER_HANDOVER proven keys go to the reconciliation; the
+     * deferred ones are taken out of its content AND its translation rows, so
+     * the baseline it writes (an overlay over what the row holds) leaves them
+     * at their old digest and they are proven again tomorrow. Deterministic
+     * (sorted), so the same keys are not skipped for ever.
+     */
+    function limitKeys(candidate: Candidate): {
+      primaryContent: Record<string, PrimaryContentEntry>;
+      translations: SyncedTranslation[];
+    } {
+      const proven = [...new Set(candidate.staleEntries.map((entry) => entry.key))].sort();
+      if (proven.length <= MAX_KEYS_PER_HANDOVER) {
+        return { primaryContent: candidate.primaryContent, translations: candidate.translations };
+      }
+      const deferred = new Set(proven.slice(MAX_KEYS_PER_HANDOVER));
+      logger.info("[DriftScan] Key cap reached - the rest is next night's work", {
+        context: "DriftScan",
+        shop,
+        surface: surface.id,
+        resourceId: candidate.node.resourceId,
+        proven: proven.length,
+        deferred: deferred.size,
+      });
+      return {
+        primaryContent: Object.fromEntries(Object.entries(candidate.primaryContent).filter(([key]) => !deferred.has(key))),
+        translations: candidate.translations.filter((row) => !deferred.has(row.key)),
+      };
+    }
+
     async function handOver(): Promise<void> {
       const memoryKey = `${shop}\u0000${surface.id}\u0000${type.shopify}`;
       const before = valueHandedMemory.get(memoryKey) ?? new Map<string, { signature: string; at: number }>();
@@ -773,6 +822,7 @@ export async function scanValueSurfaces(params: {
         handedHere++;
         handedNow.add(candidate.node.resourceId);
         const { node, target } = candidate;
+        const { primaryContent, translations } = limitKeys(candidate);
         const outcome = await reconcile({
           client: gateway,
           shop,
@@ -781,8 +831,8 @@ export async function scanValueSurfaces(params: {
           contentKind: "page",
           taskResourceType: target.taskResourceType,
           ...(target.resourceTitle ? { resourceTitle: target.resourceTitle } : {}),
-          translations: candidate.translations,
-          primaryContent: candidate.primaryContent,
+          translations,
+          primaryContent,
           previousDigests: {},
           valueBaseline: true,
           // Only a baseline this sweep actually LOADED is handed over: `{}`

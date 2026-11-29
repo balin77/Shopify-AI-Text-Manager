@@ -45,6 +45,7 @@ import {
   FILTER_SURFACE,
   SHOP_SURFACE,
   VALUE_HANDOVERS,
+  MAX_KEYS_PER_HANDOVER,
   type ValueSurface,
   type ValueNodeTarget,
 } from "../../app/services/translations/translation-drift-value-surfaces.server";
@@ -336,6 +337,56 @@ describe("scanValueSurfaces - the engine", () => {
     // `link` moved and its translation is outdated - but it is ignored, so the
     // resource is not a candidate for it, and no translation of it is read.
     expect(reconcile).not.toHaveBeenCalled();
+  });
+
+  it("a theme update moving MANY keys is handed over in slices: the rest is held, not advanced", async () => {
+    const total = MAX_KEYS_PER_HANDOVER + 15;
+    const keys = Array.from({ length: total }, (_, i) => `k${String(i).padStart(3, "0")}`);
+    db.primaryDigestBaseline.findMany.mockResolvedValue([
+      baselineOf("gid://shopify/Metaobject/1", Object.fromEntries(keys.map((key) => [key, OLD]))),
+    ]);
+    const { gateway } = fakeGateway({
+      METAOBJECT: [
+        {
+          resourceId: "gid://shopify/Metaobject/1",
+          content: keys.map((key) => ({ key, value: `text ${key}`, digest: NEW })),
+          translated: Object.fromEntries(
+            ["de", "fr"].map((locale) => [locale, Object.fromEntries(keys.map((key) => [key, { value: "x", outdated: true }]))]),
+          ),
+        },
+      ],
+    });
+    const reconcile = reconcileFn();
+
+    await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
+
+    const params = reconcile.mock.calls[0][0] as ReconcileParams;
+    // The first MAX keys (sorted) go; the 15 beyond are neither in the content
+    // nor in the rows, so the reconciliation's baseline overlay never advances them.
+    expect(Object.keys(params.primaryContent)).toEqual(keys.slice(0, MAX_KEYS_PER_HANDOVER));
+    expect(new Set(params.translations.map((row) => row.key)).size).toBe(MAX_KEYS_PER_HANDOVER);
+    expect(params.previousPrimaryDigests).toMatchObject({ [keys[total - 1]]: OLD });
+  });
+
+  it("a resource at or under the key cap is handed over whole", async () => {
+    const keys = Array.from({ length: MAX_KEYS_PER_HANDOVER }, (_, i) => `k${i}`);
+    db.primaryDigestBaseline.findMany.mockResolvedValue([
+      baselineOf("gid://shopify/Metaobject/1", Object.fromEntries(keys.map((key) => [key, OLD]))),
+    ]);
+    const { gateway } = fakeGateway({
+      METAOBJECT: [
+        {
+          resourceId: "gid://shopify/Metaobject/1",
+          content: keys.map((key) => ({ key, value: key, digest: NEW })),
+          translated: { de: Object.fromEntries(keys.map((key) => [key, { value: "x", outdated: true }])) },
+        },
+      ],
+    });
+    const reconcile = reconcileFn();
+
+    await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
+
+    expect(Object.keys((reconcile.mock.calls[0][0] as ReconcileParams).primaryContent)).toHaveLength(MAX_KEYS_PER_HANDOVER);
   });
 
   describe("the handover cap", () => {
@@ -737,7 +788,11 @@ describe("the surfaces", () => {
 
       const target = (await resolver.resolve("SHOP", [node("gid://shopify/Shop/1", ["name", "meta_description"])])).get("gid://shopify/Shop/1")!;
 
-      expect([...target.declinedKeys!]).toEqual(["name"]);
+      // IGNORED, not declined: a hand-written translation of the brand name is
+      // never deleted by a sweep either.
+      expect(target.declinedKeys).toBeUndefined();
+      expect(target.ignoreKey?.("name", "Acme")).toBe(true);
+      expect(target.ignoreKey?.("meta_description", "Acme sells things")).toBe(false);
       expect(target.resourceType).toBe("Shop");
       expect((db.themeContent.findMany.mock.calls[0] as any[])[0].where.domain).toBe("online_store_extras");
       await target.mirror!.write({ resourceId: "gid://shopify/Shop/1", resourceType: "Shop" }, "de", "meta_description", "Beschreibung", "d");

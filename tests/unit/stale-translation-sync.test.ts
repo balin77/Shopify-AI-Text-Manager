@@ -4299,7 +4299,7 @@ describe("a VALUE surface on its own baseline (valueBaseline) — metaobject, me
       expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
     });
 
-    it("a failed FILL alone is not handed back (stated: fills have no retry list on these surfaces)", async () => {
+    it("a failed FILL alone hands the claim back too - no retry list serves these surfaces", async () => {
       db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { [KEY]: OLD } });
       ai.translateValues = vi.fn(async () => {
         throw new Error("provider down");
@@ -4308,7 +4308,10 @@ describe("a VALUE surface on its own baseline (valueBaseline) — metaobject, me
       await reconcileStaleTranslations(valueParams({ foreignLocales: ["de"] }));
       await awaitDetachedRetranslations();
 
-      expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+      const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+      expect(calls).toHaveLength(2);
+      expect(calls[1][0].where.digests).toEqual({ equals: { [KEY]: NEW } });
+      expect(calls[1][0].data.digests).toEqual({ [KEY]: OLD });
     });
   });
 
