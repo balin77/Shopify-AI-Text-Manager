@@ -273,6 +273,16 @@ Jeder Eintrag läuft durch `snippets/cp-vg-item.liquid`, wo `alt | default: fb` 
 
 Der ältere Block `blocks/variant-gallery.liquid` nimmt für alle Bilder `variant.title` bzw. `product.title` (`:48`, `:66`, `:112`, `:129`, `:148`, `:166` ✔). Er zeigt nie einen Alt-Text.
 
+### Nachträglich geprüft am Shop (Owner, 2026-11-29)
+
+- **Die Masszeichnung ist ein Produktmedium.** Sie steht in `product.media` und zugleich in `custom.variant_gallery` aller 12 Farbvarianten. Für diesen Fall reicht die Lösung über `product.media`.
+- **`product.media` liefert den Alt-Text übersetzt.** `/fr/products/porte-crayons-tacta.js` gibt für Medium `73182620549452` „Dessin coté : Porte-stylos Tacta“ aus. Diese Ausgabe baut Shopify aus dem Liquid-Objekt `product.media`.
+- **Die Galerie zeigt auf derselben Seite Deutsch.** „Masszeichnung Stifthalter Tacta“ steht im `<img>`, im Thumbnail und dreimal in der JSON-Insel. Die Ursache ist damit eingegrenzt auf die Quelle `item.alt` aus dem Metafeld. Im Liquid selbst ist sie nicht getestet.
+- **IDs:** In `product.media` ist die ID `73182620549452` numerisch und entspricht der Metafeld-GID. Ob `item.id` im Liquid genau diese Zahl liefert, liess sich im HTML nicht ablesen. Das Theme setzt `data-media-id` abschnittsbezogen.
+- **Widerspruch zum Code, offen:** Das Variantenbild daneben trägt „Porte-stylos Tacta en Candy“. Das sieht nach einem echten übersetzten Alt-Text aus und nicht nach dem blossen Variantentitel („Candy“), den das Embed laut Code übergibt (`fb: variant.title`, ohne `alt:`).
+  - Möglich ist, dass dieses Bild vom Theme gerendert wird und nicht vom Embed, oder dass der Variantentitel anders lautet.
+  - Die Diagnose in Paket 0 klärt das. Der Satz „sehr wahrscheinlich der Variantentitel“ unten ist deshalb **unklar**, nicht belegt.
+
 ### Antworten
 
 - **Warum das Variantenbild französisch ist:** Sehr wahrscheinlich ist das gar nicht sein übersetzter Alt-Text, sondern der übersetzte **Variantentitel**. Den liefert Liquid lokalisiert. Das ist ein eigener Fehler: Das Hauptbild zeigt nie seinen Alt-Text, auf keiner Sprache.

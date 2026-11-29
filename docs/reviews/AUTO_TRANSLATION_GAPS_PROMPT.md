@@ -71,8 +71,21 @@ Kundensichtbar und unabhängig von allem anderen, daher zuerst.
 - Hauptbild der Variante (`variant.featured_image`): bekommt nie seinen Alt-Text, sondern nur den Variantentitel (`fb: variant.title`, ohne `alt:`).
 - Der ältere Block `blocks/variant-gallery.liquid`: nimmt für alle Bilder nur Varianten- oder Produkttitel.
 
+**Bereits am Shop geprüft** (Owner, 2026-11-29; Details im Bericht §4b unter "Nachträglich geprüft"):
+- Die gemeldete Masszeichnung `gid://shopify/MediaImage/73182620549452` steht in `product.media` UND in `custom.variant_gallery` aller 12 Farbvarianten.
+- `/fr/products/porte-crayons-tacta.js` (aus `product.media`) liefert ihren französischen Alt-Text. Die Galerie zeigt auf derselben Seite Deutsch, im `<img>`, im Thumbnail und in der JSON-Insel.
+- Ursache eingegrenzt auf `item.alt` aus dem Metafeld.
+- Noch offen sind zwei Punkte:
+  - ob `item.id` im Liquid dieselbe numerische ID wie `product.media` liefert;
+  - woher das Variantenbild seinen Alt-Text „Porte-stylos Tacta en Candy“ hat. Laut Code übergibt das Embed nur `variant.title`. Wird dieses Bild vom Theme gerendert statt vom Embed?
+
+Die Lösung über `product.media` ist damit der Hauptweg. Das Metafeld-`item.alt` ist nur noch Rückfall für Dateien, die nicht in `product.media` stehen.
+
 **Umsetzung:**
-1. **Messung bauen.** Für mich zum Ausführen; du wartest nicht darauf. Kein Theme-Code des Händlers wird angefasst (CLAUDE.md: "The app never edits the merchant's theme CODE").
+1. **Messung bauen.** Sie gibt mindestens aus:
+   - `{{ item.id }}` neben `{{ product.media | map: 'id' | join: ',' }}`
+   - `alt` und `id` von `variant.featured_media` bzw. `variant.featured_image`
+   - die Herkunft (Embed oder Theme) des Hauptbilds Für mich zum Ausführen; du wartest nicht darauf. Kein Theme-Code des Händlers wird angefasst (CLAUDE.md: "The app never edits the merchant's theme CODE").
    - Am besten als Diagnose im App-Embed selbst, hinter einem Debug-Schalter, oder als Anleitung für ein unveröffentlichtes Test-Theme.
    - Sie zeigt auf einer Fremdsprachen-Seite für jedes Galeriebild nebeneinander: `item.id`, `item.alt`, und `alt` und `id` des passenden Eintrags in `product.media`.
    - So klären sich zwei Fragen: Lokalisiert Liquid den Alt-Text von `file_reference`-Metafeldern? Stimmen die IDs überein?
