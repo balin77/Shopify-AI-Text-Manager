@@ -2382,7 +2382,7 @@ export function estimateCalls(
         ([columnId, value]) =>
           (columnId === "field.seoTitle" || columnId === "field.seoDescription") && value === "",
       );
-      calls += 1 + (clearsSeo ? 1 : 0);
+      calls += 1 + (clearsSeo ? 1 : 0) + PRIMARY_INVALIDATION_CALLS;
       continue;
     }
     if (group.rowType !== "product") {

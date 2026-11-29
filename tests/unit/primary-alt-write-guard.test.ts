@@ -46,7 +46,7 @@ const ALLOWLIST: Record<string, Entry> = {
     requires: [
       "repairAltsAfterWrite",
       "purgeLibraryAltTranslationsAfterWrite",
-      "repairAltRemainingLocales",
+      "cleanupAfterAcceptTranslate",
     ],
   },
   "app/routes/api.apply-alt-text-templates.tsx": {
@@ -68,6 +68,14 @@ const ALLOWLIST: Record<string, Entry> = {
   "src/services/shopify-content.service.ts": {
     why: "updateContent's featured-image alt (collectionUpdate / articleUpdate): purge or reconcileAfterPrimarySave beside it.",
     requires: ["invalidateFeaturedImageAltTranslations", "reconcileAfterPrimarySave"],
+  },
+  "app/actions/content/create.actions.ts": {
+    why: "CREATES a collection / article with its image alt: a new resource has no translation of an older alt to repair.",
+    requires: [],
+  },
+  "app/graphql/content.mutations.ts": {
+    why: "Only DEFINES the collectionUpdate / articleUpdate documents; the writer is ShopifyContentService.updateContent (allowlisted above).",
+    requires: [],
   },
   "app/services/localized-media/image-stamp-probe.server.ts": {
     why: "Probe (Settings > Probes): writes an alt to measure a stamp and restores the original value; nothing translated is at stake.",
@@ -94,9 +102,22 @@ function stripComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/[^\n]*/g, "$1");
 }
 
-const WRITE = /\b(?:productUpdateMedia|fileUpdate)\s*\(|\bimage:\s*\{\s*altText\b/;
+// Direct forms, plus the indirect one: a collection / article update document
+// in a file that also builds an `altText` (the input may be assembled in a
+// variable or helper, e.g. `const image = { altText }`), and `image.altText =`.
+const WRITE_DIRECT =
+  /\b(?:productUpdateMedia|fileUpdate)\s*\(|\bimage\s*[:=]\s*\{[^}]*\baltText\b(?!\s*\??:\s*(?:string|null))|\bimage\.altText\s*=/;
+const WRITE = {
+  test(code: string): boolean {
+    return WRITE_DIRECT.test(code) || (/\b(?:collectionUpdate|articleUpdate)\s*\(/.test(code) && /\baltText\b/.test(code));
+  },
+};
 
-const files = SCAN_ROOTS.flatMap((r) => sourceFiles(path.join(REPO_ROOT, r)));
+// The repo-root JS files too (webp-processor and friends run outside app/).
+const rootFiles = readdirSync(REPO_ROOT, { withFileTypes: true })
+  .filter((e) => e.isFile() && SOURCE_EXT.test(e.name))
+  .map((e) => path.join(REPO_ROOT, e.name));
+const files = [...SCAN_ROOTS.flatMap((r) => sourceFiles(path.join(REPO_ROOT, r))), ...rootFiles];
 const rel = (f: string) => path.relative(REPO_ROOT, f).split(path.sep).join("/");
 const code = (name: string) => stripComments(readFileSync(path.join(REPO_ROOT, name), "utf8"));
 

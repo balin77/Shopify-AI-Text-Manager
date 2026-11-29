@@ -651,6 +651,51 @@ interface InvalidateOptions {
   retranslatable?: (key: string) => boolean;
 }
 
+/**
+ * `removeAndVerifyAcrossLocales` for the §6.6 sweeps, with its `userErrors`
+ * evaluated. ONE call carries every changed key; a key Shopify refuses (for
+ * example one that no longer exists on the resource, as with a cleared value)
+ * could otherwise make the whole call remove nothing - NOT measured. So a
+ * userError is always logged, and with several keys each key that echoed
+ * nothing is sent once more on its own, so one refused key cannot hold the
+ * others' removal back. Never throws more than the helper it wraps.
+ */
+async function removeAcrossLocalesResilient(
+  gateway: PersistDeps["gateway"],
+  resourceId: string,
+  keys: string[],
+  locales: string[],
+): Promise<Set<string>> {
+  const first = await removeAndVerifyAcrossLocales(gateway, resourceId, keys, locales, "");
+  const confirmed = new Set(first.confirmedPairs);
+  if (first.userErrors.length === 0) return confirmed;
+  logger.warn("[BULK] translationsRemove answered userErrors", {
+    context: "Bulk",
+    resourceId,
+    keys,
+    errors: first.userErrors.map((e) => e.message).slice(0, 5),
+  });
+  if (keys.length < 2) return confirmed;
+  for (const key of keys) {
+    if (locales.some((locale) => confirmed.has(`${locale}${LOCALE_KEY_SEP}${key}`))) continue;
+    try {
+      const single = await removeAndVerifyAcrossLocales(gateway, resourceId, [key], locales, "");
+      for (const pair of single.confirmedPairs) confirmed.add(pair);
+      if (single.userErrors.length > 0) {
+        logger.warn("[BULK] translationsRemove refused a key", {
+          context: "Bulk",
+          resourceId,
+          key,
+          errors: single.userErrors.map((e) => e.message).slice(0, 3),
+        });
+      }
+    } catch {
+      // The key stays; the next sync corrects the local row.
+    }
+  }
+  return confirmed;
+}
+
 async function invalidateStaleForeignTranslations(
   deps: PersistDeps,
   rowType: BulkRowType,
@@ -742,7 +787,7 @@ async function invalidateStaleForeignTranslations(
     // next sync corrects). `estimateCalls` charges the call.
     const presentLocales = [...foreignLocales];
     const presentKeys = [...keys];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, resourceId, presentKeys, presentLocales, "");
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, resourceId, presentKeys, presentLocales);
     if (confirmedPairs.size === 0) return;
     const existing = presentLocales.flatMap((locale) => presentKeys.map((key) => ({ locale, key })));
 
@@ -851,7 +896,7 @@ async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: s
     // echo says which really held a translation. Every product's row of a
     // shared medium is cleaned below through `mirrorProductMediaAlt`.
     const locales = [...foreignLocales];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, mediaId, ["alt"], locales, "");
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, mediaId, ["alt"], locales);
     const confirmedLocales = locales.filter((locale) =>
       confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`),
     );
@@ -2620,7 +2665,7 @@ async function invalidateStaleFeaturedImageAltTranslations(
     const imageResourceId = await fetchFeaturedImageId(deps, rowType, parentId);
     if (!imageResourceId) return;
     const locales = [...foreignLocales];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, imageResourceId, ["alt"], locales, "");
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, imageResourceId, ["alt"], locales);
     const confirmed = locales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
     if (confirmed.length === 0) return;
     await db.contentTranslation.deleteMany({

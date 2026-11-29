@@ -737,13 +737,19 @@ export async function handleTranslateAltTextToAllLocales(
       }
 
       if (primaryAltChanged) {
-        await cleanFeaturedAltRemainder({
-          admin,
-          shop: session.shop,
+        const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+        const { ShopifyApiGateway: Gw } = await import("~/services/shopify-api-gateway.service");
+        await cleanupAfterAcceptTranslate({
+          gateway: new Gw(admin, session.shop),
           db,
-          shopifyContentService,
-          resourceId: itemId,
-          resourceType: contentConfig.resourceType as "Article" | "Collection",
+          shop: session.shop,
+          target: {
+            kind: "featured",
+            resourceId: itemId,
+            resourceType: contentConfig.resourceType as "Article" | "Collection",
+            contentService: shopifyContentService,
+          },
+          primaryAltText,
           keepLocales: [...savedLocales, ...keepLocalesFromCaller],
         });
       }
@@ -836,19 +842,22 @@ export async function handleTranslateAltTextToAllLocales(
     // request did not write still holds a translation of the old text.
     let retranslationTaskIds: string[] = [];
     if (primaryAltChanged && dbImage?.mediaId && dbImage.id) {
-      const { repairAltRemainingLocales } = await import("~/services/translations/product-alt-repair.server");
-      const repaired = await repairAltRemainingLocales({
+      const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+      const cleaned = await cleanupAfterAcceptTranslate({
         gateway,
         db,
         shop: session.shop,
-        productId: itemId,
-        productTitle: resolvedProductTitle,
-        imageId: dbImage.id,
-        mediaId: dbImage.mediaId,
-        alt: primaryAltText,
+        target: {
+          kind: "product",
+          productId: itemId,
+          productTitle: resolvedProductTitle,
+          imageId: dbImage.id,
+          mediaId: dbImage.mediaId,
+        },
+        primaryAltText,
         keepLocales: [...savedLocales, ...keepLocalesFromCaller],
       });
-      if (repaired.taskId) retranslationTaskIds = [repaired.taskId];
+      retranslationTaskIds = cleaned.taskIds;
     }
 
     await db.task.update({
@@ -884,53 +893,6 @@ export async function handleTranslateAltTextToAllLocales(
     const refused = managedRefusalResponseFromError(error, ctx.aiSettings, { actionType: "translateAltTextToAllLocales" });
     if (refused) return refused;
     return json({ success: false, error: errorMsg }, { status: 500 });
-  }
-}
-
-/**
- * The featured-image (collection / article) counterpart of
- * `repairAltRemainingLocales`: after "accept and translate" the languages this
- * request did not write keep a translation of the OLD alt, and so do the market
- * overrides of every language. Follows the merchant's stored deletion answer for
- * unreconciled surfaces; with "don't delete" nothing is touched. NOT
- * re-translated even with auto-translate on (the featured alt's repair lives in
- * the content service's own save and needs a changed-index save this flow does
- * not make) - listed in KNOWN_ISSUES. Never throws.
- */
-async function cleanFeaturedAltRemainder(opts: {
-  admin: ContentActionHandlerContext["admin"];
-  shop: string;
-  db: ContentActionHandlerContext["db"];
-  shopifyContentService: ContentActionHandlerContext["shopifyContentService"];
-  resourceId: string;
-  resourceType: "Article" | "Collection";
-  keepLocales: readonly string[];
-}): Promise<void> {
-  try {
-    const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
-    const policy = await loadTranslationChangePolicy(opts.shop, opts.db);
-    if (!policy.purgeUnreconciledSurfaces) return;
-    const { ShopifyApiGateway } = await import("~/services/shopify-api-gateway.service");
-    const { fetchShopLocales } = await import("~/services/sync-utils");
-    const { translationForeignLocales } = await import("~/services/translations/stale-translations.shared");
-    const gateway = new ShopifyApiGateway(opts.admin, opts.shop);
-    const foreignLocales = translationForeignLocales(await fetchShopLocales(gateway.graphql.bind(gateway)));
-    if (foreignLocales.length === 0) return; // an empty list is a failed lookup
-    const keep = new Set(opts.keepLocales);
-    await opts.shopifyContentService.invalidateFeaturedImageAltTranslations({
-      resourceId: opts.resourceId,
-      resourceType: opts.resourceType,
-      shop: opts.shop,
-      db: opts.db,
-      foreignLocales,
-      globalLocales: foreignLocales.filter((l) => !keep.has(l)),
-    });
-  } catch (error: unknown) {
-    logger.warn("[UnifiedContent] Featured alt cleanup after accept-and-translate skipped", {
-      context: "UnifiedContent",
-      resourceId: opts.resourceId,
-      error: error instanceof Error ? error.message : String(error),
-    });
   }
 }
 
