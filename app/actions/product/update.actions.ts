@@ -31,6 +31,7 @@ import { logger, loggers } from "~/utils/logger.server";
 import { markTranslationSaved } from "~/utils/translation-save-lock.server";
 import { altTextLockId, marketLayerLockId } from "~/services/translations/translation-locks.shared";
 import { collectRetranslationTaskIds } from "~/services/translations/retranslation-tasks.shared";
+import type { TranslationChangePolicy } from "~/services/translations/translation-change-policy.server";
 import {
   altRepairRetranslates,
   repairChangedProductAlts,
@@ -269,7 +270,41 @@ export async function handleUpdateProduct(
       const savedAltTextIndices = changedAltTextIndices.filter(
         (index) => !failedAltTextIndices.includes(index),
       );
-      response = await updatePrimaryProduct(gateway, db, productId, params, changedFields, savedAltTextIndices, context.session.shop, changedAttributeFields, options?.repairBudget);
+      // H3: the alt texts above are ALREADY written on Shopify. `updatePrimaryProduct`
+      // runs their repair at its very end, behind a dozen early returns (schema
+      // error, empty answer, userErrors, missing echo) and behind any throw - a
+      // rejected unrelated field (an invalid handle) then left the new primary alt
+      // live with every translation of the OLD one untouched, on a surface with
+      // no webhook and no sweep. It reports whether it got as far as the repair;
+      // when it did not, the repair runs here, for exactly the alts that landed.
+      const altRepairState: { ran: boolean } = { ran: false };
+      let abortedAltTaskIds: string[] = [];
+      try {
+        response = await updatePrimaryProduct(gateway, db, productId, params, changedFields, savedAltTextIndices, context.session.shop, changedAttributeFields, options?.repairBudget, altRepairState);
+      } finally {
+        if (!altRepairState.ran && savedAltTextIndices.length > 0) {
+          abortedAltTaskIds = await repairAltsAfterAbortedPrimaryUpdate({
+            gateway,
+            db,
+            shop: context.session.shop,
+            productId,
+            params,
+            changedAltTextIndices: savedAltTextIndices,
+          });
+        }
+      }
+      if (abortedAltTaskIds.length > 0) {
+        const responseData = (await readDataPayload<Record<string, unknown>>(response)) ?? {};
+        response = json(
+          {
+            ...responseData,
+            retranslationTaskIds: collectRetranslationTaskIds(
+              [...(Array.isArray(responseData.retranslationTaskIds) ? (responseData.retranslationTaskIds as string[]) : []), ...abortedAltTaskIds],
+            ),
+          },
+          { status: readDataStatus(response) ?? 200 },
+        );
+      }
     }
 
     // If alt-text saves failed, merge warning into the response
@@ -945,6 +980,98 @@ async function updateTranslatedProduct(
  * Also deletes translations for changed fields in all foreign languages
  */
 /**
+ * The repair of the alt texts a primary save wrote: purge or re-translate, by
+ * the ONE implementation the image manager's per-image save calls too
+ * (product-alt-repair.server.ts). Shared by `updatePrimaryProduct`'s normal end
+ * and the H3 fallback below. Never throws; returns the Task id, if a run started.
+ */
+async function repairPrimaryAltsOf(args: {
+  gateway: ShopifyApiGateway;
+  db: PrismaClient;
+  shop: string;
+  productId: string;
+  params: UpdateProductParams;
+  changedAltTextIndices: readonly number[];
+  productTitleFallback?: string;
+  policy: TranslationChangePolicy;
+  foreignLocales: string[];
+  primaryLocale: string;
+}): Promise<string | undefined> {
+  const { gateway, db, shop, productId, params } = args;
+  try {
+    const dbProduct = await db.product.findUnique({
+      where: { shop_id: { shop, id: productId } },
+      include: { images: { orderBy: { position: "asc" } } },
+    });
+    const changes: ProductAltChange[] = [];
+    for (const index of args.changedAltTextIndices) {
+      const image = dbProduct?.images?.[index];
+      if (!image) continue;
+      const written = params.confirmedAltTexts?.[index] ?? params.imageAltTexts?.[index];
+      changes.push({
+        imageId: image.id,
+        mediaId: image.mediaId ?? null,
+        ...(typeof written === "string" ? { alt: written } : {}),
+      });
+    }
+    const altOutcome = await repairChangedProductAlts({
+      gateway,
+      db,
+      shop,
+      productId,
+      productTitle: args.productTitleFallback || dbProduct?.title || productId,
+      changes,
+      policy: args.policy,
+      foreignLocales: args.foreignLocales,
+      primaryLocale: args.primaryLocale,
+    });
+    return altOutcome.taskId;
+  } catch (altError: unknown) {
+    loggers.product("warn", "Alt-text translation repair failed - translations kept", {
+      productId,
+      error: altError instanceof Error ? altError.message : String(altError),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * H3: `updatePrimaryProduct` returned (or threw) BEFORE its alt-text repair
+ * section although the alts were already written on Shopify by
+ * `updateImageAltTexts`. Load what that section would have had (policy, shop
+ * locales) and run the same repair for the alts that landed. Non-fatal and
+ * never throws: the response being returned is the save's own outcome.
+ */
+async function repairAltsAfterAbortedPrimaryUpdate(args: {
+  gateway: ShopifyApiGateway;
+  db: PrismaClient;
+  shop: string;
+  productId: string;
+  params: UpdateProductParams;
+  changedAltTextIndices: readonly number[];
+}): Promise<string[]> {
+  try {
+    const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
+    const policy = await loadTranslationChangePolicy(args.shop, args.db);
+    const { fetchShopLocales } = await import("~/services/sync-utils");
+    const shopLocales = await fetchShopLocales(args.gateway.graphql.bind(args.gateway));
+    const foreignLocales = shopLocales.filter((l) => !l.primary).map((l) => l.locale);
+    const primaryLocale = shopLocales.find((l) => l.primary)?.locale ?? "";
+    const retranslate = altRepairRetranslates(policy, foreignLocales, primaryLocale);
+    const purge = retranslate ? policy.purgeOnPrimaryChange : policy.purgeUnreconciledSurfaces;
+    if (!retranslate && !purge) return [];
+    const taskId = await repairPrimaryAltsOf({ ...args, policy, foreignLocales, primaryLocale });
+    return taskId ? [taskId] : [];
+  } catch (error: unknown) {
+    loggers.product("warn", "Alt-text translation repair after an aborted product update could not run", {
+      productId: args.productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
+}
+
+/**
  * The other SEO half of a ONE-SIDED primary SEO save, read fresh from Shopify. Throws when it cannot be
  * read (callers answer the refusal). A `null` half comes back as undefined: omitted, never sent as "".
  */
@@ -979,6 +1106,8 @@ async function updatePrimaryProduct(
    *  none of them; see the gate below for why that is the safe default. */
   changedAttributeFields: string[] = [],
   repairBudget?: RepairBudget,
+  /** Set to `ran: true` once the alt-text repair section is reached - see H3 in handleUpdateProduct. */
+  altRepairState?: { ran: boolean },
 ): Promise<DataResponse> {
   loggers.product("info", "Updating primary product", { productId, changedFields, changedAltTextIndices });
 
@@ -1678,41 +1807,21 @@ async function updatePrimaryProduct(
   // The alt texts this save rewrote: purged or re-translated, by the ONE
   // implementation the image manager's per-image save calls too
   // (product-alt-repair.server.ts).
+  if (altRepairState) altRepairState.ran = true;
   if (changedAltTextIndices.length > 0 && (purgeStaleAltTextTranslations || retranslateAltTexts) && changePolicy) {
-    try {
-      const dbProduct = await db.product.findUnique({
-        where: { shop_id: { shop, id: productId } },
-        include: { images: { orderBy: { position: "asc" } } },
-      });
-      const changes: ProductAltChange[] = [];
-      for (const index of changedAltTextIndices) {
-        const image = dbProduct?.images?.[index];
-        if (!image) continue;
-        const written = params.confirmedAltTexts?.[index] ?? params.imageAltTexts?.[index];
-        changes.push({
-          imageId: image.id,
-          mediaId: image.mediaId ?? null,
-          ...(typeof written === "string" ? { alt: written } : {}),
-        });
-      }
-      const altOutcome = await repairChangedProductAlts({
-        gateway,
-        db,
-        shop,
-        productId,
-        productTitle: (data.data.productUpdate.product?.title as string) || productId,
-        changes,
-        policy: changePolicy,
-        foreignLocales: altForeignLocales,
-        primaryLocale: altPrimaryLocale,
-      });
-      if (altOutcome.taskId) retranslationTaskIds.push(altOutcome.taskId);
-    } catch (altError: unknown) {
-      loggers.product("warn", "Alt-text translation repair failed — translations kept", {
-        productId,
-        error: altError instanceof Error ? altError.message : String(altError),
-      });
-    }
+    const altTaskId = await repairPrimaryAltsOf({
+      gateway,
+      db,
+      shop,
+      productId,
+      params,
+      changedAltTextIndices,
+      productTitleFallback: (data.data.productUpdate.product?.title as string) || productId,
+      policy: changePolicy,
+      foreignLocales: altForeignLocales,
+      primaryLocale: altPrimaryLocale,
+    });
+    if (altTaskId) retranslationTaskIds.push(altTaskId);
   }
 
   return json({

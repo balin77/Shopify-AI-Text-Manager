@@ -1816,6 +1816,73 @@ describe("a group spanning several resources (sub-resources)", () => {
     expect(shopify.removeTargets.sort()).toEqual([METAFIELD, OPTION, VALUE].sort());
   });
 
+  describe("H2 - a run that never starts must not leave the old translation live (surfaces the retry list cannot rebuild)", () => {
+    afterEach(() => {
+      db.aISettings.findUnique.mockImplementation(async () => ({ preferredProvider: "claude" }));
+    });
+
+    it("startFailed: the stale translations are removed (echo-verified) and the Task says so", async () => {
+      db.aISettings.findUnique.mockImplementation(async () => {
+        throw new Error("settings unavailable");
+      });
+      db.task.upsert.mockClear();
+
+      const result = await reconcileAfterPrimarySave(groupParams());
+      await awaitDetachedRetranslations();
+
+      expect(result.retranslating).toBe(3);
+      expect(ai.translateValues).not.toHaveBeenCalled();
+      expect(shopify.removeTargets.sort()).toEqual([METAFIELD, OPTION, VALUE].sort());
+      const upsert = (db.task.upsert.mock.calls.at(-1) as any[])[0];
+      expect(upsert.where.id).toBe(result.taskId);
+      expect(upsert.create.error).toBe("translations_run_not_started:3");
+      expect(upsert.create.status).toBe("completed_with_errors");
+    });
+
+    it("a run that THROWS as a whole falls back to the removal too", async () => {
+      ai.translateValues = vi.fn(async () => {
+        throw new Error("provider down");
+      });
+
+      await reconcileAfterPrimarySave(groupParams());
+      await awaitDetachedRetranslations();
+
+      expect(shopify.removeTargets.sort()).toEqual([METAFIELD, OPTION, VALUE].sort());
+    });
+
+    it("a MANAGED refusal deletes nothing and writes no not-started note", async () => {
+      ai.translateValues = vi.fn(async () => {
+        throw new ManagedAiRefusedError("budgetExceeded");
+      });
+      db.task.upsert.mockClear();
+
+      await reconcileAfterPrimarySave(groupParams());
+      await awaitDetachedRetranslations();
+
+      expect(shopify.removeCalls).toEqual([]);
+      expect(shopify.registerCalls).toEqual([]);
+      const codes = db.task.upsert.mock.calls.map((c: any[]) => c[0].create?.error);
+      expect(codes).not.toContain(expect.stringMatching(/^translations_run_not_started/));
+    });
+
+    it("a content-field run (the retry list CAN rebuild it) keeps its rows and goes on the retry list instead", async () => {
+      db.aISettings.findUnique.mockImplementation(async () => {
+        throw new Error("settings unavailable");
+      });
+      db.autoTranslateRetry.upsert.mockClear();
+
+      primary[PRODUCT] = { title: { value: "Box", digest: NEW } };
+      translated = { fr: [PRODUCT] };
+      await reconcileAfterPrimarySave(
+        groupParams({ translateAs: undefined, changed: [{ key: "title" }] }),
+      );
+      await awaitDetachedRetranslations();
+
+      expect(shopify.removeCalls).toEqual([]);
+      expect(db.autoTranslateRetry.upsert).toHaveBeenCalled();
+    });
+  });
+
   it("REMOVES an entry the generic prompt cannot carry, never re-translates it", async () => {
     // A multi-line text loses every newline to the prompt's sanitiser and a
     // list field is raw JSON. Either would be echo-confirmed and mirrored —

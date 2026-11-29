@@ -2463,6 +2463,8 @@ export const es: Translation = {
         "La clave de IA con la que se envió este trabajo ya no está guardada, por lo que no se pudo recoger el resultado. Vuelve a añadir la clave e inicia la ejecución de nuevo.",
       translationsNoneUsable:
         "La retraducción automática no produjo ninguna traducción utilizable.",
+      translationsRunNotStarted:
+        "La traducción automática no pudo iniciarse. Se eliminaron {count} traducción(es) obsoleta(s) para que no quede texto desactualizado en la tienda. Vuelve a traducir para rellenarlas.",
       managedAiBudgetExceeded:
         "El volumen de IA incluido en tu plan se ha agotado para este periodo. No se cambió nada: tus traducciones se mantienen tal cual.",
       managedAiTasterExhausted:

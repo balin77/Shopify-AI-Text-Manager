@@ -79,6 +79,8 @@ const FALLBACK: Record<string, string> = {
   seoOtherHalfUnreadable:
     "The other half of the SEO text (title or description) could not be read from Shopify, so nothing was saved. Your text is kept - please try again.",
   translationsNoneUsable: "The automatic re-translation produced no usable translation.",
+  translationsRunNotStarted:
+    "The automatic translation could not start. {count} outdated translation(s) were removed so that no outdated text stays on the storefront; translate again to refill them.",
   managedAiBudgetExceeded:
     "The AI volume included in your plan is used up for this period. Nothing was changed — your translations were left as they are.",
   managedAiTasterExhausted:
@@ -231,6 +233,13 @@ export function taskErrorText(raw: string | null | undefined, t: any): string | 
       return phrase(t, "seoOtherHalfUnreadable");
     case "translations_none_usable":
       return phrase(t, "translationsNoneUsable");
+    // The run never started for a surface the retry list cannot rebuild: the
+    // outdated translations were removed instead (`removeWhereRunCouldNotStart`).
+    case "translations_run_not_started": {
+      const removed = count(parts[1]);
+      if (removed === null) return neutral();
+      return fill(phrase(t, "translationsRunNotStarted"), { count: removed });
+    }
     // The brake on first translations proven by the primary digest baseline
     // alone (stale-translation-sync.server.ts): `<refused>:<cap>`. Written from
     // a webhook, which has no merchant locale — hence a code.

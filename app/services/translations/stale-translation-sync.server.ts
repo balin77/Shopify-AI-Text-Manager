@@ -3352,6 +3352,25 @@ async function repairStaleTranslations(
           supersededByMerchant() ? [] : outcome.startFailed ? retranslate : outcome.failed,
           outcome.startFailed ? "could_not_start" : outcome.failed.length > 0 ? "not_delivered" : undefined,
         );
+        // A target the retry list cannot rebuild (alt texts, sub-resources,
+        // metaobject fields, theme keys, menus: own mirror / value prompt) has
+        // no second chance, so a run that never started must not leave the
+        // stale translation live - see `removeWhereRunCouldNotStart`.
+        if (
+          outcome.startFailed &&
+          mayPurge &&
+          !retryableTarget(target, retranslate) &&
+          !supersededByMerchant()
+        ) {
+          const removedAfterStartFailure = await removeWhereRunCouldNotStart(
+            runGateway,
+            target,
+            mirror,
+            retranslate,
+            taskId!,
+          );
+          if (removedAfterStartFailure > 0) markTranslationSaved(lockId);
+        }
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
           context: "StaleTranslations",
@@ -3360,6 +3379,16 @@ async function repairStaleTranslations(
           error: error instanceof Error ? error.message : String(error),
         });
         await recordUndelivered(target, retranslate, retranslate, "run_failed");
+        if (mayPurge && !retryableTarget(target, retranslate) && !supersededByMerchant()) {
+          const removedAfterThrow = await removeWhereRunCouldNotStart(
+            runGateway,
+            target,
+            mirror,
+            retranslate,
+            taskId!,
+          );
+          if (removedAfterThrow > 0) markTranslationSaved(lockId);
+        }
       }
     };
 
@@ -3418,6 +3447,82 @@ function retryableTarget(
     !target.mirror &&
     entries.every((entry) => !entry.resourceId || entry.resourceId === target.resourceId)
   );
+}
+
+/**
+ * H2 (AUTO_TRANSLATION_GAPS): a run for a target the retry list CANNOT rebuild
+ * (a product/featured/library alt text, an option, metafield, metaobject
+ * field, theme key or menu title; each needs its own mirror and value prompt)
+ * that never started (setup threw: no usable AI key, a DB error on the Task
+ * row) or threw as a whole used to leave the OLD translation live for good:
+ * these surfaces have no webhook and no sweep, and nothing was on any list.
+ *
+ * Variant B was chosen over teaching the retry list the alt targets: a retry
+ * row addresses ONE resource with (key, locale) pairs, while an alt run spans
+ * several MediaImage GIDs under a product, three different mirrors and an
+ * `expectedValue` per medium, so a faithful rebuild needs a pair-format or
+ * schema change and a second copy of every caller's target construction.
+ * Instead the run falls back to what `failed` entries already get when the AI
+ * runs but cannot deliver: the echo-verified removal, so no text that no
+ * longer exists stays on the storefront. The caller asks `mayPurge` and the
+ * merchant-save claim first. NEVER reached for a managed-AI refusal (that
+ * returns before and deletes nothing), and handles on content surfaces are
+ * left standing. A FILL (`filled`) has nothing to remove and stays empty until
+ * the text moves again - said on the Task row, never silent.
+ *
+ * Residual, stated: `startFailed` cannot tell "no key" from a database blink;
+ * on the latter the removal is confirmed on Shopify and the local mirror row
+ * may stay until the next sync corrects it.
+ *
+ * Returns the number of removed pairs; never throws.
+ */
+async function removeWhereRunCouldNotStart(
+  gateway: ShopifyApiGateway,
+  target: RepairTarget,
+  mirror: TranslationMirror,
+  entries: readonly StaleTranslation[],
+  taskId: string,
+): Promise<number> {
+  let removed = 0;
+  try {
+    const removable = entries.filter((entry) => target.translateAs || entry.key !== "handle");
+    if (removable.length > 0) removed = await purgeStaleEntries(gateway, target, mirror, removable);
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Removal after a run that could not start failed", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  // Visible on the Tasks tab, under the id the page's watcher may already hold.
+  try {
+    const { db } = await import("../../db.server");
+    const { getTaskExpirationDate } = await import("../../config/constants");
+    const error = `translations_run_not_started:${removed}`;
+    await db.task.upsert({
+      where: { id: taskId },
+      create: {
+        id: taskId,
+        shop: target.shop,
+        type: "translation",
+        status: "completed_with_errors",
+        resourceType: target.taskResourceType ?? target.contentKind,
+        resourceId: target.resourceId,
+        resourceTitle: target.resourceTitle || target.resourceId,
+        fieldType: "autoTranslateExternalChange",
+        progress: 100,
+        total: entries.length,
+        error,
+        completedAt: new Date(),
+        expiresAt: getTaskExpirationDate(),
+      },
+      update: { status: "completed_with_errors", error, completedAt: new Date() },
+    });
+  } catch {
+    // Bookkeeping only.
+  }
+  return removed;
 }
 
 /**
