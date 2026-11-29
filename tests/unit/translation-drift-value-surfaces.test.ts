@@ -917,7 +917,15 @@ describe("scanTranslationDrift reaches the value surfaces", () => {
     expect(queried).toEqual(["PAGE", "ARTICLE", "BLOG", "SHOP_POLICY"]);
 
     queried.length = 0;
-    const result = await scanTranslationDrift({ gateway, shop: SHOP, foreignLocales: ["de"], primaryLocale: "en" });
+    // baselineOnly: the MEDIA_IMAGE pass (the last one) reads the policy for a
+    // handover and answers "failed" without one - covered in its own test file.
+    const result = await scanTranslationDrift({
+      gateway,
+      shop: SHOP,
+      foreignLocales: ["de"],
+      primaryLocale: "en",
+      baselineOnly: true,
+    });
 
     expect(queried).toEqual([
       "PAGE",
@@ -933,6 +941,7 @@ describe("scanTranslationDrift reaches the value surfaces", () => {
       "ONLINE_STORE_THEME_LOCALE_CONTENT",
       "FILTER",
       "SHOP",
+      "MEDIA_IMAGE",
     ]);
     expect(result.failedTypes).toEqual([]);
   });

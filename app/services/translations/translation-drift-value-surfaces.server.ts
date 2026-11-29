@@ -131,6 +131,11 @@ function disabledSurfaces(): Set<string> {
   );
 }
 
+/** Is one pass of the drift sweep switched off by the kill switch (the MEDIA_IMAGE pass asks as `media_image`)? */
+export function isValueSurfaceDisabled(id: string): boolean {
+  return disabledSurfaces().has(id);
+}
+
 /**
  * Nodes per page, divided by the locale count (see the header). The estimated
  * cost of the query is `2 + nodes * (2 + locales)` points - the connection, the

@@ -1,0 +1,652 @@
+/**
+ * The drift sweep's MEDIA_IMAGE pass ("Stufe 2" of the auto-translation gaps
+ * report, Paket 5): the alt texts of EVERY image of the shop - product images
+ * and media-library files - noticed when they changed outside this app and the
+ * `products/update` webhook (Paket 3) did not see it.
+ *
+ * Why a pass of its own and not an entry in `SCANNED_TYPES`: that sweep reads
+ * a locale alias per language inside every node and caps handovers per TYPE,
+ * which is right for a few hundred pages and wrong for thousands of images that
+ * carry ONE key. Here the page query reads `translatableContent` ONLY (no
+ * language aliases), the languages of the few images that moved are read in a
+ * second, small step, and the handover is grouped per PRODUCT.
+ *
+ * What it shares with Paket 3 - on purpose, nothing is a copy:
+ *  - the BASELINE: one `PrimaryDigestBaseline` row per MediaImage GID,
+ *    `{ alt: digest }` (media-alt-baseline.server.ts). A move proven by the
+ *    webhook is not proven again here (the webhook's claim advanced the row)
+ *    and the other way round.
+ *  - the REPAIR: a product's images go through `reconcileExternalAltChanges`
+ *    (external-alt-sync.server.ts) - rule one, fill-only plus a refresh of what
+ *    Shopify flags outdated, the brake in its order, the claim and every path
+ *    that takes it back, `neverPurge`, the market-override allowlist, the
+ *    per-image locks - and a library file through the same function with
+ *    `library: true` (resource type MediaImage, the `ContentTranslation`
+ *    mirror, the file's own GID as lock, the Paket 4 target shape). No second
+ *    implementation of any decision lives in this file.
+ *
+ * What is decided HERE, and only here:
+ *  - RULE ONE. An image with no stored digest is only SEEDED (create-only);
+ *    nothing is translated. A shop this sweep was not looking at (the caller's
+ *    `baselineOnly`: switch off, plan below Max, never swept, last sweep more
+ *    than three due windows old) gets a BASELINE-ONLY pass, and because the
+ *    pass can span several nights (below) that mode CONTINUES until one pass
+ *    has covered every image, or the images the later nights reach would be
+ *    compared against months-old digests and replayed as fresh evidence.
+ *  - A failed POLICY read writes and hands over nothing. A failed LANGUAGE
+ *    read of the second step holds every image of that chunk (no handover, no
+ *    baseline write): the pass can afford to wait a night, and an image it
+ *    could not read in one language is not an image that is empty there.
+ *  - An image no cache can place (no `ProductImage` row, and no library row
+ *    that says anything but `product`) is neither product nor library file:
+ *    its translations could not be mirrored where any editor looks, so
+ *    NOTHING is translated and only the baseline is advanced (conditionally) -
+ *    the owner's rule, and the cost is that an alt changed before the caches
+ *    caught up is not auto-translated until it changes again.
+ *  - The NIGHTLY CAP is the merchant's own daily limit where one is set
+ *    (`autoTranslateDailyLimit`, the REMAINING part of today's budget, up to
+ *    `MEDIA_HANDOVERS_WITH_LIMIT_MAX`), otherwise `MEDIA_HANDOVERS_UNLIMITED`.
+ *    Units are PRODUCTS (all moved images of a product are one detached run and
+ *    one unit of the limit) and library files; 2600 changed images over ~400
+ *    products are ~10 nights without a limit, not ~100 as a per-image cap
+ *    would be. Leftovers are not lost: their baseline is untouched, so they
+ *    come out of the next night's comparison again. Candidates new or changed
+ *    since an earlier night go first, repeats rotate (least recently handed
+ *    first), and a unit handed over with the SAME stale entries
+ *    `MAX_SAME_SIGNATURE_HANDOVERS` nights in a row is not handed over again
+ *    until they change (a provider that keeps refusing one image must not cost
+ *    an AI request every night; process-local memory, a restart forgets it).
+ *
+ * COST of one page: `translatableResources(first: 250)` reading
+ * `translatableContent { key value digest }`: the connection (2) plus per node
+ * the node, its `translatableContent` list and the list's one entry (a
+ * MediaImage translates exactly one key) = 2 + 250 * 3 = 752 points, under the
+ * 1000-point ceiling of a single query (`mediaSweepPageCost`, pinned by a
+ * test). The second step is `translatableResourcesByIds(first: 250)` with ONE
+ * locale and `translations(locale)` (one entry): the same 752, one query per
+ * (locale, chunk of 250 moved images) - the shape the product sync already
+ * measures. NOT measured: the real point charge of either query.
+ *
+ * CURSOR. A night walks at most `MEDIA_SWEEP_MAX_PAGES` pages (5000 images).
+ * Where the shop has more, the end cursor is kept in a `PrimaryDigestBaseline`
+ * row of its own (`resourceType "SweepCursor"`; no schema change, GDPR deletes
+ * it with the shop's rows) and the next night continues there. A cursor that is
+ * lost, expired or refused by Shopify only ever means "from the beginning" -
+ * nothing is marked as done by the cursor itself: what has been compared is
+ * recorded in the baselines. Reaching the end clears it, so the next night
+ * starts a new cycle.
+ *
+ * The MARKET layer is deliberately not read (like the content sweep): the
+ * override purge is an allowlist of overrides Shopify reports `outdated`, and
+ * with no market rows in hand the allowlist is empty - nothing is purged. The
+ * webhook path (which reads every layer) covers overrides.
+ *
+ * NOT MEASURED: that `translatableResources(resourceType: MEDIA_IMAGE)` pages
+ * the shop's whole file library (the type is a valid enum value in 2026-07),
+ * whether it includes images the Files API reports in states other than READY,
+ * and its point charge. A permanent silent no-op is the one outcome a sweep may
+ * never have: a pass that sees images and places none of them in either cache
+ * says so in the log.
+ */
+
+import { createHash } from "node:crypto";
+import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
+import { logger } from "../../utils/logger.server";
+import {
+  claimBaselineDigests,
+  isMediaImageGid,
+  loadMediaAltBaselines,
+  MEDIA_ALT_KEY,
+  seedMediaAltBaselines,
+} from "./media-alt-baseline.server";
+import { isLibraryUsageKind } from "./library-alt-repair.server";
+import { MAX_SAME_SIGNATURE_HANDOVERS, isValueSurfaceDisabled, type ValueScanResult } from "./translation-drift-value-surfaces.server";
+
+const MEDIA_TYPE = "MEDIA_IMAGE";
+
+export const MEDIA_SWEEP_PAGE_SIZE = 250;
+export const MEDIA_SWEEP_MAX_PAGES = 20;
+/** Units (products + library files) handed over per night with no merchant limit. */
+export const MEDIA_HANDOVERS_UNLIMITED = 40;
+/** Ceiling per night where the merchant's own daily limit decides (the remaining part of it). */
+export const MEDIA_HANDOVERS_WITH_LIMIT_MAX = 100;
+/** Images the second step reads languages for in one query. */
+const BY_IDS_CHUNK = 250;
+
+const CURSOR_ROW_ID = "sweep-cursor:MEDIA_IMAGE";
+const CURSOR_ROW_TYPE = "SweepCursor";
+
+/** The static cost estimate of one MEDIA_IMAGE page, for the test that pins the ceiling. */
+export function mediaSweepPageCost(pageSize: number = MEDIA_SWEEP_PAGE_SIZE): number {
+  return 2 + pageSize * 3;
+}
+
+/** The nightly cap: the merchant's remaining daily limit where set, else the fixed one. */
+export function mediaHandoverCap(limit: number | null, used: number): number {
+  if (limit === null) return MEDIA_HANDOVERS_UNLIMITED;
+  return Math.max(0, Math.min(MEDIA_HANDOVERS_WITH_LIMIT_MAX, limit - used));
+}
+
+interface MediaNode {
+  resourceId: string;
+  translatableContent: Array<{ key: string; value: string | null; digest: string | null }> | null;
+}
+
+interface MovedImage {
+  mediaId: string;
+  value: string;
+  digest: string;
+  /** The digest the baseline held (what a conditional advance expects). */
+  previous: string;
+}
+
+interface Unit {
+  /** Product GID, or the library file's own GID. */
+  key: string;
+  library: boolean;
+  title: string;
+  media: MovedImage[];
+  signature: string;
+}
+
+interface HandedEntry {
+  signature: string;
+  at: number;
+  streak: number;
+}
+/** Per shop: the signature of every unit handed over earlier. Order hint and give-up memory only. */
+const handedMemory = new Map<string, Map<string, HandedEntry>>();
+let handoverClock = 0;
+
+/** Test seam. */
+export function clearMediaHandoverMemory(): void {
+  handedMemory.clear();
+}
+
+function signatureOf(media: readonly MovedImage[]): string {
+  return createHash("sha1")
+    .update(
+      media
+        .map((m) => `${m.mediaId}/${m.digest}`)
+        .sort()
+        .join("|"),
+    )
+    .digest("hex");
+}
+
+function utcDay(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+interface CursorState {
+  cursor: string | null;
+  /** The pass in progress records baselines only (see the header). */
+  baselineOnly: boolean;
+}
+
+export async function scanMediaImages(params: {
+  gateway: ShopifyApiGateway;
+  shop: string;
+  foreignLocales: readonly string[];
+  /** The language the alts are written in; without it nothing can be translated. */
+  primaryLocale: string;
+  baselineOnly?: boolean;
+  /** A managed stand-down the caller's earlier passes already saw. */
+  standDown?: boolean;
+  /** Test seam. */
+  reconcile?: typeof import("./external-alt-sync.server").reconcileExternalAltChanges;
+}): Promise<ValueScanResult> {
+  const { gateway, shop, foreignLocales, primaryLocale } = params;
+  const result: ValueScanResult = {
+    changed: 0,
+    handed: 0,
+    failedTypes: [],
+    truncatedTypes: [],
+    queriedTypes: [],
+    managedStandDown: params.standDown ?? false,
+  };
+  if (foreignLocales.length === 0 || !primaryLocale) return result;
+  if (isValueSurfaceDisabled("media_image")) return result;
+
+  try {
+    await run();
+  } catch (error: unknown) {
+    if (!result.failedTypes.includes(MEDIA_TYPE)) result.failedTypes.push(MEDIA_TYPE);
+    logger.warn("[DriftScan] MEDIA_IMAGE sweep failed - the images stay unchecked tonight", {
+      context: "DriftScan",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return result;
+
+  async function run(): Promise<void> {
+    const { db } = await import("../../db.server");
+    const reconcile =
+      params.reconcile ?? (await import("./external-alt-sync.server")).reconcileExternalAltChanges;
+
+    // The policy, once, and only where a handover is possible. A FAILED read
+    // (`DEFAULT_POLICY`) writes nothing at all: advancing a baseline on it would
+    // swallow moves the next night could still prove.
+    let policy: Awaited<ReturnType<typeof import("./translation-change-policy.server").loadTranslationChangePolicy>> | null = null;
+    if (!params.baselineOnly) {
+      const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
+      const loaded = await loadTranslationChangePolicy(shop);
+      if (loaded === DEFAULT_POLICY) {
+        result.failedTypes.push(MEDIA_TYPE);
+        logger.warn("[DriftScan] MEDIA_IMAGE sweep skipped - the policy could not be read", { context: "DriftScan", shop });
+        return;
+      }
+      policy = loaded;
+    }
+
+    const stored = await readCursor();
+    // The mode of a pass in progress wins over the caller's: a baseline-only
+    // pass that did not reach the end must finish before moves are proven.
+    let baselineOnly = params.baselineOnly === true || (!!stored?.cursor && stored.baselineOnly);
+    if (policy && !policy.autoTranslateExternalChanges) baselineOnly = true;
+    // A NEW baseline-only epoch (the caller says the shop was not being swept)
+    // restarts the walk: a normal-mode cursor must not carry on in it.
+    let cursor: string | null =
+      params.baselineOnly === true && !(stored?.cursor && stored.baselineOnly) ? null : (stored?.cursor ?? null);
+
+    result.queriedTypes.push(MEDIA_TYPE);
+    const moved: MovedImage[] = [];
+    let seen = 0;
+    let reachedEnd = false;
+    let pages = 0;
+
+    for (; pages < MEDIA_SWEEP_MAX_PAGES; pages++) {
+      let page: { nodes: MediaNode[]; next: string | null };
+      try {
+        page = await fetchPage(cursor);
+      } catch (error: unknown) {
+        if (cursor !== null) {
+          // A cursor Shopify refuses is "from the beginning" tomorrow.
+          await writeCursor(null);
+          logger.warn("[DriftScan] MEDIA_IMAGE cursor refused - the next sweep starts from the beginning", {
+            context: "DriftScan",
+            shop,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        throw error;
+      }
+      const candidates = page.nodes
+        .map((node) => {
+          const alt = node.translatableContent?.find((item) => item.key === MEDIA_ALT_KEY);
+          return { id: node.resourceId, value: alt?.value ?? "", digest: alt?.digest ?? "" };
+        })
+        // An empty alt has no `translatableContent` entry at all - the same
+        // answer as a node that came back unread - so it is never evidence and
+        // never a baseline.
+        .filter((c) => isMediaImageGid(c.id) && !!c.digest && !!c.value.trim());
+      seen += candidates.length;
+
+      if (candidates.length > 0) {
+        // The page's baselines in ONE query. A failed read throws and fails the
+        // sweep: going on would write baselines over ones it could not compare.
+        const baselines = await loadMediaAltBaselines(shop, candidates.map((c) => c.id), db);
+        if (baselines === null) throw new Error("the media alt baselines could not be read");
+        const unseen = candidates.filter((c) => !baselines.has(c.id));
+        if (unseen.length > 0) await seedMediaAltBaselines(shop, unseen.map((c) => ({ mediaId: c.id, digest: c.digest })), db);
+        for (const c of candidates) {
+          const previous = baselines.get(c.id);
+          if (previous === undefined || previous === c.digest) continue;
+          if (baselineOnly) {
+            await advance({ mediaId: c.id, value: c.value, digest: c.digest, previous });
+          } else if (moved.length < MEDIA_SWEEP_MAX_PAGES * MEDIA_SWEEP_PAGE_SIZE) {
+            moved.push({ mediaId: c.id, value: c.value, digest: c.digest, previous });
+          }
+        }
+      }
+      if (!page.next) {
+        reachedEnd = true;
+        pages++;
+        break;
+      }
+      cursor = page.next;
+    }
+
+    // Where the cursor goes for the next night.
+    if (reachedEnd) await writeCursor(null);
+    else {
+      await writeCursor({ cursor, baselineOnly });
+      logger.info("[DriftScan] MEDIA_IMAGE sweep continues tomorrow from its cursor", {
+        context: "DriftScan",
+        shop,
+        pages,
+        baselineOnly,
+      });
+    }
+
+    if (baselineOnly || moved.length === 0) {
+      logger.info("[DriftScan] MEDIA_IMAGE swept", { context: "DriftScan", shop, seen, moved: moved.length, baselineOnly, pages });
+      return;
+    }
+
+    // --- Who owns the images that moved ------------------------------------
+    const ids = moved.map((m) => m.mediaId);
+    const productRows = (await db.productImage.findMany({
+      where: { mediaId: { in: ids }, product: { shop } },
+      select: { mediaId: true, productId: true, product: { select: { title: true } } },
+    })) as Array<{ mediaId: string | null; productId: string; product?: { title?: string | null } | null }>;
+    const productOf = new Map<string, { productId: string; title: string }>();
+    for (const row of productRows) {
+      if (!row.mediaId) continue;
+      const known = productOf.get(row.mediaId);
+      // One MediaImage may be cached under several products: it is ONE Shopify
+      // resource, and the repair's mirror writes every product's row of it, so
+      // any one product is a correct owner - the smallest id, so that the same
+      // one is chosen every night.
+      if (!known || row.productId < known.productId) {
+        productOf.set(row.mediaId, { productId: row.productId, title: row.product?.title ?? "" });
+      }
+    }
+    const rest = ids.filter((id) => !productOf.has(id));
+    const libraryRows =
+      rest.length > 0
+        ? ((await db.mediaLibraryImage.findMany({
+            where: { shop, id: { in: rest } },
+            select: { id: true, usageKind: true, filename: true },
+          })) as Array<{ id: string; usageKind?: string | null; filename?: string | null }>)
+        : [];
+    const libraryOf = new Map(
+      libraryRows.filter((row) => isLibraryUsageKind(row.usageKind)).map((row) => [row.id, row.filename || row.id]),
+    );
+
+    const unitsByKey = new Map<string, Unit>();
+    const unplaced: MovedImage[] = [];
+    for (const image of moved) {
+      const product = productOf.get(image.mediaId);
+      const key = product ? product.productId : libraryOf.has(image.mediaId) ? image.mediaId : null;
+      if (key === null) {
+        unplaced.push(image);
+        continue;
+      }
+      const unit = unitsByKey.get(key) ?? {
+        key,
+        library: !product,
+        title: product ? product.title || key : (libraryOf.get(image.mediaId) as string),
+        media: [],
+        signature: "",
+      };
+      unit.media.push(image);
+      unitsByKey.set(key, unit);
+    }
+    for (const unit of unitsByKey.values()) unit.signature = signatureOf(unit.media);
+    if (unplaced.length > 0) {
+      // Neither product media nor a library file in any cache: nothing to
+      // mirror the translations into where an editor would look. Only the
+      // baseline moves (conditionally), see the header.
+      for (const image of unplaced) await advance(image);
+      logger.info("[DriftScan] MEDIA_IMAGE images no cache can place - baseline recorded, nothing translated", {
+        context: "DriftScan",
+        shop,
+        count: unplaced.length,
+      });
+    }
+    if (seen > 0 && unitsByKey.size === 0 && unplaced.length === moved.length) {
+      logger.warn("[DriftScan] No moved MEDIA_IMAGE matched a cache - check the id spelling or the media sync", {
+        context: "DriftScan",
+        shop,
+        moved: moved.length,
+      });
+    }
+    result.changed += unitsByKey.size;
+    if (unitsByKey.size === 0) return;
+
+    // --- The cap and the order --------------------------------------------
+    const policyNow = policy!;
+    let used = 0;
+    if (policyNow.autoTranslateDailyLimit !== null) {
+      try {
+        const row = await db.autoTranslateFillBudget.findUnique({
+          where: { shop_day: { shop, day: utcDay() } },
+          select: { used: true },
+        });
+        used = row?.used ?? 0;
+      } catch {
+        // Unreadable: the reservation inside the repair is the authority.
+        used = 0;
+      }
+    }
+    const cap = mediaHandoverCap(policyNow.autoTranslateDailyLimit, used);
+    const before = handedMemory.get(shop) ?? new Map<string, HandedEntry>();
+    const isRepeat = (u: Unit) => before.get(u.key)?.signature === u.signature;
+    const givenUp = (u: Unit) => isRepeat(u) && before.get(u.key)!.streak >= MAX_SAME_SIGNATURE_HANDOVERS;
+    const all = [...unitsByKey.values()];
+    for (const unit of all) {
+      if (givenUp(unit)) {
+        logger.warn("[DriftScan] An image unit keeps coming back with the same stale alt - not handed over again until it changes", {
+          context: "DriftScan",
+          shop,
+          unit: unit.key,
+          nights: before.get(unit.key)!.streak,
+        });
+      }
+    }
+    const ordered = [
+      ...all.filter((u) => !isRepeat(u)),
+      ...all.filter((u) => isRepeat(u) && !givenUp(u)).sort((a, b) => before.get(a.key)!.at - before.get(b.key)!.at),
+    ];
+    if (cap === 0) {
+      logger.info("[DriftScan] MEDIA_IMAGE handover skipped - the merchant's daily limit is spent", { context: "DriftScan", shop });
+      return;
+    }
+    const chosen = result.managedStandDown ? [] : ordered.slice(0, cap);
+    if (chosen.length === 0) return;
+
+    // --- The languages of the images that moved, and only those ------------
+    const chosenMedia = chosen.flatMap((u) => u.media.map((m) => m.mediaId));
+    const read = await readTranslations(chosenMedia);
+
+    const clock = ++handoverClock;
+    const handedNow = new Set<string>();
+    const stoodDown = new Set<string>();
+    for (const unit of chosen) {
+      if (result.managedStandDown) break;
+      // A language of this unit that could not be read holds the whole unit.
+      if (unit.media.some((m) => read.unreadMedia.has(m.mediaId))) {
+        logger.info("[DriftScan] A MEDIA_IMAGE unit is held - its translations could not be read tonight", {
+          context: "DriftScan",
+          shop,
+          unit: unit.key,
+        });
+        continue;
+      }
+      result.handed++;
+      handedNow.add(unit.key);
+      const outcome = await reconcile({
+        client: gateway as never,
+        shop,
+        productId: unit.key,
+        productTitle: unit.title,
+        content: new Map(unit.media.map((m) => [m.mediaId, { value: m.value, digest: m.digest }])),
+        translations: read.rows.filter((row) => unit.media.some((m) => m.mediaId === row.mediaId)),
+        foreignLocales,
+        unreadLocales: [],
+        primaryLocale,
+        ...(unit.library ? { library: true } : {}),
+      });
+      if (outcome?.managedStandDown) {
+        // Shop-wide and settles nothing: the rest is left exactly as it is.
+        result.managedStandDown = true;
+        stoodDown.add(unit.key);
+      }
+    }
+
+    const remembered = new Map<string, HandedEntry>();
+    for (const unit of all) {
+      if (handedNow.has(unit.key)) {
+        const prior = isRepeat(unit) ? before.get(unit.key)!.streak : 0;
+        // A refusal is not a failed night: it does not count.
+        remembered.set(unit.key, {
+          signature: unit.signature,
+          at: clock,
+          streak: stoodDown.has(unit.key) ? prior : prior + 1,
+        });
+      } else if (isRepeat(unit)) remembered.set(unit.key, before.get(unit.key)!);
+    }
+    if (remembered.size === 0) handedMemory.delete(shop);
+    else handedMemory.set(shop, remembered);
+    logger.info("[DriftScan] MEDIA_IMAGE swept", {
+      context: "DriftScan",
+      shop,
+      seen,
+      moved: moved.length,
+      units: all.length,
+      handed: handedNow.size,
+      cap,
+      pages,
+    });
+  }
+
+  /** Record a seen digest over the one the baseline held (compare-and-swap; a newer one survives). */
+  async function advance(image: MovedImage): Promise<void> {
+    const { db } = await import("../../db.server");
+    await claimBaselineDigests(
+      shop,
+      image.mediaId,
+      { [MEDIA_ALT_KEY]: image.previous },
+      { [MEDIA_ALT_KEY]: image.digest },
+      db,
+    );
+  }
+
+  async function readCursor(): Promise<CursorState | null> {
+    try {
+      const { db } = await import("../../db.server");
+      const row = (await db.primaryDigestBaseline.findFirst({
+        where: { shop, resourceId: CURSOR_ROW_ID },
+        select: { digests: true },
+      })) as { digests?: unknown } | null;
+      const digests = row?.digests as { cursor?: unknown; baselineOnly?: unknown } | null | undefined;
+      if (!digests || typeof digests.cursor !== "string" || !digests.cursor) return null;
+      return { cursor: digests.cursor, baselineOnly: digests.baselineOnly === true };
+    } catch {
+      // A lost cursor means "from the beginning" and nothing else.
+      return null;
+    }
+  }
+
+  async function writeCursor(state: CursorState | null): Promise<void> {
+    try {
+      const { db } = await import("../../db.server");
+      if (!state || !state.cursor) {
+        await db.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: CURSOR_ROW_ID } });
+        return;
+      }
+      const digests = { cursor: state.cursor, baselineOnly: state.baselineOnly };
+      await db.primaryDigestBaseline.upsert({
+        where: { shop_resourceId: { shop, resourceId: CURSOR_ROW_ID } },
+        create: { shop, resourceId: CURSOR_ROW_ID, resourceType: CURSOR_ROW_TYPE, digests },
+        update: { digests },
+      });
+    } catch (error: unknown) {
+      logger.warn("[DriftScan] Could not store the MEDIA_IMAGE cursor - the next sweep starts from the beginning", {
+        context: "DriftScan",
+        shop,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async function fetchPage(after: string | null): Promise<{ nodes: MediaNode[]; next: string | null }> {
+    const response = await gateway.graphql(
+      `#graphql
+        query mediaImageDriftSweep($first: Int!, $after: String) {
+          translatableResources(first: $first, after: $after, resourceType: MEDIA_IMAGE) {
+            edges {
+              node {
+                resourceId
+                translatableContent { key value digest }
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+      { variables: { first: MEDIA_SWEEP_PAGE_SIZE, after } },
+    );
+    const payload = (await response.json()) as {
+      data?: {
+        translatableResources?: {
+          edges?: Array<{ node: MediaNode }> | null;
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null;
+        } | null;
+      };
+      errors?: Array<{ message?: string }>;
+    };
+    if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+    const connection = payload.data?.translatableResources;
+    if (!connection) throw new Error("translatableResources(MEDIA_IMAGE) answered without a connection");
+    return {
+      nodes: (connection.edges ?? []).map((edge) => edge.node),
+      next: connection.pageInfo?.hasNextPage ? (connection.pageInfo.endCursor ?? null) : null,
+    };
+  }
+
+  /**
+   * The GLOBAL translations of exactly the images that moved, one query per
+   * (locale, chunk of 250). A (locale, chunk) that fails marks every image of
+   * the chunk unread - the unit is held, never filled over an unread language.
+   */
+  async function readTranslations(mediaIds: readonly string[]): Promise<{
+    rows: Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }>;
+    unreadMedia: Set<string>;
+  }> {
+    const rows: Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }> = [];
+    const unreadMedia = new Set<string>();
+    for (let i = 0; i < mediaIds.length; i += BY_IDS_CHUNK) {
+      const chunk = mediaIds.slice(i, i + BY_IDS_CHUNK);
+      for (const locale of foreignLocales) {
+        try {
+          const response = await gateway.graphql(
+            `#graphql
+              query mediaImageDriftTranslations($resourceIds: [ID!]!, $locale: String!) {
+                translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
+                  edges {
+                    node {
+                      resourceId
+                      translations(locale: $locale) { key value outdated }
+                    }
+                  }
+                }
+              }`,
+            { variables: { resourceIds: chunk, locale } },
+          );
+          const payload = (await response.json()) as {
+            data?: {
+              translatableResourcesByIds?: {
+                edges?: Array<{
+                  node: { resourceId: string; translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null };
+                }> | null;
+              } | null;
+            };
+            errors?: unknown[];
+          };
+          const edges = payload.data?.translatableResourcesByIds?.edges;
+          if (payload.errors?.length || !edges) {
+            for (const id of chunk) unreadMedia.add(id);
+            continue;
+          }
+          for (const edge of edges) {
+            const row = edge.node.translations?.find((t) => t.key === MEDIA_ALT_KEY);
+            // `value: null` is a key with no translation in that locale, not a translation.
+            if (!row?.value) continue;
+            rows.push({
+              mediaId: edge.node.resourceId,
+              locale,
+              altText: row.value,
+              marketId: "",
+              ...(typeof row.outdated === "boolean" ? { outdated: row.outdated } : {}),
+            });
+          }
+        } catch {
+          for (const id of chunk) unreadMedia.add(id);
+        }
+      }
+    }
+    return { rows, unreadMedia };
+  }
+}
