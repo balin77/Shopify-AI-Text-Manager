@@ -109,6 +109,18 @@ export const VALUE_HANDOVERS = {
  */
 export const MAX_KEYS_PER_HANDOVER = 60;
 
+/**
+ * Sweeps in a row that may hand the SAME resource over with the SAME stale
+ * entries. Seen from the sweep, a handover that fails (or is rolled back
+ * because the run failed) looks exactly like the one before it: the same
+ * entries are still stale the next night. After this many such nights the
+ * resource is not handed over any more until its entries change, so a key the
+ * provider keeps refusing cannot cost an AI request every night for ever. The
+ * memory is process-local: a restart forgets it (the cost is a few more
+ * attempts), and nothing tells the merchant (see KNOWN_ISSUES).
+ */
+export const MAX_SAME_SIGNATURE_HANDOVERS = 3;
+
 /** Kill switch per surface without a redeploy: comma list of surface ids. */
 function disabledSurfaces(): Set<string> {
   return new Set(
@@ -528,7 +540,15 @@ interface Candidate {
 }
 
 /** Per shop and (surface, type): the signature of every resource handed over earlier. Order hint only. */
-const valueHandedMemory = new Map<string, Map<string, { signature: string; at: number }>>();
+interface HandedEntry {
+  signature: string;
+  at: number;
+  /** Consecutive sweeps that handed this resource over with the SAME stale entries. */
+  streak: number;
+  /** Keys the last handover left out because of the key cap, tried first next time. */
+  deferred: string[];
+}
+const valueHandedMemory = new Map<string, Map<string, HandedEntry>>();
 let valueHandoverClock = 0;
 
 /** Test seam. */
@@ -770,15 +790,20 @@ export async function scanValueSurfaces(params: {
      * at their old digest and they are proven again tomorrow. Deterministic
      * (sorted), so the same keys are not skipped for ever.
      */
-    function limitKeys(candidate: Candidate): {
+    function limitKeys(candidate: Candidate, previouslyDeferred: readonly string[] = []): {
       primaryContent: Record<string, PrimaryContentEntry>;
       translations: SyncedTranslation[];
+      deferredKeys: string[];
     } {
       const proven = [...new Set(candidate.staleEntries.map((entry) => entry.key))].sort();
       if (proven.length <= MAX_KEYS_PER_HANDOVER) {
-        return { primaryContent: candidate.primaryContent, translations: candidate.translations };
+        return { primaryContent: candidate.primaryContent, translations: candidate.translations, deferredKeys: [] };
       }
-      const deferred = new Set(proven.slice(MAX_KEYS_PER_HANDOVER));
+      // The keys the last handover left out go FIRST, then the sorted rest:
+      // with a plain sort, 60 keys that keep failing would block key 61 on for ever.
+      const earlier = new Set(previouslyDeferred);
+      const ranked = [...proven.filter((key) => earlier.has(key)), ...proven.filter((key) => !earlier.has(key))];
+      const deferred = new Set(ranked.slice(MAX_KEYS_PER_HANDOVER));
       logger.info("[DriftScan] Key cap reached - the rest is next night's work", {
         context: "DriftScan",
         shop,
@@ -790,21 +815,36 @@ export async function scanValueSurfaces(params: {
       return {
         primaryContent: Object.fromEntries(Object.entries(candidate.primaryContent).filter(([key]) => !deferred.has(key))),
         translations: candidate.translations.filter((row) => !deferred.has(row.key)),
+        deferredKeys: [...deferred],
       };
     }
 
     async function handOver(): Promise<void> {
       const memoryKey = `${shop}\u0000${surface.id}\u0000${type.shopify}`;
-      const before = valueHandedMemory.get(memoryKey) ?? new Map<string, { signature: string; at: number }>();
+      const before = valueHandedMemory.get(memoryKey) ?? new Map<string, HandedEntry>();
       const isRepeat = (c: Candidate) => before.get(c.node.resourceId)?.signature === c.signature;
+      const givenUp = (c: Candidate) => isRepeat(c) && before.get(c.node.resourceId)!.streak >= MAX_SAME_SIGNATURE_HANDOVERS;
+      for (const c of candidates) {
+        if (givenUp(c)) {
+          logger.warn("[DriftScan] A value resource keeps coming back with the same stale entries - not handed over again until they change", {
+            context: "DriftScan",
+            shop,
+            surface: surface.id,
+            resourceId: c.node.resourceId,
+            nights: before.get(c.node.resourceId)!.streak,
+          });
+        }
+      }
       const ordered = [
         ...candidates.filter((c) => !isRepeat(c)),
         ...candidates
-          .filter(isRepeat)
+          .filter((c) => isRepeat(c) && !givenUp(c))
           .sort((a, b) => before.get(a.node.resourceId)!.at - before.get(b.node.resourceId)!.at),
       ];
       const clock = ++valueHandoverClock;
       const handedNow = new Set<string>();
+      const deferredNow = new Map<string, string[]>();
+      const stoodDownNow = new Set<string>();
       let handedHere = 0;
       for (const candidate of ordered) {
         if (handedHere >= type.handovers) break;
@@ -822,7 +862,11 @@ export async function scanValueSurfaces(params: {
         handedHere++;
         handedNow.add(candidate.node.resourceId);
         const { node, target } = candidate;
-        const { primaryContent, translations } = limitKeys(candidate);
+        const { primaryContent, translations, deferredKeys } = limitKeys(
+          candidate,
+          before.get(node.resourceId)?.deferred ?? [],
+        );
+        deferredNow.set(node.resourceId, deferredKeys);
         const outcome = await reconcile({
           client: gateway,
           shop,
@@ -848,13 +892,22 @@ export async function scanValueSurfaces(params: {
           // Nothing was touched; the proof stays where it is for the night the
           // budget is back. No row digest is advanced for a handed-over entry.
           standDown = true;
+          // A refusal is not a failed night: it does not count.
+          stoodDownNow.add(node.resourceId);
         }
       }
-      const remembered = new Map<string, { signature: string; at: number }>();
+      const remembered = new Map<string, HandedEntry>();
       for (const candidate of candidates) {
         const id = candidate.node.resourceId;
-        if (handedNow.has(id)) remembered.set(id, { signature: candidate.signature, at: clock });
-        else if (isRepeat(candidate)) remembered.set(id, before.get(id)!);
+        if (handedNow.has(id)) {
+          const prior = isRepeat(candidate) ? before.get(id)!.streak : 0;
+          remembered.set(id, {
+            signature: candidate.signature,
+            at: clock,
+            streak: stoodDownNow.has(id) ? prior : prior + 1,
+            deferred: deferredNow.get(id) ?? [],
+          });
+        } else if (isRepeat(candidate)) remembered.set(id, before.get(id)!);
       }
       if (remembered.size === 0) valueHandedMemory.delete(memoryKey);
       else valueHandedMemory.set(memoryKey, remembered);

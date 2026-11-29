@@ -46,6 +46,7 @@ import {
   SHOP_SURFACE,
   VALUE_HANDOVERS,
   MAX_KEYS_PER_HANDOVER,
+  MAX_SAME_SIGNATURE_HANDOVERS,
   type ValueSurface,
   type ValueNodeTarget,
 } from "../../app/services/translations/translation-drift-value-surfaces.server";
@@ -387,6 +388,81 @@ describe("scanValueSurfaces - the engine", () => {
     await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
 
     expect(Object.keys((reconcile.mock.calls[0][0] as ReconcileParams).primaryContent)).toHaveLength(MAX_KEYS_PER_HANDOVER);
+  });
+
+  describe("a resource that keeps failing", () => {
+    const id = "gid://shopify/Metaobject/1";
+    const gatewayFor = (digest: string) =>
+      fakeGateway({
+        METAOBJECT: [
+          {
+            resourceId: id,
+            content: [{ key: KEY, value: "Hello", digest }],
+            translated: { de: { [KEY]: { value: "Hallo", outdated: true } } },
+          },
+        ],
+      }).gateway;
+
+    it("is handed over MAX_SAME_SIGNATURE_HANDOVERS nights in a row, then no more until its entries change", async () => {
+      db.primaryDigestBaseline.findMany.mockResolvedValue([baselineOf(id, { [KEY]: OLD })]);
+      const reconcile = reconcileFn();
+      for (let night = 0; night < MAX_SAME_SIGNATURE_HANDOVERS + 2; night++) {
+        await scanValueSurfaces({ ...base, gateway: gatewayFor(NEW), reconcile, surfaces: [testSurface()] });
+      }
+      // The same stale entries came back every night (the run failed and gave
+      // its claim back): after the third attempt it is left alone.
+      expect(reconcile).toHaveBeenCalledTimes(MAX_SAME_SIGNATURE_HANDOVERS);
+
+      // The text moved again: a new signature, so it is handed over again.
+      await scanValueSurfaces({ ...base, gateway: gatewayFor("digest-newer"), reconcile, surfaces: [testSurface()] });
+      expect(reconcile).toHaveBeenCalledTimes(MAX_SAME_SIGNATURE_HANDOVERS + 1);
+    });
+
+    it("a managed stand-down is not a failed night", async () => {
+      db.primaryDigestBaseline.findMany.mockResolvedValue([baselineOf(id, { [KEY]: OLD })]);
+      const reconcile = vi.fn<ReconcileFn>(async () => ({
+        removed: 0,
+        retranslating: 0,
+        startFailed: true,
+        managedStandDown: "budgetExceeded" as never,
+      }));
+      for (let night = 0; night < MAX_SAME_SIGNATURE_HANDOVERS + 2; night++) {
+        await scanValueSurfaces({ ...base, gateway: gatewayFor(NEW), reconcile, surfaces: [testSurface()] });
+        // The next night is a new sweep: the stand-down is shop-wide per sweep.
+      }
+      // Night one hands it over (and learns of the refusal); later nights skip
+      // translating candidates only when the CALLER passes the stand-down, so
+      // here every night hands it over again - never given up.
+      expect(reconcile.mock.calls.length).toBe(MAX_SAME_SIGNATURE_HANDOVERS + 2);
+    });
+  });
+
+  it("the keys left out by the cap come FIRST the next night - key 61 is not starved", async () => {
+    const total = MAX_KEYS_PER_HANDOVER + 10;
+    const keys = Array.from({ length: total }, (_, i) => `k${String(i).padStart(3, "0")}`);
+    db.primaryDigestBaseline.findMany.mockResolvedValue([
+      baselineOf("gid://shopify/Metaobject/1", Object.fromEntries(keys.map((key) => [key, OLD]))),
+    ]);
+    const { gateway } = fakeGateway({
+      METAOBJECT: [
+        {
+          resourceId: "gid://shopify/Metaobject/1",
+          content: keys.map((key) => ({ key, value: key, digest: NEW })),
+          translated: { de: Object.fromEntries(keys.map((key) => [key, { value: "x", outdated: true }])) },
+        },
+      ],
+    });
+    const reconcile = reconcileFn();
+
+    // The first 60 keep failing (the baseline row never moves in this test).
+    await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
+    await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
+
+    const first = Object.keys((reconcile.mock.calls[0][0] as ReconcileParams).primaryContent);
+    const second = Object.keys((reconcile.mock.calls[1][0] as ReconcileParams).primaryContent);
+    expect(first).toEqual(keys.slice(0, MAX_KEYS_PER_HANDOVER));
+    for (const key of keys.slice(MAX_KEYS_PER_HANDOVER)) expect(second).toContain(key);
+    expect(second).toHaveLength(MAX_KEYS_PER_HANDOVER);
   });
 
   describe("the handover cap", () => {
