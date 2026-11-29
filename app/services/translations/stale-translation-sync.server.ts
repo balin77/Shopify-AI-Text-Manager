@@ -1042,6 +1042,45 @@ export async function loadPreviousTranslationDigests(
 }
 
 /**
+ * The mirror digests a NON-reconciling sync must hold on to (see
+ * `holdProvenMoveDigests`). `{}` = hold nothing = the historic behaviour: the
+ * proof only matters to a shop whose auto-translation is in force (the sweep
+ * selects no other), and holding it for a shop that has the switch off would
+ * replay old edits the day it is switched on. The policy read is cached for a
+ * short while per shop, because the background sync calls this once per
+ * resource every minute.
+ */
+const HOLD_POLICY_TTL_MS = 30_000;
+const holdPolicyCache = new Map<string, { at: number; hold: boolean }>();
+
+export async function loadDigestsToHold(
+  shop: string,
+  resourceId: string,
+  resourceType: string,
+): Promise<Record<string, string | null>> {
+  try {
+    const cached = holdPolicyCache.get(shop);
+    let hold: boolean;
+    if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) {
+      hold = cached.hold;
+    } else {
+      const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
+      hold = (await loadTranslationChangePolicy(shop)).autoTranslateExternalChanges;
+      holdPolicyCache.set(shop, { at: Date.now(), hold });
+    }
+    if (!hold) return {};
+    return await loadPreviousTranslationDigests(shop, resourceId, resourceType);
+  } catch {
+    return {};
+  }
+}
+
+/** Test seam: forget the cached policy answers. */
+export function clearDigestHoldPolicyCache(): void {
+  holdPolicyCache.clear();
+}
+
+/**
  * The PRIMARY digest baseline of one resource — key → the digest
  * `translatableContent` reported the last time a change-event sync or the drift
  * sweep looked (`PrimaryDigestBaseline`). The gate's second entrance compares

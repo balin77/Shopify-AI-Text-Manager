@@ -11,7 +11,7 @@ import type { Prisma } from '@prisma/client';
 import { logger } from '~/utils/logger.server';
 import { isTranslationRecentlySaved } from '~/utils/translation-save-lock.server';
 import { featuredAltLockId, marketLayerLockId } from '~/services/translations/translation-locks.shared';
-import { translationForeignLocales } from '~/services/translations/stale-translations.shared';
+import { translationForeignLocales, holdProvenMoveDigests } from '~/services/translations/stale-translations.shared';
 import type { ShopifyGraphQLClient, ShopLocale, GraphQLEdge, ResolvedTranslation, ProgressCallback, PrimaryContentMap } from './sync-types';
 import type { MarketInfo } from '~/types/content-editor.types';
 import { fetchShopLocales, fetchAllTranslations, fetchShopMarkets, translationWriteScope } from './sync-utils';
@@ -389,7 +389,24 @@ export class ContentSyncService {
           )
         : {};
       const effectiveMarkets = markets.filter((m) => !failedMarketIds.has(m.id));
-      await this.saveArticleToDatabase(articleData, allTranslations, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales);
+      // A sync that does not reconcile must not consume the digest evidence the
+      // drift sweep compares against (articles have no webhook). The featured
+      // image's alt rows come after the article's own and are not swept.
+      const translationsToSave = options.reconcileTranslations
+        ? allTranslations
+        : [
+            ...holdProvenMoveDigests(
+              ownTranslations,
+              await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+                this.shop,
+                articleId,
+                "Article",
+              ),
+              primaryContent,
+            ),
+            ...allTranslations.slice(ownTranslations.length),
+          ];
+      await this.saveArticleToDatabase(articleData, translationsToSave, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales);
 
       // 5. Stale-translation reconciliation (change events only) — best-effort.
       if (options.reconcileTranslations) {

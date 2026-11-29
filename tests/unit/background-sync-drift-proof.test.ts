@@ -1,0 +1,220 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+/**
+ * F-A. The background sync (about once a minute for an active merchant) used to
+ * overwrite the `digest` of every translation row with the CURRENT primary
+ * digest. The nightly drift sweep proves "the source moved" by comparing those
+ * very digests, so an admin edit followed by one background sync left it with
+ * nothing to compare. These tests run the REAL page / article sync against an
+ * in-memory mirror and then the REAL sweep over the result.
+ */
+
+interface Row {
+  shop: string;
+  resourceId: string;
+  resourceType: string;
+  key: string;
+  locale: string;
+  marketId: string;
+  value: string;
+  digest: string | null;
+}
+
+const { store, settings, fetched, db } = vi.hoisted(() => {
+  const store = { rows: [] as any[] };
+  const settings = { autoTranslateExternalChanges: true, subscriptionPlan: "max" as string };
+  const fetched = { translations: [] as any[] };
+  const idOf = (r: any) => [r.shop, r.resourceId, r.key, r.locale, r.marketId ?? ""].join("|");
+  const db: any = {
+    contentTranslation: {
+      findMany: async (args: any) =>
+        store.rows
+          .filter(
+            (r: any) =>
+              r.shop === args.where.shop &&
+              r.resourceType === args.where.resourceType &&
+              (args.where.resourceId === undefined || r.resourceId === args.where.resourceId) &&
+              (args.where.marketId === undefined || r.marketId === args.where.marketId),
+          )
+          .map((r: any) => ({ ...r })),
+      upsert: async (args: any) => {
+        const w = args.where.shop_resourceId_key_locale_marketId;
+        const existing = store.rows.find((r: any) => idOf(r) === idOf(w));
+        if (existing) Object.assign(existing, args.update);
+        else store.rows.push({ ...args.create });
+      },
+      createMany: async (args: any) => {
+        for (const d of args.data) store.rows.push({ ...d });
+      },
+      deleteMany: async () => ({ count: 0 }),
+    },
+    page: { upsert: async () => ({}) },
+    shopPolicy: { upsert: async () => ({}) },
+    article: { upsert: async () => ({}) },
+    aISettings: { findUnique: async () => ({ ...settings }) },
+    primaryDigestBaseline: {
+      findMany: async () => [],
+      createMany: async () => ({ count: 0 }),
+      updateMany: async () => ({ count: 0 }),
+    },
+    $transaction: async (fn: any) => fn(db),
+  };
+  return { store, settings, fetched, db };
+});
+
+vi.mock("~/utils/logger.server", () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock("../../app/utils/logger.server", () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock("~/db.server", () => ({ db, default: db }));
+vi.mock("../../app/db.server", () => ({ db, default: db }));
+vi.mock("~/services/sync-utils", async (orig) => ({
+  ...(await orig<typeof import("~/services/sync-utils")>()),
+  fetchAllTranslations: vi.fn(async () => fetched.translations),
+}));
+
+import { BackgroundSyncService } from "~/services/background-sync.service";
+import { clearDigestHoldPolicyCache } from "../../app/services/translations/stale-translation-sync.server";
+import { holdProvenMoveDigests } from "../../app/services/translations/stale-translations.shared";
+import { scanTranslationDrift } from "../../app/services/translations/translation-drift-scan.server";
+
+const SHOP = "test.myshopify.com";
+const PAGE = "gid://shopify/Page/1";
+const OLD = "digest-old";
+const NEW = "digest-new";
+const DE = [{ locale: "de", primary: false, published: true }] as any;
+
+function seed(digest: string | null) {
+  store.rows = [
+    { shop: SHOP, resourceId: PAGE, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "Ueber uns", digest },
+  ];
+}
+
+function pageData() {
+  return { id: PAGE, title: "About us (edited)", body: "", handle: "about", updatedAt: new Date().toISOString() } as any;
+}
+
+async function backgroundSyncRuns() {
+  const service = new BackgroundSyncService({ graphql: vi.fn() } as any, SHOP);
+  await (service as any).syncSinglePageInternal(pageData(), DE, []);
+}
+
+function sweepGateway(outdated: boolean) {
+  return {
+    graphql: async () =>
+      ({
+        json: async () => ({
+          data: {
+            translatableResources: {
+              edges: [
+                {
+                  node: {
+                    resourceId: PAGE,
+                    translatableContent: [{ key: "title", value: "About us (edited)", digest: NEW }],
+                    l0: [{ key: "title", value: "Ueber uns", outdated }],
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        }),
+      }) as unknown as Response,
+  } as any;
+}
+
+function fetchedDe(outdated: boolean) {
+  fetched.translations = [
+    { key: "title", value: "Ueber uns", locale: "de", digest: NEW, outdated, marketId: "", resourceType: "Page" },
+  ];
+}
+
+beforeEach(() => {
+  clearDigestHoldPolicyCache();
+  settings.autoTranslateExternalChanges = true;
+  settings.subscriptionPlan = "max";
+});
+
+describe("background sync keeps the drift sweep's proof", () => {
+  it("an admin edit followed by a background sync is still handed over by the sweep", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
+    const result = await scanTranslationDrift({
+      gateway: sweepGateway(true),
+      shop: SHOP,
+      foreignLocales: ["de"],
+      reconcile: reconcile as any,
+      translateHandles: false,
+    });
+    expect(result.handed).toBe(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("a translation Shopify no longer reports as outdated advances to the new digest", async () => {
+    seed(OLD);
+    fetchedDe(false);
+    await backgroundSyncRuns();
+    expect(store.rows[0].digest).toBe(NEW);
+  });
+
+  it("with the auto-translation off the digest advances exactly as before", async () => {
+    settings.autoTranslateExternalChanges = false;
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    expect(store.rows[0].digest).toBe(NEW);
+  });
+
+  it("a row seen for the first time gets the current digest", async () => {
+    store.rows = [];
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    expect(store.rows[0].digest).toBe(NEW);
+  });
+
+  it("a row with no stored digest is no evidence and takes the current one", async () => {
+    seed(null);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    expect(store.rows[0].digest).toBe(NEW);
+  });
+});
+
+describe("shop policies", () => {
+  it("keep the proof too", async () => {
+    const POLICY = "gid://shopify/ShopPolicy/1";
+    store.rows = [
+      { shop: SHOP, resourceId: POLICY, resourceType: "ShopPolicy", key: "body", locale: "de", marketId: "", value: "alt", digest: OLD },
+    ];
+    fetched.translations = [
+      { key: "body", value: "alt", locale: "de", digest: NEW, outdated: true, marketId: "", resourceType: "ShopPolicy" },
+    ];
+    const service = new BackgroundSyncService({ graphql: vi.fn() } as any, SHOP);
+    await (service as any).syncSinglePolicyInternal({ id: POLICY, body: "neu", type: "REFUND_POLICY", url: "u" }, DE, []);
+    expect(store.rows[0].digest).toBe(OLD);
+  });
+});
+
+describe("holdProvenMoveDigests", () => {
+  const primary = { title: { value: "x", digest: NEW } };
+  it("holds on a cleared managed key and leaves market rows alone", () => {
+    const prev = { [`de\u0000title`]: OLD, [`de\u0000body_html`]: OLD };
+    const rows = [
+      { key: "body_html", locale: "de", digest: undefined, outdated: false },
+      { key: "title", locale: "de", digest: NEW, outdated: true, marketId: "gid://shopify/Market/1" },
+    ];
+    const out = holdProvenMoveDigests(rows as any, prev, primary);
+    expect(out[0].digest).toBe(OLD);
+    expect(out[1].digest).toBe(NEW);
+  });
+  it("never holds on an empty primary map (failed fetch)", () => {
+    const prev = { [`de\u0000title`]: OLD };
+    const out = holdProvenMoveDigests([{ key: "title", locale: "de", digest: undefined }] as any, prev, {});
+    expect(out[0].digest).toBeUndefined();
+  });
+});

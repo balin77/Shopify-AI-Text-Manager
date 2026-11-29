@@ -143,6 +143,48 @@ export function digestBaselineKey(locale: string, key: string): string {
   return `${locale}\u0000${key}`;
 }
 
+/**
+ * The digest a mirror row is written with by a sync that does NOT reconcile
+ * (the minute-by-minute background sync, `syncAll*`).
+ *
+ * The row digest is the evidence the gate compares ("the source moved since
+ * OUR last sync"). A sync that simply overwrites it with the current primary
+ * digest consumes that evidence unread: an edit made in the Shopify admin
+ * followed by one background sync left the nightly drift sweep nothing to
+ * compare, so the stale translation stayed live. So a row whose move is
+ * already PROVEN keeps its previous digest until something decides it:
+ *
+ * - Shopify flags the translation `outdated` (the first entrance's signal), or
+ * - the primary key is gone from `translatableContent` and is one this app
+ *   manages (the "cleared" signal).
+ *
+ * Anything else advances as before, in particular a translation Shopify no
+ * longer reports as outdated (re-translated by hand: it describes the new
+ * text), a row with no stored digest (no evidence, rule one), a row seen for
+ * the first time, and every market row (the gate is global-layer only). The
+ * repair (the sweep, a webhook, an editor save) rewrites the row with the new
+ * digest, or deletes it, which is what ends the hold.
+ */
+export function holdProvenMoveDigests<
+  T extends { key: string; locale: string; marketId?: string; digest?: string | null; outdated?: boolean },
+>(
+  translations: readonly T[],
+  previousDigests: Readonly<Record<string, string | null | undefined>>,
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
+): T[] {
+  const primaryKnown = Object.keys(primaryContent).length > 0;
+  return translations.map((row) => {
+    if ((row.marketId ?? "") !== "") return row;
+    const previous = previousDigests[digestBaselineKey(row.locale, row.key)];
+    if (!previous) return row;
+    const current = primaryContent[row.key]?.digest ?? row.digest ?? null;
+    if (current === previous) return row;
+    const cleared = primaryKnown && !primaryContent[row.key] && MANAGED_TRANSLATION_KEYS.has(row.key);
+    if (row.outdated === true || cleared) return { ...row, digest: previous };
+    return row;
+  });
+}
+
 export interface StaleTranslation {
   key: string;
   locale: string;
