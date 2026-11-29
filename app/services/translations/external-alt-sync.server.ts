@@ -1,0 +1,499 @@
+/**
+ * An alt text of a PRODUCT IMAGE that changed outside this app - the Shopify
+ * admin, a script, another app, an import.
+ *
+ * Alt texts sit outside every webhook and sweep this app has, so for a long
+ * time the app's own save was the only moment anything knew: an alt rewritten by
+ * a script left every translation of the old text live on the storefront, and
+ * the languages nobody had translated empty for good. The `products/update`
+ * webhook DOES fire for a product's media (the app's own alt writes already
+ * rely on it), and the sync that answers it already reads each image's alt
+ * translations - so `translatableContent` and `outdated` ride on that read at no
+ * extra call (product-sync.service.ts), and the digest of the alt SOURCE can be
+ * compared with a stored baseline the same way a title's is
+ * (media-alt-baseline.server.ts, stale-translation-sync.server.ts "THE SECOND
+ * ENTRANCE").
+ *
+ * The rules are the content surfaces' rules, applied to one row per MediaImage:
+ *
+ *  - **Rule one: no stored digest, no evidence.** An image with no baseline row
+ *    only gets one (create-only); nothing is translated. The first look after a
+ *    deploy is therefore harmless, however many images changed before it.
+ *  - **Only a CHANGE EVENT acts** (`reconcileTranslations: true` at the caller).
+ *    A full sync only seeds.
+ *  - **Moved digest**: every foreign language that holds NOTHING is filled
+ *    (Shopify is asked again before any money is spent, and again right before
+ *    each register - a script that writes its own translations after the alt
+ *    must not be translated twice). An EXISTING translation is only refreshed
+ *    when Shopify itself flags it `outdated` - never overwritten on the strength
+ *    of the digest alone. Nothing is ever DELETED here: an alt that was cleared
+ *    outside (no `translatableContent` entry) is indistinguishable from a node
+ *    that came back unread, so a cleared alt is left alone.
+ *  - **The brake** is the second entrance's, in the same order: today's limit is
+ *    read first, managed AI is asked, Shopify is asked whether the languages are
+ *    empty, the baseline row is CLAIMED with a compare-and-swap (one admin save
+ *    fires several webhooks; the loser drops its work), and only then does the
+ *    product spend ONE unit of the merchant's daily limit. A refusal leaves the
+ *    baseline where it was (the move stays provable) and puts the fills on the
+ *    retry list.
+ *  - **Own saves are never proven twice.** Every in-app alt write records its
+ *    new digest in the baseline (`reconcileAfterPrimarySave`,
+ *    `repairChangedProductAlts`); on top of that this entrance stands down for
+ *    an image whose repair lock, the product's alt shield or its recent-edit
+ *    stamp says a save of ours is in flight - WITHOUT touching its baseline, so
+ *    the move is still provable at the next event.
+ *
+ * NOT MEASURED: whether `fileUpdate` (the write the image manager and the
+ * Files API use) fires `products/update` for the product that shows the file.
+ * `productUpdateMedia` is relied on to. Where it does not, nothing is lost - the
+ * alt is simply not seen by this entrance, and the nightly sweep over
+ * MEDIA_IMAGE (a later package) is what catches it. This module is written so
+ * that a negative answer costs nothing.
+ *
+ * Never throws: the sync that calls it has already written its cache.
+ */
+
+import { logger } from "../../utils/logger.server";
+import { ShopifyApiGateway } from "../shopify-api-gateway.service";
+import type { ShopifyGraphQLClient } from "../sync-types";
+import { isTranslationRecentlySaved, markTranslationSaved } from "../../utils/translation-save-lock.server";
+import {
+  advanceMediaAltBaselines,
+  claimBaselineDigests,
+  isMediaImageGid,
+  loadMediaAltBaselines,
+  MEDIA_ALT_KEY,
+  rollbackBaselineClaim,
+  seedMediaAltBaselines,
+} from "./media-alt-baseline.server";
+import {
+  altRepairLocks,
+  altTextLockId,
+  altTextSyncShieldId,
+  marketLayerLockId,
+  mediaAltLockId,
+} from "./translation-locks.shared";
+import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import { enqueueTranslationRetry } from "./translation-retry.server";
+import { marketOverrideKey } from "./market-layer-purge.server";
+
+/** The product sync keeps an alt the app wrote itself for this long
+ *  (`PRESERVE_WINDOW_MS` there); the same window is "our own save". */
+const OWN_ALT_WINDOW_MS = 5 * 60 * 1000;
+
+export interface ExternalAltParams {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  productId: string;
+  productTitle: string;
+  /** mediaId -> the alt SOURCE as this sync read it. Only media Shopify returned a node for. */
+  content: ReadonlyMap<string, { value: string; digest: string | null }>;
+  /** Every alt translation row the sync fetched (all layers). */
+  translations: ReadonlyArray<{
+    mediaId: string;
+    locale: string;
+    altText: string;
+    marketId: string;
+    outdated?: boolean;
+  }>;
+  /** Every non-primary shop locale, published or not (a language being prepared is translated too). */
+  foreignLocales: readonly string[];
+  /** Locales whose GLOBAL read failed: nobody saw them, so they are not "empty". */
+  unreadLocales: readonly string[];
+  primaryLocale: string;
+}
+
+export interface ExternalAltResult {
+  /** Media whose digest moved and was proven. */
+  moved: number;
+  /** Detached runs started (one per medium). */
+  started: number;
+  taskIds: string[];
+}
+
+const NONE: ExternalAltResult = { moved: 0, started: 0, taskIds: [] };
+
+export async function reconcileExternalAltChanges(params: ExternalAltParams): Promise<ExternalAltResult> {
+  try {
+    return await run(params);
+  } catch (error: unknown) {
+    logger.warn("[ExternalAlt] Reconciliation failed - nothing changed", {
+      context: "ExternalAlt",
+      shop: params.shop,
+      productId: params.productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return NONE;
+  }
+}
+
+async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
+  const { shop, productId, foreignLocales } = params;
+  if (params.content.size === 0) return NONE;
+
+  // A save of OURS is in flight for the whole product: stand down without
+  // touching any baseline (that save writes its own digests).
+  if (isTranslationRecentlySaved(altTextLockId(productId)) || isTranslationRecentlySaved(altTextSyncShieldId(productId))) {
+    return NONE;
+  }
+
+  const { db } = await import("../../db.server");
+
+  // Media the app wrote itself a moment ago (the cache stamps `altTextModifiedAt`
+  // and the sync preserves such a row for five minutes) and media with a repair
+  // lock on them: not ours to prove, and their baseline is not ours to write.
+  let recentlyOwn = new Set<string>();
+  try {
+    const rows = (await db.productImage.findMany({
+      where: { productId, mediaId: { in: [...params.content.keys()] } },
+      select: { mediaId: true, altTextModifiedAt: true },
+    })) as Array<{ mediaId: string | null; altTextModifiedAt: Date | null }>;
+    const cutoff = Date.now() - OWN_ALT_WINDOW_MS;
+    recentlyOwn = new Set(
+      rows
+        .filter((row) => row.mediaId && row.altTextModifiedAt && row.altTextModifiedAt.getTime() > cutoff)
+        .map((row) => row.mediaId as string),
+    );
+  } catch {
+    // Cannot tell which alts are ours: act on NOTHING rather than guess.
+    return NONE;
+  }
+  const standDown = (mediaId: string) =>
+    recentlyOwn.has(mediaId) ||
+    isTranslationRecentlySaved(mediaAltLockId(productId, mediaId)) ||
+    isTranslationRecentlySaved(mediaId) ||
+    isTranslationRecentlySaved(marketLayerLockId(mediaId));
+
+  const candidates: Array<{ mediaId: string; value: string; digest: string }> = [];
+  for (const [mediaId, source] of params.content) {
+    if (!isMediaImageGid(mediaId) || standDown(mediaId)) continue;
+    // An empty alt has no `translatableContent` entry at all: indistinguishable
+    // from a node that came back unread, so it is never evidence of anything.
+    if (!source.digest || !source.value.trim()) continue;
+    candidates.push({ mediaId, value: source.value, digest: source.digest });
+  }
+  if (candidates.length === 0) return NONE;
+
+  const baselines = await loadMediaAltBaselines(shop, candidates.map((c) => c.mediaId), db);
+  // A failed read: neither act nor write - overwriting an unknown baseline
+  // would erase the evidence of a move this look never compared against.
+  if (baselines === null) return NONE;
+
+  const toSeed = candidates.filter((c) => !baselines.has(c.mediaId));
+  const moved = candidates.filter((c) => baselines.has(c.mediaId) && baselines.get(c.mediaId) !== c.digest);
+  if (toSeed.length > 0) {
+    await seedMediaAltBaselines(shop, toSeed.map((c) => ({ mediaId: c.mediaId, digest: c.digest })), db);
+  }
+  if (moved.length === 0) return NONE;
+
+  const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
+  const policy = await loadTranslationChangePolicy(shop);
+
+  /** Record what was SEEN for these media (the move is handed over or owed nothing). */
+  const advance = async (list: ReadonlyArray<{ mediaId: string; digest: string }>) => {
+    await advanceMediaAltBaselines(shop, list, db);
+  };
+
+  // The switch is OFF: a change seen now must not be replayed as fresh evidence
+  // the day it is switched on, so the baseline records it and nothing happens.
+  if (!policy.autoTranslateExternalChanges || foreignLocales.length === 0) {
+    await advance(moved);
+    return { ...NONE, moved: moved.length };
+  }
+  // No source language, nothing to translate FROM: keep the evidence.
+  if (!params.primaryLocale) return { ...NONE, moved: moved.length };
+
+  const unread = new Set(params.unreadLocales);
+  const globalRows = new Map<string, Map<string, { outdated: boolean | null }>>();
+  for (const row of params.translations) {
+    if ((row.marketId ?? "") !== "" || !row.altText?.trim()) continue;
+    const perLocale = globalRows.get(row.mediaId) ?? new Map<string, { outdated: boolean | null }>();
+    perLocale.set(row.locale, { outdated: typeof row.outdated === "boolean" ? row.outdated : null });
+    globalRows.set(row.mediaId, perLocale);
+  }
+
+  /** The media whose baseline this look must NOT advance (work not handed over). */
+  const held = new Set<string>();
+  const entries: StaleTranslation[] = [];
+  const owedUnread: Array<{ mediaId: string; locale: string }> = [];
+  for (const media of moved) {
+    for (const locale of foreignLocales) {
+      // A locale nobody could READ is not an empty one: filling it would write
+      // over whatever it holds. The retry list re-reads and fills only a locale
+      // that really holds nothing.
+      if (unread.has(locale)) {
+        owedUnread.push({ mediaId: media.mediaId, locale });
+        continue;
+      }
+      const row = globalRows.get(media.mediaId)?.get(locale);
+      // A translation that is NOT flagged outdated describes the new text (a
+      // script that wrote its own after the alt) and is never touched.
+      if (row && row.outdated !== true) continue;
+      const entry: StaleTranslation = {
+        key: MEDIA_ALT_KEY,
+        locale,
+        resourceId: media.mediaId,
+        resourceType: "MediaImage",
+        reason: "outdated",
+        primaryValue: media.value,
+        digest: media.digest,
+        ...(row ? {} : { filled: true, baselineFill: true }),
+      };
+      // Only what WILL be translated: this entrance never deletes.
+      if (classifyStaleTranslation(entry, true, { anyKey: true }) === "retranslate") entries.push(entry);
+    }
+  }
+
+  const { gateway, mirror } = await targetParts(params);
+
+  if (owedUnread.length > 0) {
+    for (const media of new Set(owedUnread.map((o) => o.mediaId))) {
+      await enqueueTranslationRetry(
+        {
+          shop,
+          resourceId: media,
+          resourceType: "MediaImage",
+          contentKind: "product",
+          resourceTitle: params.productTitle,
+          pairs: owedUnread.filter((o) => o.mediaId === media).map((o) => ({ key: MEDIA_ALT_KEY, locale: o.locale })),
+          reason: "failed",
+        },
+        db,
+      );
+    }
+  }
+
+  const repairTarget = (mediaIds: readonly string[]) => ({
+    client: params.client,
+    shop,
+    resourceId: productId,
+    resourceType: "Product",
+    contentKind: "product" as const,
+    resourceTitle: params.productTitle || productId,
+    // A PRIVATE run key plus each image's own key (M1): a later save of ANOTHER
+    // image of this product never aborts the run, a later save of one of ITS
+    // images supersedes just that image's entries.
+    ...altRepairLocks(productId, mediaIds),
+    mirror,
+    translateAs: { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
+    recheckBeforeWrite: true,
+  });
+
+  const movedMedia = (mediaId: string) => moved.find((m) => m.mediaId === mediaId)!;
+  const finishAdvance = async () => {
+    // Everything that was seen and either handed over, owed nothing, or put on
+    // the retry list. A claimed row was advanced by its compare-and-swap.
+    await advance(moved.filter((m) => !held.has(m.mediaId) && !claimed.has(m.mediaId)));
+  };
+  const claimed = new Map<string, { previous: string; next: string }>();
+
+  if (entries.length === 0) {
+    await finishAdvance();
+    return { ...NONE, moved: moved.length };
+  }
+
+  const fills = entries.filter((entry) => entry.filled);
+  const mediaOfEntries = () => [...new Set(entries.map((entry) => entry.resourceId as string))];
+  const dropMedia = (mediaId: string) => {
+    for (let i = entries.length - 1; i >= 0; i--) if (entries[i].resourceId === mediaId) entries.splice(i, 1);
+  };
+
+  const {
+    firstFillBudgetSpent,
+    reportFirstFillRefused,
+    reserveFirstFillBudget,
+    managedRepairRefusal,
+    recordManagedStandDown,
+    deferManagedRefusal,
+    localeStatesOnShopify,
+    repairStaleTranslations,
+  } = await import("./stale-translation-sync.server");
+
+  const deferFills = async (reason: "limit" | "failed") => {
+    for (const media of new Set(fills.map((f) => f.resourceId as string))) {
+      await enqueueTranslationRetry(
+        {
+          shop,
+          resourceId: media,
+          resourceType: "MediaImage",
+          contentKind: "product",
+          resourceTitle: params.productTitle,
+          pairs: fills.filter((f) => f.resourceId === media).map((f) => ({ key: MEDIA_ALT_KEY, locale: f.locale })),
+          reason,
+        },
+        db,
+      );
+    }
+  };
+
+  // THE BRAKE, in the second entrance's order. No claim, no unit and no
+  // baseline write happens before every check that can refuse has run.
+  const dailyLimit = policy.autoTranslateDailyLimit;
+  if (dailyLimit !== null && (await firstFillBudgetSpent(shop, db, dailyLimit))) {
+    // Spent before we even asked: pay no Shopify call, leave the rows exactly
+    // as they are (the move stays provable at the next event).
+    await deferFills("limit");
+    await reportFirstFillRefused(shop, productId, db, dailyLimit);
+    return { ...NONE, moved: moved.length };
+  }
+
+  const standTarget = { ...repairTarget(moved.map((m) => m.mediaId)) };
+  const refusal = await managedRepairRefusal(shop, productId);
+  if (refusal) {
+    await deferManagedRefusal(standTarget, fills, refusal, "limit", db);
+    await recordManagedStandDown(standTarget, refusal);
+    // A stand-down settles nothing: no baseline write at all.
+    return { ...NONE, moved: moved.length };
+  }
+
+  // SHOPIFY is asked whether the targets are still untranslated / still
+  // outdated. The rows the sync handed in are not proof: a delivered translation
+  // may have landed since, and a read that failed leaves a locale looking empty.
+  const localesOfEntries = [...new Set(entries.map((entry) => entry.locale))];
+  for (const locale of localesOfEntries) {
+    const ofLocale = entries.filter((entry) => entry.locale === locale);
+    const ids = [...new Set(ofLocale.map((entry) => entry.resourceId as string))];
+    const states = await localeStatesOnShopify(gateway, ids, locale);
+    if (states === null) {
+      // No evidence either way: act on NOTHING for these images (every
+      // language of them) and keep their keys, so the move stays provable.
+      for (const id of ids) {
+        held.add(id);
+        dropMedia(id);
+      }
+      continue;
+    }
+    for (const entry of ofLocale) {
+      if (!entries.includes(entry)) continue;
+      const state = states.get(entry.resourceId as string);
+      // A fill is owed while the locale is still empty; a refresh while the
+      // translation is still there and Shopify has not said it is current.
+      const stillOwed = entry.filled ? !state?.value : !!state?.value && state.outdated !== false;
+      if (!stillOwed) entries.splice(entries.indexOf(entry), 1);
+    }
+  }
+  for (let i = fills.length - 1; i >= 0; i--) if (!entries.includes(fills[i])) fills.splice(i, 1);
+  if (entries.length === 0) {
+    await finishAdvance();
+    return { ...NONE, moved: moved.length };
+  }
+
+  // CLAIM each image's baseline row. One admin save fires several webhooks; the
+  // loser drops its work and leaves the baseline to the winner.
+  for (const mediaId of mediaOfEntries()) {
+    const media = movedMedia(mediaId);
+    const previous = baselines.get(mediaId)!;
+    const result = await claimBaselineDigests(
+      shop,
+      mediaId,
+      { [MEDIA_ALT_KEY]: previous },
+      { [MEDIA_ALT_KEY]: media.digest },
+      db,
+    );
+    if (result === "won") {
+      claimed.set(mediaId, { previous, next: media.digest });
+    } else {
+      // Lost: the winner's run owns this move AND its baseline write - ours
+      // could land over a newer digest. An error claimed nothing and proved
+      // nothing lost: keep the evidence. Either way this look writes nothing.
+      held.add(mediaId);
+      dropMedia(mediaId);
+    }
+  }
+  if (entries.length === 0) {
+    await finishAdvance();
+    return { ...NONE, moved: moved.length };
+  }
+
+  // Only now one unit of the merchant's daily limit - for the PRODUCT, the
+  // unit that is one detached run's worth of AI on their key.
+  if (dailyLimit !== null) {
+    const granted = await reserveFirstFillBudget(shop, productId, db, dailyLimit);
+    if (granted !== "granted") {
+      for (const [mediaId, claim] of claimed) {
+        await rollbackBaselineClaim(
+          shop,
+          mediaId,
+          { [MEDIA_ALT_KEY]: claim.next },
+          { [MEDIA_ALT_KEY]: claim.previous },
+          db,
+        );
+      }
+      claimed.clear();
+      if (granted === "spent") {
+        await deferFills("limit");
+        await reportFirstFillRefused(shop, productId, db, dailyLimit);
+      }
+      return { ...NONE, moved: moved.length };
+    }
+  }
+
+  // ONE detached run for the product's images: one AI request per language
+  // batch for all of them, one Task row. Per-image locks keep it from being
+  // aborted by a save of another image (see `repairTarget`).
+  markTranslationSaved(altTextSyncShieldId(productId));
+  const currentOverrides = new Set(
+    params.translations
+      .filter((row) => (row.marketId ?? "") !== "" && row.outdated === false)
+      .map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)),
+  );
+  const result: ExternalAltResult = { moved: moved.length, started: 0, taskIds: [] };
+  const target = repairTarget(mediaOfEntries());
+  // The claim, BEFORE the repair starts: a later save of one of these images
+  // supersedes its entries, and the shield keeps the sync's cache rewrite off.
+  markTranslationSaved(target.lockId);
+  for (const id of target.alsoMark) markTranslationSaved(id);
+  try {
+    const outcome = await repairStaleTranslations(target, entries, policy, {
+      keys: [MEDIA_ALT_KEY],
+      locales: [...foreignLocales],
+      currentOverrides,
+    });
+    if (outcome.managedStandDown) {
+      // The gate refused between our ask and the repair's: nothing was
+      // touched, the move stays provable - every claim is taken back.
+      for (const [mediaId, claim] of claimed) {
+        await rollbackBaselineClaim(
+          shop,
+          mediaId,
+          { [MEDIA_ALT_KEY]: claim.next },
+          { [MEDIA_ALT_KEY]: claim.previous },
+          db,
+        );
+      }
+      return { ...NONE, moved: moved.length };
+    }
+    if (outcome.retranslating > 0) {
+      result.started++;
+      if (outcome.taskId) result.taskIds.push(outcome.taskId);
+    }
+  } catch (error: unknown) {
+    logger.warn("[ExternalAlt] The repair of a product's images could not start", {
+      context: "ExternalAlt",
+      shop,
+      productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    // Nothing was handed over, so the claims are taken back: the move stays
+    // provable at the next event instead of being swallowed.
+    for (const [mediaId, claim] of claimed) {
+      await rollbackBaselineClaim(
+        shop,
+        mediaId,
+        { [MEDIA_ALT_KEY]: claim.next },
+        { [MEDIA_ALT_KEY]: claim.previous },
+        db,
+      );
+    }
+    return { ...NONE, moved: moved.length };
+  }
+  await finishAdvance();
+  return result;
+}
+
+async function targetParts(params: ExternalAltParams) {
+  const { productImageAltMirror } = await import("./stale-translation-sync.server");
+  const gateway =
+    params.client instanceof ShopifyApiGateway ? params.client : new ShopifyApiGateway(params.client, params.shop);
+  return { gateway, mirror: productImageAltMirror(params.shop, params.productId) };
+}

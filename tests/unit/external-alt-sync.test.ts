@@ -1,0 +1,370 @@
+/**
+ * Alt texts of product images that changed OUTSIDE this app
+ * (external-alt-sync.server.ts): the digest baseline, the fill, the refresh of
+ * what Shopify flags outdated, the brake, and the rule that our own saves are
+ * never proven twice.
+ */
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+const { db, policy, repairs, states, gate } = vi.hoisted(() => {
+  const db = {
+    productImage: { findMany: vi.fn(async (_args?: unknown): Promise<any[]> => []) },
+    primaryDigestBaseline: {
+      findMany: vi.fn(async (_args?: unknown): Promise<any[]> => []),
+      upsert: vi.fn(async (_args?: unknown) => ({})),
+      createMany: vi.fn(async (_args?: unknown) => ({ count: 1 })),
+      updateMany: vi.fn(async (_args?: unknown): Promise<{ count: number }> => ({ count: 1 })),
+    },
+    autoTranslateFillBudget: {
+      createMany: vi.fn(async (_args?: unknown) => ({ count: 1 })),
+      updateMany: vi.fn(async (_args?: unknown): Promise<{ count: number }> => ({ count: 1 })),
+      findUnique: vi.fn(async (_args?: unknown): Promise<{ used: number } | null> => null),
+    },
+    $queryRaw: vi.fn(async (..._a: unknown[]) => [{ refused: 1 }]),
+    autoTranslateRetry: {
+      findUnique: vi.fn(async (_args?: unknown): Promise<any> => null),
+      upsert: vi.fn(async (_args?: unknown) => ({})),
+    },
+    task: {
+      upsert: vi.fn(async (_args?: unknown) => ({})),
+      create: vi.fn(async (_args?: unknown) => ({})),
+      findFirst: vi.fn(async (_args?: unknown): Promise<any> => null),
+    },
+    aISettings: { findUnique: vi.fn(async () => ({})) },
+  };
+  const policy = {
+    purgeOnPrimaryChange: false,
+    purgeUnreconciledSurfaces: false,
+    autoTranslateExternalChanges: true,
+    autoTranslateHandles: false,
+    autoTranslateDailyLimit: null as number | null,
+    plan: "max",
+  };
+  return {
+    db,
+    policy,
+    repairs: [] as Array<{ target: any; entries: any[] }>,
+    // locale -> mediaId -> state; `null` answers = unreadable
+    states: { byLocale: {} as Record<string, Record<string, { value: string; outdated: boolean | null }> | null> },
+    gate: { refusal: null as string | null },
+  };
+});
+
+vi.mock("../../app/db.server", () => ({ db, default: db }));
+vi.mock("~/utils/logger.server", () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock("../../app/utils/logger.server", () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock("../../app/services/translations/translation-change-policy.server", () => ({
+  loadTranslationChangePolicy: vi.fn(async () => policy),
+}));
+vi.mock("../../app/services/translations/stale-translation-sync.server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../app/services/translations/stale-translation-sync.server")>();
+  return {
+    ...actual,
+    repairStaleTranslations: vi.fn(async (target: any, entries: any[]) => {
+      repairs.push({ target, entries });
+      return { removed: 0, retranslating: entries.length, taskId: `task-${repairs.length}` };
+    }),
+    localeStatesOnShopify: vi.fn(async (_gw: unknown, ids: string[], locale: string) => {
+      const answer = states.byLocale[locale];
+      if (answer === null) return null;
+      const out = new Map<string, { value: string; outdated: boolean | null }>();
+      for (const id of ids) out.set(id, answer?.[id] ?? { value: "", outdated: null });
+      return out;
+    }),
+    managedRepairRefusal: vi.fn(async () => gate.refusal),
+  };
+});
+
+import { reconcileExternalAltChanges } from "../../app/services/translations/external-alt-sync.server";
+import { markTranslationSaved } from "../../app/utils/translation-save-lock.server";
+import {
+  altTextSyncShieldId,
+  mediaAltLockId,
+} from "../../app/services/translations/translation-locks.shared";
+
+const SHOP = "s.myshopify.com";
+// A fresh product per test: the claim keys live in a process-wide map.
+let PRODUCT = "gid://shopify/Product/1";
+let productCounter = 0;
+const M1 = "gid://shopify/MediaImage/11";
+const M2 = "gid://shopify/MediaImage/12";
+
+function params(over: Record<string, unknown> = {}) {
+  return {
+    client: { graphql: vi.fn() } as never,
+    shop: SHOP,
+    productId: PRODUCT,
+    productTitle: "Box",
+    content: new Map([[M1, { value: "Neuer Alt", digest: "D-new" }]]),
+    translations: [] as any[],
+    foreignLocales: ["en", "fr"],
+    unreadLocales: [] as string[],
+    primaryLocale: "de",
+    ...over,
+  } as Parameters<typeof reconcileExternalAltChanges>[0];
+}
+
+const baseline = (mediaId: string, digest: string) => ({ resourceId: mediaId, digests: { alt: digest } });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  PRODUCT = `gid://shopify/Product/${++productCounter}`;
+  repairs.length = 0;
+  states.byLocale = {};
+  gate.refusal = null;
+  policy.autoTranslateExternalChanges = true;
+  policy.autoTranslateDailyLimit = null;
+  db.productImage.findMany.mockResolvedValue([]);
+  db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "D-old")]);
+  db.primaryDigestBaseline.updateMany.mockResolvedValue({ count: 1 });
+  db.autoTranslateFillBudget.findUnique.mockResolvedValue(null);
+  db.autoTranslateFillBudget.updateMany.mockResolvedValue({ count: 1 });
+});
+
+describe("rule one - no stored digest, no evidence", () => {
+  it("an empty baseline table and a changed text translate NOTHING and only write the baseline", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([]);
+    const result = await reconcileExternalAltChanges(params());
+    expect(result.started).toBe(0);
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).toHaveBeenCalledWith({
+      data: [{ shop: SHOP, resourceId: M1, resourceType: "MediaImage", digests: { alt: "D-new" } }],
+      skipDuplicates: true,
+    });
+    // create-only: nothing is ever advanced by the first look
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an unchanged digest does nothing at all", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "D-new")]);
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("a failed baseline read neither acts nor writes", async () => {
+    db.primaryDigestBaseline.findMany.mockRejectedValue(new Error("db down"));
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("an EMPTY alt is never evidence (an unread node looks the same)", async () => {
+    await reconcileExternalAltChanges(params({ content: new Map([[M1, { value: "", digest: null }]]) }));
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("a moved digest", () => {
+  it("FILLS the languages that hold nothing, claims the row first and spends ONE unit afterwards", async () => {
+    policy.autoTranslateDailyLimit = 100;
+    const order: string[] = [];
+    db.primaryDigestBaseline.updateMany.mockImplementation(async () => {
+      order.push("claim");
+      return { count: 1 };
+    });
+    db.autoTranslateFillBudget.updateMany.mockImplementation(async () => {
+      order.push("unit");
+      return { count: 1 };
+    });
+    // en already holds a CURRENT translation (a script wrote its own); fr is empty.
+    const result = await reconcileExternalAltChanges(
+      params({ translations: [{ mediaId: M1, locale: "en", altText: "Alt", marketId: "", outdated: false }] }),
+    );
+    expect(order).toEqual(["claim", "unit"]);
+    expect(result.started).toBe(1);
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].entries.map((e) => [e.locale, !!e.filled])).toEqual([["fr", true]]);
+    expect(repairs[0].target).toMatchObject({
+      resourceId: PRODUCT,
+      resourceType: "Product",
+      recheckBeforeWrite: true,
+      translateAs: { kind: "values", sourceLocale: "de" },
+    });
+  });
+
+  it("refreshes an EXISTING translation only when Shopify flags it outdated", async () => {
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: true } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: true }],
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].entries).toHaveLength(1);
+    expect(repairs[0].entries[0]).toMatchObject({ locale: "en", key: "alt", resourceId: M1 });
+    expect(repairs[0].entries[0].filled).toBeUndefined();
+  });
+
+  it("leaves a translation that is NOT outdated alone - and still records the digest", async () => {
+    await reconcileExternalAltChanges(
+      params({
+        translations: [
+          { mediaId: M1, locale: "en", altText: "A", marketId: "", outdated: false },
+          { mediaId: M1, locale: "fr", altText: "B", marketId: "", outdated: false },
+        ],
+      }),
+    );
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ update: { digests: { alt: "D-new" } } }),
+    );
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("Shopify is asked AGAIN before the claim: a language delivered meanwhile is not filled", async () => {
+    states.byLocale = { en: { [M1]: { value: "Delivered", outdated: false } }, fr: {} };
+    await reconcileExternalAltChanges(params());
+    expect(repairs[0].entries.map((e) => e.locale)).toEqual(["fr"]);
+  });
+
+  it("a locale whose READ failed is not filled - it goes on the retry list", async () => {
+    await reconcileExternalAltChanges(params({ unreadLocales: ["fr"] }));
+    expect(repairs[0].entries.map((e) => e.locale)).toEqual(["en"]);
+    const retry = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+    expect(retry.create).toMatchObject({ resourceId: M1, resourceType: "MediaImage", reason: "failed" });
+    expect(retry.create.pairs).toEqual([{ key: "alt", locale: "fr" }]);
+  });
+
+  it("an answer that cannot be read HOLDS the baseline and fills nothing", async () => {
+    states.byLocale = { en: null, fr: null };
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
+  it("a lost claim drops the work and writes no baseline (the winner owns the move)", async () => {
+    db.primaryDigestBaseline.updateMany.mockResolvedValue({ count: 0 });
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("with auto-translate OFF the change is only RECORDED - never replayed later", async () => {
+    policy.autoTranslateExternalChanges = false;
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ update: { digests: { alt: "D-new" } } }),
+    );
+  });
+});
+
+describe("the brake", () => {
+  it("a spent daily limit refuses BEFORE any Shopify call or claim, defers the fills and leaves the row alone", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 5 });
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    const retry = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+    expect(retry.create).toMatchObject({ resourceId: M1, reason: "limit" });
+    expect(retry.create.pairs.map((p: any) => p.locale).sort()).toEqual(["en", "fr"]);
+  });
+
+  it("a mass change: the unit refused after the claim TAKES THE CLAIM BACK", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.updateMany.mockResolvedValue({ count: 0 });
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[][];
+    expect(calls).toHaveLength(2);
+    // claim, then rollback to the ORIGINAL digest
+    expect(calls[0][0].data).toEqual({ digests: { alt: "D-new" } });
+    expect(calls[1][0].where.digests).toEqual({ equals: { alt: "D-new" } });
+    expect(calls[1][0].data).toEqual({ digests: { alt: "D-old" } });
+  });
+
+  it("a MANAGED refusal stands down before any claim or unit and writes no baseline", async () => {
+    gate.refusal = "budgetExceeded";
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+    const retry = (db.autoTranslateRetry.upsert.mock.calls.at(-1) as any[])[0];
+    expect(retry.create.lastError).toBe("managed_ai_refused:budgetExceeded");
+  });
+
+  it("one product is ONE unit and ONE run however many of its images moved", async () => {
+    policy.autoTranslateDailyLimit = 100;
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    const result = await reconcileExternalAltChanges(
+      params({
+        content: new Map([
+          [M1, { value: "a", digest: "n1" }],
+          [M2, { value: "b", digest: "n2" }],
+        ]),
+      }),
+    );
+    expect(result.started).toBe(1);
+    expect(db.autoTranslateFillBudget.updateMany).toHaveBeenCalledTimes(1);
+    expect(repairs).toHaveLength(1);
+    expect([...new Set(repairs[0].entries.map((e) => e.resourceId))].sort()).toEqual([M1, M2]);
+    // M1: a PRIVATE run key (never the product-wide one) plus each image's own
+    // key, marked with the claim and watched per entry.
+    const target = repairs[0].target;
+    expect(target.lockId).toMatch(/#altText:run:/);
+    expect(target.alsoMark).toEqual(
+      expect.arrayContaining([altTextSyncShieldId(PRODUCT), mediaAltLockId(PRODUCT, M1), mediaAltLockId(PRODUCT, M2)]),
+    );
+    expect(target.entryLockOf(M2)).toBe(mediaAltLockId(PRODUCT, M2));
+  });
+
+  it("a repair that cannot START takes the claims back - the move stays provable", async () => {
+    const { repairStaleTranslations } = await import("../../app/services/translations/stale-translation-sync.server");
+    (repairStaleTranslations as any).mockRejectedValueOnce(new Error("boom"));
+    await reconcileExternalAltChanges(params());
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[][];
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0].data).toEqual({ digests: { alt: "D-old" } });
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("our own saves are never proven twice", () => {
+  it("stands down while the product's alt shield is up - and touches no baseline", async () => {
+    markTranslationSaved(altTextSyncShieldId(PRODUCT));
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.findMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("stands down for ONE image under its own repair lock, the other is still handled", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    markTranslationSaved(mediaAltLockId(PRODUCT, M1));
+    await reconcileExternalAltChanges(
+      params({
+        content: new Map([
+          [M1, { value: "a", digest: "n1" }],
+          [M2, { value: "b", digest: "n2" }],
+        ]),
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].entries.every((e: any) => e.resourceId === M2)).toBe(true);
+  });
+
+  it("an alt the app stamped as its own a moment ago (the cache's recent-edit window) is left alone", async () => {
+    db.productImage.findMany.mockResolvedValue([{ mediaId: M1, altTextModifiedAt: new Date() }]);
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});

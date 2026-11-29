@@ -31,7 +31,9 @@ import { logger } from "../../utils/logger.server";
 import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import type { TranslationChangePolicy } from "./translation-change-policy.server";
 import { markTranslationSaved } from "../../utils/translation-save-lock.server";
-import { altTextLockId, altTextSyncShieldId, mediaAltLockId } from "./translation-locks.shared";
+import { altRepairLocks, altTextSyncShieldId, mediaAltLockId } from "./translation-locks.shared";
+
+export { altRepairLocks };
 
 export interface ProductAltChange {
   /** The ProductImage CACHE row — only for the local delete of the purge. */
@@ -54,9 +56,10 @@ export interface ProductAltRepairParams {
   foreignLocales: readonly string[];
   primaryLocale: string;
   /**
-   * The repair's lock. Defaults to the product-wide `altTextLockId` (one save
-   * over several images — the product editor); a PER-IMAGE save passes
-   * `mediaAltLockId`, or each save's claim aborts the previous image's run.
+   * The repair's run-level claim. Defaults to a PRIVATE key per run
+   * (`altRepairLocks`): the old product-wide `altTextLockId` made every later
+   * alt save abort every earlier run (M1). A PER-IMAGE save passes
+   * `mediaAltLockId`.
    */
   lockId?: string;
   /**
@@ -94,7 +97,29 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
     await purgeAltTranslations(params);
   }
 
-  if (!retranslate) return {};
+  if (!retranslate) {
+    // Auto-translate is ON but this run translates nothing (the bulk budget is
+    // spent, or there is no foreign locale): the purge above is the answer, and
+    // the alt digest we just wrote still has to reach the baseline, or the
+    // `products/update` webhook of this very write proves our own change and
+    // starts the translation the budget refused.
+    if (policy.autoTranslateExternalChanges) {
+      try {
+        const { recordOwnMediaAltBaselines } = await import("./stale-translation-sync.server");
+        await recordOwnMediaAltBaselines(
+          gateway,
+          shop,
+          changes.filter((c) => !!c.mediaId).map((c) => ({
+            mediaId: c.mediaId as string,
+            ...(typeof c.alt === "string" ? { expected: c.alt } : {}),
+          })),
+        );
+      } catch {
+        // Best-effort; logged inside.
+      }
+    }
+    return {};
+  }
 
   try {
     // A cached image with no `mediaId` has no Shopify resource to address at
@@ -131,7 +156,7 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       // product here would make the `products/update` webhook's field
       // reconciliation bail for 30 seconds, and with auto-translate on that
       // leaves the title's translations neither purged nor refreshed.
-      lockId: params.lockId ?? altTextLockId(productId),
+      ...altRepairLocks(productId, [...byMedia.keys()], params.lockId),
       contentKind: "product",
       resourceTitle: params.productTitle || productId,
       changed: [...byMedia.entries()].map(([mediaId, alt]) => ({

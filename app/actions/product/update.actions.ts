@@ -100,6 +100,11 @@ interface UpdateProductParams {
    *  repair checks its read-back against what Shopify STORED, never against
    *  what was submitted (the rule the handle redirect follows too). */
   confirmedAltTexts?: Record<number, string>;
+  /** Filled by the primary alt write: the MediaImage GID it really wrote per
+   *  index - from the cache row, or from Shopify's own media list where the
+   *  cache never learned it (M5). The repair takes the GID from here too, or an
+   *  image the cache does not know kept its stale translations. */
+  writtenMediaIds?: Record<number, string>;
   productId: string;
   /** Market scope ("" = global). Only applies to foreign-locale text saves. */
   marketId?: string;
@@ -479,6 +484,7 @@ async function updateImageAltTexts(
           loggers.product("error", "productUpdateMedia errors", { index, errors: mediaUserErrors });
         } else {
           shopifySaved = true;
+          params.writtenMediaIds = { ...(params.writtenMediaIds ?? {}), [index]: mediaImageId };
         }
         loggers.product("debug", "Updated primary alt-text via productUpdateMedia", { index, sentAlt: altText, returnedAlt, shopifySaved });
       } catch (err: unknown) {
@@ -1006,11 +1012,16 @@ async function repairPrimaryAltsOf(args: {
     const changes: ProductAltChange[] = [];
     for (const index of args.changedAltTextIndices) {
       const image = dbProduct?.images?.[index];
-      if (!image) continue;
+      // The medium the write really addressed: the cache row's, else the one
+      // Shopify's own media list gave (`writtenMediaIds`). A cache that never
+      // learned the image (no row, or a row without `mediaId`) used to leave it
+      // out of the repair altogether - its translations stayed live.
+      const mediaId = image?.mediaId ?? params.writtenMediaIds?.[index] ?? null;
+      if (!image && !mediaId) continue;
       const written = params.confirmedAltTexts?.[index] ?? params.imageAltTexts?.[index];
       changes.push({
-        imageId: image.id,
-        mediaId: image.mediaId ?? null,
+        imageId: image?.id ?? "",
+        mediaId,
         ...(typeof written === "string" ? { alt: written } : {}),
       });
     }

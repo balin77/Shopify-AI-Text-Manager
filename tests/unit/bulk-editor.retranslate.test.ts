@@ -6,6 +6,7 @@ import {
 } from "~/services/bulk-editor/retranslate.server";
 import {
   altTextLockId,
+  mediaAltLockId,
   subResourceLockId,
 } from "~/services/translations/translation-locks.shared";
 
@@ -606,7 +607,18 @@ describe("applyBulkDiff with auto-translate on", () => {
 
     expect(reconcileAfterPrimarySave).toHaveBeenCalledTimes(1);
     const call = reconcileAfterPrimarySave.mock.calls[0][0] as Record<string, unknown>;
-    expect(call).toMatchObject({ resourceId: PRODUCT_ID, lockId: altTextLockId(PRODUCT_ID) });
+    // M1: a PRIVATE run key, never the product-wide altTextLockId a later save
+    // of ANOTHER image would move; the image's own per-medium key is marked
+    // with the claim and watched per entry.
+    expect(call).toMatchObject({ resourceId: PRODUCT_ID });
+    // M3: what the save WROTE rides along, so a read-back that lags is waited
+    // for (and retried later) instead of translating the old text.
+    expect(call.changed).toEqual([
+      expect.objectContaining({ resourceId: MEDIA, key: "alt", expectedValue: "Blaue Vase" }),
+    ]);
+    expect(call.lockId).toMatch(new RegExp(`^${altTextLockId(PRODUCT_ID)}:run:`));
+    expect(call.alsoMark).toEqual(expect.arrayContaining([mediaAltLockId(PRODUCT_ID, MEDIA)]));
+    expect((call.entryLockOf as (id: string) => string)(MEDIA)).toBe(mediaAltLockId(PRODUCT_ID, MEDIA));
   });
 
   it("does NOT record a MARKET write — that would silence the repair for the global row", async () => {

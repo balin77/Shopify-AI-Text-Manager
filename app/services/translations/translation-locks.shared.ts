@@ -17,7 +17,13 @@
  * silently overwrites a hand-written value.
  */
 
-/** A product's IMAGE alt texts (MediaImage resources). */
+/**
+ * A product's IMAGE alt texts (MediaImage resources) - the PRODUCT-WIDE key.
+ * Marked by the editor's foreign alt save and asked for by the product sync's
+ * shield and by `retryAutoTranslation`. No repair run claims or watches it any
+ * more (`altRepairLocks`, M1): it is also the prefix of the per-medium and the
+ * per-run keys below.
+ */
 export function altTextLockId(productId: string): string {
   return `${productId}#altText`;
 }
@@ -35,6 +41,26 @@ export function mediaAltLockId(productId: string, mediaId: string): string {
   return `${altTextLockId(productId)}:${mediaId}`;
 }
 
+let altRunCounter = 0;
+
+/**
+ * The RUN-level key of an alt repair that covers SEVERAL media (a product
+ * editor save, a bulk group, a SKU or template apply over many images).
+ *
+ * It is private to ONE run on purpose (M1): the run used to claim and watch the
+ * product-wide `altTextLockId`, so any later alt save of the same product moved
+ * the timestamp and aborted every earlier run mid-locale, whatever images each
+ * of them covered - and what the aborted run had not reached landed in no list.
+ * The run now claims this key (nobody else ever asks for it), marks the
+ * per-medium keys of the images it covers (`mediaAltLockId`) and watches those
+ * per ENTRY, so a later save of image 2 leaves image 1's run alone while a
+ * later save of image 1 still supersedes the run translating its older text.
+ */
+export function altRunLockId(productId: string): string {
+  altRunCounter += 1;
+  return `${altTextLockId(productId)}:run:${Date.now().toString(36)}${altRunCounter.toString(36)}`;
+}
+
 /**
  * The key the PRODUCT SYNC's shield asks for beside `altTextLockId` — marked by
  * every alt repair, watched by no repair. A per-medium repair must still keep
@@ -44,6 +70,26 @@ export function mediaAltLockId(productId: string, mediaId: string): string {
  */
 export function altTextSyncShieldId(productId: string): string {
   return `${productId}#altTextShield`;
+}
+
+/**
+ * The claim keys of an alt repair over `mediaIds` of one product (M1) - the ONE
+ * place that decides them, for the product editor's save, the per-image saves,
+ * the bulk groups and the external-change entrance alike:
+ *  - `lockId`: the run's own claim. A caller that names one (a per-image save
+ *    passes `mediaAltLockId`) keeps it; every other run gets a PRIVATE key that
+ *    nobody else claims, so a sibling's save can no longer abort it;
+ *  - `alsoMark`: the product sync's shield and the per-medium keys of the images
+ *    covered, marked wherever the claim is - which is how a later save of the
+ *    SAME image supersedes this run;
+ *  - `entryLockOf`: the per-medium key a run watches for each of its entries.
+ */
+export function altRepairLocks(productId: string, mediaIds: readonly string[], lockId?: string) {
+  return {
+    lockId: lockId ?? altRunLockId(productId),
+    alsoMark: [altTextSyncShieldId(productId), ...mediaIds.map((mediaId) => mediaAltLockId(productId, mediaId))],
+    entryLockOf: (mediaId: string) => mediaAltLockId(productId, mediaId),
+  };
 }
 
 /** A product's options, option values and metafields. */

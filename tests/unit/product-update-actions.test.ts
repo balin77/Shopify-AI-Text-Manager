@@ -1015,6 +1015,25 @@ describe("H3 -- the alt repair runs for every alt that landed, whatever the prod
     expect(result.retranslationTaskIds).toContain("task-alt");
   });
 
+  it("M5: an image the CACHE does not know (no mediaId on its row) is repaired with the GID Shopify's media list gave", async () => {
+    const w = installAdmin();
+    makeDb([{ id: "img-1", mediaId: null }]);
+    await altSave(w.admin);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+    const call = repairMock.mock.calls[0][0] as any;
+    // The write addressed MEDIA (Shopify's own list, by index); so does the repair.
+    expect(call.changes).toEqual([{ imageId: "img-1", mediaId: MEDIA, alt: "x" }]);
+  });
+
+  it("M5: an image with NO cache row at all is repaired too (no cache id, the Shopify GID)", async () => {
+    const w = installAdmin();
+    makeDb([]);
+    await altSave(w.admin);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+    const call = repairMock.mock.calls[0][0] as any;
+    expect(call.changes).toEqual([{ imageId: "", mediaId: MEDIA, alt: "x" }]);
+  });
+
   it("an alt whose own write FAILED is not repaired, even when the product update aborts", async () => {
     const w = installAdmin({ productUpdate: () => ({ data: { productUpdate: { product: null, userErrors: [{ message: "x" }] } } }) });
     makeDb([{ id: "img-1", mediaId: MEDIA }]);

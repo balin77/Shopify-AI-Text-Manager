@@ -649,6 +649,9 @@ interface InvalidateOptions {
    * A multi-line, list or rich-text value comes back from the generic value
    * prompt corrupted (CLAUDE.md), so its type decides. Default: yes. */
   retranslatable?: (key: string) => boolean;
+  /** An image alt: what this save WROTE, handed to the repair as the value its
+   *  read-back must show (M3 - a lagging read is waited for, not translated). */
+  expectedAlt?: string;
 }
 
 async function invalidateStaleForeignTranslations(
@@ -705,7 +708,7 @@ async function invalidateStaleForeignTranslations(
   // branch was unreachable on a shop with the deletion switched off — the one
   // surface where the switch would have done nothing at all.
   if (rowType === "image" && !resourceTypeOverride) {
-    await invalidateStaleImageAltTranslations(deps, resourceId);
+    await invalidateStaleImageAltTranslations(deps, resourceId, opts.expectedAlt);
     return;
   }
   if (!mayPurge) return;
@@ -798,7 +801,11 @@ async function invalidateStaleForeignTranslations(
  * (the primary write already succeeded, so a failure here logs and keeps the
  * stale rows rather than failing the cell).
  */
-async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: string): Promise<void> {
+async function invalidateStaleImageAltTranslations(
+  deps: PersistDeps,
+  mediaId: string,
+  expectedAlt?: string,
+): Promise<void> {
   const { db, gateway, foreignLocales } = deps;
   markDigestsStale(deps, mediaId);
   const autoTranslate = deps.policy.autoTranslateExternalChanges;
@@ -820,7 +827,14 @@ async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: s
     // No primary locale ⇒ no source language for the value prompt ⇒ the
     // deletion stands (see collectRepairForKeys).
     if (autoTranslate && deps.primaryLocale) {
-      const entries = [{ resourceId: mediaId, resourceType: "MediaImage", key: "alt" }];
+      const entries = [
+        {
+          resourceId: mediaId,
+          resourceType: "MediaImage",
+          key: "alt",
+          ...(expectedAlt !== undefined ? { expectedValue: expectedAlt } : {}),
+        },
+      ];
       const collected = cacheRow
         ? collectBulkRepair(deps.repairPlan, {
             surface: "productImageAlt",
@@ -1889,7 +1903,9 @@ async function persistProductImageAlt(
     // §6.6: the alt's foreign translations are stale now — the same
     // invalidation the image ROW path and the single editor perform, so the
     // medium behaves identically no matter which grid edited it.
-    await invalidateStaleForeignTranslations(deps, "image", image.mediaId, ["alt"]);
+    await invalidateStaleForeignTranslations(deps, "image", image.mediaId, ["alt"], {
+      expectedAlt: imageAlt.value,
+    });
   } catch (err: unknown) {
     fail(err instanceof Error ? err.message : String(err));
   }
@@ -2025,7 +2041,7 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
           data: { altText: value },
         });
         // §6.6: the alt's foreign translations are stale now.
-        await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"]);
+        await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"], { expectedAlt: value });
       } catch (err: unknown) {
         failures.push(
           failureOf(
@@ -2069,7 +2085,7 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
           .catch(() => undefined);
       }
       // §6.6: the alt's foreign translations are now stale.
-      await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"]);
+      await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"], { expectedAlt: value });
     } catch (err: unknown) {
       failures.push(
         failureOf(
@@ -2464,7 +2480,7 @@ async function persistSingleMutationRow(
   // reach either half (§6.6 still applies: a changed primary makes the
   // existing translations stale).
   if (fields.imageAltText !== undefined && (type === "collection" || type === "article")) {
-    await invalidateStaleFeaturedImageAltTranslations(deps, type, id);
+    await invalidateStaleFeaturedImageAltTranslations(deps, type, id, fields.imageAltText);
   }
 
   // §Phase 3.3 — the write is confirmed (every branch above throws otherwise),
@@ -2513,6 +2529,7 @@ async function invalidateStaleFeaturedImageAltTranslations(
   deps: PersistDeps,
   rowType: BulkRowType,
   parentId: string,
+  expectedAlt?: string,
 ): Promise<void> {
   const { db, shop, gateway, foreignLocales } = deps;
   // The featured alt's digest lives on the IMAGE resource, which this save has
@@ -2540,7 +2557,14 @@ async function invalidateStaleFeaturedImageAltTranslations(
           surface: "featuredAlt",
           ownerId: parentId,
           rowType,
-          entries: [{ resourceId: imageResourceId, resourceType: "MediaImage", key: "alt" }],
+          entries: [
+            {
+              resourceId: imageResourceId,
+              resourceType: "MediaImage",
+              key: "alt",
+              ...(typeof expectedAlt === "string" ? { expectedValue: expectedAlt } : {}),
+            },
+          ],
         })
       ) {
         return;
