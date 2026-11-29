@@ -417,7 +417,7 @@ describe("the hand-over", () => {
     expect([...first.content.keys()]).toEqual([mid(1)]);
   });
 
-  it("an image no cache can place (library row says 'product', or no row) is NOT translated - baseline only, conditionally", async () => {
+  it("an image no cache can place (library row says 'product', or no row) is NOT translated - HELD, baseline untouched, no language read", async () => {
     db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(mid(1), "o1"), baseline(mid(2), "o2")]);
     db.mediaLibraryImage.findMany.mockResolvedValue([{ id: mid(1), usageKind: "product", filename: "x.png" }]);
     const reconcile = reconcileSpy();
@@ -425,11 +425,7 @@ describe("the hand-over", () => {
     await sweep(gw.gateway, { reconcile });
     expect(reconcile).not.toHaveBeenCalled();
     expect(gw.calls.filter((c) => c.kind === "byIds")).toEqual([]);
-    const written = (db.primaryDigestBaseline.updateMany.mock.calls as any[]).map((c) => [c[0].where.resourceId, c[0].where.digests.equals.alt, c[0].data.digests.alt]);
-    expect(written).toEqual([
-      [mid(1), "o1", "n1"],
-      [mid(2), "o2", "n2"],
-    ]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
   });
 
   it("a language that could not be READ holds the unit: no handover, no baseline write", async () => {

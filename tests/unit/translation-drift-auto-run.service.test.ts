@@ -154,6 +154,18 @@ describe("TranslationDriftAutoRunService.tick", () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  it("an EMPTY locale list (a lookup that failed quietly) is a failed lookup: no sweep, not stamped", async () => {
+    findMany.mockResolvedValue([DUE_SHOP]);
+    shopLocales.mockResolvedValue([]);
+    const service = await loadService();
+
+    const stats = await service.tick(new Date("2026-08-24T12:00:00Z"));
+
+    expect(stats.errored).toBe(1);
+    expect(scan).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it("a locale lookup that fails because the shop got BLOCKED is a quiet skip: stamped, not errored", async () => {
     findMany.mockResolvedValue([DUE_SHOP]);
     shopLocales.mockRejectedValue(

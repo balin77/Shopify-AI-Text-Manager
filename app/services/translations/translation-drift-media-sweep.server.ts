@@ -40,9 +40,9 @@
  *  - An image no cache can place (no `ProductImage` row, and no library row
  *    that says anything but `product`) is neither product nor library file:
  *    its translations could not be mirrored where any editor looks, so
- *    NOTHING is translated and only the baseline is advanced (conditionally) -
- *    the owner's rule, and the cost is that an alt changed before the caches
- *    caught up is not auto-translated until it changes again.
+ *    NOTHING is translated and the baseline is HELD (untouched): the caches may
+ *    only lag, and the move is proven again the next night. Such images take no
+ *    unit, no cap slot and no language read - they are only looked at.
  *  - The NIGHTLY CAP is the merchant's own daily limit where one is set
  *    (`autoTranslateDailyLimit`, the REMAINING part of today's budget, up to
  *    `MEDIA_HANDOVERS_WITH_LIMIT_MAX`), otherwise `MEDIA_HANDOVERS_UNLIMITED`.
@@ -379,8 +379,9 @@ export async function scanMediaImages(params: {
       // Neither product media nor a library file in any cache: nothing to
       // mirror the translations into where an editor would look. Only the
       // baseline moves (conditionally), see the header.
-      for (const image of unplaced) await advance(image);
-      logger.info("[DriftScan] MEDIA_IMAGE images no cache can place - baseline recorded, nothing translated", {
+      // HELD, not advanced: the caches may simply lag, and the move is proven
+      // again tomorrow. They are only read - no unit, no cap slot, no language read.
+      logger.info("[DriftScan] MEDIA_IMAGE images no cache can place - held, baseline untouched", {
         context: "DriftScan",
         shop,
         count: unplaced.length,

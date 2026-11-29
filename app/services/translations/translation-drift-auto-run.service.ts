@@ -161,6 +161,7 @@ export class TranslationDriftAutoRunService {
     if (shops.length === 0) return stats;
 
     const { scanTranslationDrift } = await import("./translation-drift-scan.server");
+    const { translationForeignLocales } = await import("./stale-translations.shared");
     const { getCachedShopLocales } = await import("../../utils/shop-locales-cache.server");
     const { ShopifyApiGateway } = await import("../shopify-api-gateway.service");
 
@@ -193,6 +194,10 @@ export class TranslationDriftAutoRunService {
           logger.debug(`[TranslationDrift] ${settings.shop} skipped - connection blocked`);
           continue;
         }
+        // `getCachedShopLocales` answers `[]` for a lookup that failed quietly; a
+        // shop always has its primary locale, so an empty list is a failed read
+        // and never "no languages".
+        if (!localeLookupFailed && !blockedMeanwhile && locales.length === 0) localeLookupFailed = true;
         if (localeLookupFailed) {
           stats.errored++;
           stampThisShop = false;
@@ -201,9 +206,9 @@ export class TranslationDriftAutoRunService {
           });
           continue;
         }
-        const foreignLocales = locales
-          .filter((l: { published: boolean; primary: boolean }) => !l.primary)
-          .map((l: { locale: string }) => l.locale);
+        // Every non-primary locale, unpublished ones included (a language being
+        // prepared is translated like an active one).
+        const foreignLocales = translationForeignLocales(locales);
 
         // A shop whose last sweep is long past (or missing) was not being
         // looked at — switch off, plan below Max — so its baselines describe
