@@ -90,6 +90,8 @@ import {
 import {
   claimBaselineDigests,
   advanceMediaAltBaselines,
+  loadMediaAltBaselines,
+  seedMediaAltBaselines,
   isMediaImageGid,
   MEDIA_ALT_KEY,
 } from "./media-alt-baseline.server";
@@ -3336,6 +3338,8 @@ export async function repairStaleTranslations(
     /** Overrides the purge must walk past (`marketOverrideKey`) — see
      *  `purgeMarketOverrides`. */
     currentOverrides?: ReadonlySet<string>;
+    /** Purge ONLY these overrides (see `purgeMarketOverrides`). */
+    onlyOverrides?: ReadonlySet<string>;
     /** What each RESOURCE of a multi-resource group changed: the purge asks
      *  exactly these pairs, never the union of every resource's keys. */
     keysByResource?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -3523,6 +3527,7 @@ export async function repairStaleTranslations(
         keys: [...new Set([...keysByResource.values()].flatMap((keys) => [...keys]))],
         keysByResource,
         ...(scope.currentOverrides ? { currentOverrides: scope.currentOverrides } : {}),
+        ...(scope.onlyOverrides ? { onlyOverrides: scope.onlyOverrides } : {}),
         context: resourceType,
         outcome: marketOutcome,
       });
@@ -4154,7 +4159,18 @@ export async function retryAutoTranslation(params: {
   // `products/update` proves the same move beside it.
   if (alt?.mediaId && isMediaImageGid(alt.mediaId)) {
     const digest = content[MEDIA_ALT_KEY]?.digest;
-    if (digest) await advanceMediaAltBaselines(shop, [{ mediaId: alt.mediaId, digest }]);
+    if (digest) {
+      // Compare-and-swap, never a blind write: a newer digest somebody else
+      // recorded meanwhile (an in-app save) must not be overwritten by this
+      // read. No row yet is a create-only seed (rule one).
+      const stored = await loadMediaAltBaselines(shop, [alt.mediaId]);
+      const previous = stored?.get(alt.mediaId);
+      if (stored && previous === undefined) {
+        await seedMediaAltBaselines(shop, [{ mediaId: alt.mediaId, digest }]);
+      } else if (previous && previous !== digest) {
+        await claimBaselineDigests(shop, alt.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: digest });
+      }
+    }
   }
   const previousBaseline = alt ? null : await loadPrimaryDigestBaseline(shop, resourceId);
   if (previousBaseline !== null) {

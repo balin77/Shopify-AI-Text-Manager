@@ -2230,6 +2230,7 @@ describe("a group spanning several resources (sub-resources)", () => {
       const product = "gid://shopify/Product/9777";
       db.productImage.findMany.mockResolvedValue([{ productId: product, product: { title: "Box" } }] as never);
       db.primaryDigestBaseline.upsert.mockClear();
+      db.primaryDigestBaseline.createMany.mockClear();
       db.autoTranslateFillBudget.updateMany.mockClear();
       const run = (media: string) =>
         retryAutoTranslation({
@@ -2243,15 +2244,37 @@ describe("a group spanning several resources (sub-resources)", () => {
       await awaitDetachedRetranslations();
       await run("gid://shopify/MediaImage/9002");
       await awaitDetachedRetranslations();
-      expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { shop_resourceId: { shop: SHOP, resourceId: "gid://shopify/MediaImage/9001" } },
-          update: { digests: { alt: NEW } },
-        }),
+      // No row yet: a create-only SEED (rule one), never a blind upsert.
+      const seeded = (db.primaryDigestBaseline.createMany.mock.calls as any[][]).flatMap((c) => c[0].data);
+      expect(seeded).toEqual(
+        expect.arrayContaining([
+          { shop: SHOP, resourceId: "gid://shopify/MediaImage/9001", resourceType: "MediaImage", digests: { alt: NEW } },
+        ]),
       );
-      expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledTimes(2);
+      expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
       // ONE unit for the product, not one per image.
       expect(db.autoTranslateFillBudget.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it("retry moves an EXISTING older alt baseline by compare-and-swap, never overwrites blindly", async () => {
+      const product = "gid://shopify/Product/9888";
+      db.productImage.findMany.mockResolvedValue([{ productId: product, product: { title: "Box" } }] as never);
+      const media = "gid://shopify/MediaImage/9101";
+      db.primaryDigestBaseline.findMany.mockResolvedValueOnce([{ resourceId: media, digests: { alt: "older" } }]);
+      db.primaryDigestBaseline.updateMany.mockClear();
+      db.primaryDigestBaseline.upsert.mockClear();
+      await retryAutoTranslation({
+        ...(retryRow({}) as any),
+        client: retryClient({ present: ["de"] }),
+        resourceId: media,
+        resourceType: "MediaImage",
+        contentKind: "product",
+      });
+      await awaitDetachedRetranslations();
+      const call = (db.primaryDigestBaseline.updateMany.mock.calls as any[][])[0][0];
+      expect(call.where).toMatchObject({ shop: SHOP, resourceId: media, digests: { equals: { alt: "older" } } });
+      expect(call.data).toEqual({ digests: { alt: NEW } });
+      expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
     });
 
     it("retry of a LIBRARY file writes the library mirror", async () => {

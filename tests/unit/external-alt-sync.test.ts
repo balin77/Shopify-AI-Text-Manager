@@ -57,8 +57,11 @@ vi.mock("~/utils/logger.server", () => ({
 vi.mock("../../app/utils/logger.server", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+const policyRead = vi.hoisted(() => ({ failed: false }));
+const DEFAULT_POLICY_SENTINEL = vi.hoisted(() => ({ sentinel: true }));
 vi.mock("../../app/services/translations/translation-change-policy.server", () => ({
-  loadTranslationChangePolicy: vi.fn(async () => policy),
+  DEFAULT_POLICY: DEFAULT_POLICY_SENTINEL,
+  loadTranslationChangePolicy: vi.fn(async () => (policyRead.failed ? DEFAULT_POLICY_SENTINEL : policy)),
 }));
 vi.mock("../../app/services/translations/stale-translation-sync.server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../app/services/translations/stale-translation-sync.server")>();
@@ -116,6 +119,7 @@ beforeEach(() => {
   repairs.length = 0;
   states.byLocale = {};
   gate.refusal = null;
+  policyRead.failed = false;
   policy.autoTranslateExternalChanges = true;
   policy.autoTranslateDailyLimit = null;
   db.productImage.findMany.mockResolvedValue([]);
@@ -376,5 +380,35 @@ describe("the marks of the save paths are the keys a repair watches", () => {
     expect(source).toContain("markTranslationSaved(dbImage.mediaId)");
     expect(source).toContain("markTranslationSaved(marketId ? marketLayerLockId(mediaId) : mediaId)");
     // A market write marks the market variant, which a run (global rows only) deliberately does not watch.
+  });
+});
+
+describe("review round 2", () => {
+  it("a FAILED policy read writes NOTHING (DEFAULT_POLICY must not advance baselines)", async () => {
+    policyRead.failed = true;
+    await reconcileExternalAltChanges(params());
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the market purge is an ALLOWLIST: only overrides Shopify reports outdated, never a failed market", async () => {
+    await reconcileExternalAltChanges(
+      params({
+        failedMarketIds: ["gid://shopify/Market/2"],
+        translations: [
+          { mediaId: M1, locale: "en", altText: "A", marketId: "gid://shopify/Market/1", outdated: true },
+          { mediaId: M1, locale: "en", altText: "B", marketId: "gid://shopify/Market/2", outdated: true },
+          { mediaId: M1, locale: "en", altText: "C", marketId: "gid://shopify/Market/3", outdated: false },
+          { mediaId: M1, locale: "en", altText: "D", marketId: "gid://shopify/Market/4" },
+        ],
+      }),
+    );
+    const only = (repairs[0] as any) && (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
+    const scope = ((only as any).mock.calls.at(-1) as any[])[3];
+    expect([...scope.onlyOverrides]).toEqual([
+      ["gid://shopify/MediaImage/11", "gid://shopify/Market/1", "en", "alt"].join("\u0000"),
+    ]);
+    expect(scope.currentOverrides).toBeUndefined();
   });
 });

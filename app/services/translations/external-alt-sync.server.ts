@@ -106,6 +106,8 @@ export interface ExternalAltParams {
   }>;
   /** Every non-primary shop locale, published or not (a language being prepared is translated too). */
   foreignLocales: readonly string[];
+  /** Markets whose alt read failed: their override rows prove nothing. */
+  failedMarketIds?: readonly string[];
   /** Locales whose GLOBAL read failed: nobody saw them, so they are not "empty". */
   unreadLocales: readonly string[];
   primaryLocale: string;
@@ -194,8 +196,11 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   }
   if (moved.length === 0) return NONE;
 
-  const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
+  const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
   const policy = await loadTranslationChangePolicy(shop);
+  // A failed policy read answers DEFAULT_POLICY ("switch off"): advancing the
+  // baselines on it would swallow moves the next look could still prove.
+  if (policy === DEFAULT_POLICY) return { ...NONE, moved: moved.length };
 
   /** Record what was SEEN for these media (the move is handed over or owed nothing). */
   const advance = async (list: ReadonlyArray<{ mediaId: string; digest: string }>) => {
@@ -443,9 +448,13 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   // batch for all of them, one Task row. Per-image locks keep it from being
   // aborted by a save of another image (see `repairTarget`).
   markTranslationSaved(altTextSyncShieldId(productId));
-  const currentOverrides = new Set(
+  // ALLOWLIST: an override is purged only where Shopify itself reports it
+  // `outdated: true` (positive proof), and never in a market whose read failed
+  // (a row of that layer is a stale mirror row, not evidence).
+  const failedMarkets = new Set(params.failedMarketIds ?? []);
+  const onlyOverrides = new Set(
     params.translations
-      .filter((row) => (row.marketId ?? "") !== "" && row.outdated === false)
+      .filter((row) => (row.marketId ?? "") !== "" && row.outdated === true && !failedMarkets.has(row.marketId))
       .map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)),
   );
   const result: ExternalAltResult = { moved: moved.length, started: 0, taskIds: [] };
@@ -460,7 +469,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       // Only the languages this run really treated: an override in a language
       // it did not touch describes nothing this look proved stale.
       locales: [...new Set(entries.map((entry) => entry.locale))],
-      currentOverrides,
+      onlyOverrides,
     });
     if (outcome.managedStandDown) {
       // The gate refused between our ask and the repair's: nothing was

@@ -1304,6 +1304,7 @@ export class ProductSyncService {
             translations: imageAltTranslations,
             foreignLocales: translationForeignLocales(locales),
             unreadLocales: [...altFailedGlobalLocales],
+            failedMarketIds: [...altFailedMarketIds],
             primaryLocale: locales.find((l) => l.primary)?.locale ?? "",
           });
         } catch (altError: unknown) {

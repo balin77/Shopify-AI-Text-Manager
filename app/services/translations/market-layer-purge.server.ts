@@ -109,6 +109,13 @@ export async function purgeMarketOverrides(params: {
    * to send, which must not decide whether their value survives.
    */
   currentOverrides?: ReadonlySet<string>;
+  /**
+   * An ALLOWLIST (`marketOverrideKey`): when given, ONLY these overrides are
+   * purged and every other row is left alone without being reported as failed.
+   * For an entrance that did not author the change and needs positive proof per
+   * override (the external alt entrance: Shopify reported it `outdated`).
+   */
+  onlyOverrides?: ReadonlySet<string>;
   /** For the log line, so a shop's overrides can be traced to a surface. */
   context?: string;
   /**
@@ -129,7 +136,7 @@ export async function purgeMarketOverrides(params: {
     failedPairs?: Set<string>;
   };
 }): Promise<number> {
-  const { gateway, mirror, refs, locales, keys, keysByResource, currentOverrides, context, outcome } = params;
+  const { gateway, mirror, refs, locales, keys, keysByResource, currentOverrides, onlyOverrides, context, outcome } = params;
   if (refs.length === 0 || locales.length === 0 || keys.length === 0) return 0;
 
   let rows: Array<{ resourceId: string; locale: string; key: string; marketId: string }>;
@@ -177,6 +184,7 @@ export async function purgeMarketOverrides(params: {
     // about to write back. A store that cannot say which market a row belongs
     // to has not identified an override.
     if (!row.marketId) continue;
+    if (onlyOverrides && !onlyOverrides.has(marketOverrideKey(row.resourceId, row.marketId, row.locale, row.key))) continue;
     // Shopify says this override is up to date: it was re-translated against
     // the new source after the change. Removing it would delete a current,
     // hand-written value — the one outcome the `outdated` evidence exists to
