@@ -405,7 +405,7 @@ export const guideEn: GuideCopy = {
         },
         {
           heading: "Your two options",
-          paragraphs: ["Under Settings → AI instructions → Translations:"],
+          paragraphs: ["Deleting covers every language of your shop (including ones not yet published) and works the same in the bulk editor, even for translations you created directly in Shopify or with another app. For an alt text you apply with \"Accept & translate\", languages that were not re-translated and market overrides are cleaned up by the same setting.", "Under Settings → AI instructions → Translations:"],
           list: [
             "Delete translations on change (default: on) — the outdated translation is removed. The shop then shows the original text in that language until you translate again.",
             "Re-translate automatically (Max plan) — the AI translates the new text into every published language, including ones that never had this field. This option replaces the deletion.",

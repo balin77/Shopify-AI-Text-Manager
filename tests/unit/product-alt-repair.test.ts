@@ -43,7 +43,7 @@ vi.mock("~/services/translations/verified-translations.server", async (importOri
   LOCALE_KEY_SEP: "\u0000",
 }));
 
-const { repairChangedProductAlts, altRepairRetranslates, repairAltsAfterWrite } = await import(
+const { repairChangedProductAlts, altRepairRetranslates, repairAltsAfterWrite, repairAltRemainingLocales } = await import(
   "~/services/translations/product-alt-repair.server"
 );
 
@@ -340,5 +340,56 @@ describe("repairAltsAfterWrite — the per-image paths", () => {
       repairBudget: { take },
     });
     expect(ids).toEqual(["t1"]);
+  });
+});
+
+
+describe("repairAltRemainingLocales (accept-and-translate, M8)", () => {
+  const MEDIA = "gid://shopify/MediaImage/1";
+  const run = async (pol: Record<string, boolean>, keepLocales: string[]) => {
+    const { loadTranslationChangePolicy } = await import("~/services/translations/translation-change-policy.server");
+    (loadTranslationChangePolicy as unknown as { mockResolvedValueOnce: (v: unknown) => void }).mockResolvedValueOnce({
+      ...base,
+      ...pol,
+    });
+    const { gateway, db } = deps();
+    const result = await repairAltRemainingLocales({
+      gateway: gateway as never,
+      db: db as never,
+      shop: "s",
+      productId: "gid://shopify/Product/1",
+      productTitle: "Box",
+      imageId: "a",
+      mediaId: MEDIA,
+      alt: "Neu",
+      keepLocales,
+    });
+    return { result, gateway, db };
+  };
+
+  it("purge answer: removes the locales it did not write (echo-verified), never the written one, and purges the written one's market layer", async () => {
+    const { result } = await run({ purgeUnreconciledSurfaces: true }, ["en"]);
+    expect(result).toEqual({});
+    // Market overrides: only the locale whose global row was rewritten.
+    expect(purgeMarketOverrides).toHaveBeenCalledTimes(2); // kept (en) here, remaining (fr) inside the repair
+    const marketLocales = purgeMarketOverrides.mock.calls.map((c) => (c as unknown as [{ locales: string[] }])[0].locales);
+    expect(marketLocales).toContainEqual(["en"]);
+    // Global removal: only the remaining locale (fr, unpublished is still a foreign locale).
+    const removed = removeAndVerifyAcrossLocales.mock.calls.map((c) => c[3]);
+    expect(removed).toEqual([["fr"]]);
+  });
+
+  it("auto-translate on: the remaining locales are RE-TRANSLATED, the written one is not", async () => {
+    const { result } = await run({ autoTranslateExternalChanges: true }, ["en"]);
+    expect(result).toEqual({ taskId: "t1" });
+    const call = (reconcileAfterPrimarySave.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(call).toMatchObject({ foreignLocales: ["fr"], changed: [{ expectedValue: "Neu" }] });
+  });
+
+  it("both switches off: nothing is touched", async () => {
+    await run({}, ["en"]);
+    expect(purgeMarketOverrides).not.toHaveBeenCalled();
+    expect(removeAndVerifyAcrossLocales).not.toHaveBeenCalled();
+    expect(reconcileAfterPrimarySave).not.toHaveBeenCalled();
   });
 });

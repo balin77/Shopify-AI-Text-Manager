@@ -352,7 +352,9 @@ describe("estimateCalls — Phase-5 rows", () => {
   });
 
   it("counts policy and metaobject rows as one call each", () => {
-    expect(estimateCalls([entry("policy", POLICY_ID, "field.body", "<p>x</p>")], byType.policy)).toBe(1);
+    // One write + one invalidation of the stale foreign translations (all
+    // keys x every foreign locale in one call).
+    expect(estimateCalls([entry("policy", POLICY_ID, "field.body", "<p>x</p>")], byType.policy)).toBe(2);
     expect(
       estimateCalls(
         [
@@ -361,7 +363,7 @@ describe("estimateCalls — Phase-5 rows", () => {
         ],
         byType.metaobject,
       ),
-    ).toBe(1);
+    ).toBe(2);
   });
 });
 

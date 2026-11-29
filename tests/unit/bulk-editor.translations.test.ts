@@ -734,7 +734,9 @@ describe("estimateCalls", () => {
       primary(IMG_ALT_COLUMN_ID),
     ];
     // seoTitle without seoDescription: the untouched half is read live (one batched call).
-    expect(estimateCalls(diff, productColumns)).toBe(5);
+    // ...plus one invalidation per translatable resource changed: the product's
+    // own fields, two metafields, the option name and the main image alt.
+    expect(estimateCalls(diff, productColumns)).toBe(10);
   });
 
   it("counts a metafieldsDelete for cleared metafield cells separately from the set chunk", () => {
@@ -742,7 +744,8 @@ describe("estimateCalls", () => {
       primary(metafieldColumnId("custom", "material"), "Linen"),
       primary(metafieldColumnId("custom", "care"), ""), // clear → delete call
     ];
-    expect(estimateCalls(diff, productColumns)).toBe(2);
+    // 1 set + 1 delete + one invalidation per metafield.
+    expect(estimateCalls(diff, productColumns)).toBe(4);
   });
 
   it("foreign group: register + remove + its re-read + one digest batch", () => {
@@ -770,13 +773,13 @@ describe("estimateCalls", () => {
     expect(estimateCalls(diff, productColumns)).toBe(DIGEST_BATCH_CHUNK + 1 + 2);
   });
 
-  it("non-product primary rows stay one call each", () => {
+  it("non-product primary rows cost one write + one invalidation each", () => {
     const diff: BulkDiffEntry[] = [
       { rowId: "gid://shopify/Page/1", rowType: "page", locale: "", marketId: "", columnId: "field.title", value: "x" },
       { rowId: "gid://shopify/Page/1", rowType: "page", locale: "", marketId: "", columnId: "field.body", value: "y" },
       { rowId: "gid://shopify/Page/2", rowType: "page", locale: "", marketId: "", columnId: "field.title", value: "z" },
     ];
-    expect(estimateCalls(diff, BULK_COLUMNS_BY_TYPE.page)).toBe(2);
+    expect(estimateCalls(diff, BULK_COLUMNS_BY_TYPE.page)).toBe(4);
   });
 });
 

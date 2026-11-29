@@ -816,6 +816,89 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
     expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
   });
 
+  it("M6: removes in EVERY foreign locale even when the local mirror holds no row", async () => {
+    const { admin, calls } = mockAdmin();
+    const db = mockDb(); // contentTranslation.findMany -> [] : an admin-written translation has no mirror row
+
+    const result = await applyBulkDiff(
+      {
+        db: db as never,
+        shop: SHOP,
+        admin: admin as never,
+        columnsByType: columnsFor([]),
+        foreignLocales: ["de", "fr", "it"],
+      },
+      [entry("field.title", "New title")],
+    );
+
+    expect(result.failures).toEqual([]);
+    const removes = calls.filter((c) => c.query.includes("translationsRemove("));
+    expect(removes).toHaveLength(1); // ONE call carries every locale
+    expect(removes[0].variables?.locales).toEqual(["de", "fr", "it"]);
+    expect(removes[0].variables?.translationKeys).toEqual(["title"]);
+  });
+
+  it("M6: a locale that held nothing echoes nothing and is not a failure", async () => {
+    const { admin } = mockAdmin({
+      respond: (query) =>
+        query.includes("translationsRemove(")
+          ? { data: { translationsRemove: { translations: [{ key: "title", locale: "de" }], userErrors: [] } } }
+          : undefined,
+    });
+    const db = mockDb();
+
+    const result = await applyBulkDiff(
+      { db: db as never, shop: SHOP, admin: admin as never, columnsByType: columnsFor([]), foreignLocales: ["de", "fr"] },
+      [entry("field.title", "New title")],
+    );
+
+    expect(result.failures).toEqual([]);
+    const del = db.contentTranslation.deleteMany.mock.calls.map(
+      (c) => (c[0] as unknown as { where: { locale: string } }).where.locale,
+    );
+    expect(del).toEqual(["de"]); // only the echoed locale loses its local row
+  });
+
+  it("M9: a failing cache mirror after a confirmed Shopify write still runs the invalidation", async () => {
+    const { admin, calls } = mockAdmin();
+    const db = mockDb();
+    db.product.update.mockRejectedValue(new Error("P2025 row recreated by sync"));
+
+    const result = await applyBulkDiff(
+      { db: db as never, shop: SHOP, admin: admin as never, columnsByType: columnsFor([]), foreignLocales: ["de"] },
+      [entry("field.title", "New title")],
+    );
+
+    // The mirror failure is still reported as the cell's failure...
+    expect(result.failures.length).toBeGreaterThan(0);
+    // ...but the stale foreign translations of the confirmed write are removed.
+    expect(calls.some((c) => c.query.includes("translationsRemove("))).toBe(true);
+  });
+
+  it("M9: a failing image-alt cache mirror still invalidates the alt translations", async () => {
+    const { admin, calls } = mockAdmin();
+    const db = mockDb();
+    db.productImage.update.mockRejectedValue(new Error("P2025"));
+
+    await applyBulkDiff(
+      { db: db as never, shop: SHOP, admin: admin as never, columnsByType: columnsFor([]), foreignLocales: ["de"] },
+      [
+        {
+          rowId: MEDIA_ID,
+          rowType: "image",
+          locale: "",
+          marketId: "",
+          columnId: IMAGE_ROW_ALT_COLUMN_ID,
+          value: "New alt",
+        },
+      ],
+    );
+
+    const removes = calls.filter((c) => c.query.includes("translationsRemove("));
+    expect(removes.length).toBeGreaterThan(0);
+    expect(removes[0].variables?.translationKeys).toEqual(["alt"]);
+  });
+
   it("makes no invalidation query when no foreign locales are configured", async () => {
     const { admin, calls } = mockAdmin();
     const db = mockDb();

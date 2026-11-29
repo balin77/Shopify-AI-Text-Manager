@@ -1450,6 +1450,15 @@ export const MAX_BULK_TASK_ITEMS = 500;
  * the high side of a typical option (sizes, colours). */
 const CLEARED_OPTION_VALUES_ESTIMATE = 10;
 
+/** A changed PRIMARY value invalidates its foreign translations with ONE
+ * `translationsRemove` per resource (all keys x every foreign locale in the
+ * call) -- sent whether or not the local mirror knows a translation, because
+ * one written in the Shopify admin or by another app has no mirror row
+ * (AUTO_TRANSLATION_GAPS M6). Under-counting is the one direction that guard
+ * may never err in, so every translatable resource a primary group touches
+ * costs this much. */
+const PRIMARY_INVALIDATION_CALLS = 1;
+
 /** Shopify's documented metafieldsSet input limit (Plan §14). Lives here (not
  * apply.server.ts) because estimateCalls needs it client-side. */
 export const METAFIELDS_SET_CHUNK = 25;
@@ -2388,11 +2397,14 @@ export function estimateCalls(
       if (entries.some(([columnId]) => { const c = columnById.get(columnId); return !!c && isFeaturedImageAltColumn(c); })) {
         calls += 2;
       }
+      // ...and the row's own translatable fields invalidate once per resource.
+      calls += PRIMARY_INVALIDATION_CALLS;
       continue;
     }
     let base = 0;
     let metafieldSets = 0;
     let metafieldDeletes = 0;
+    let optionInvalidations = 0;
     let imageAlt = 0;
     // The three single-variant cells share ONE productVariantsBulkUpdate, so
     // they are a flag and not a count — the same shape as `base`.
@@ -2414,6 +2426,15 @@ export function estimateCalls(
           break;
         case "option":
           optionPositions.add(column.optionPosition ?? 0);
+          // One invalidation for the option's own name, one per option VALUE
+          // (each is its own translatable resource); the count of a values
+          // cell is only known server-side, so it is estimated high.
+          if (column.optionField === "values") {
+            optionInvalidations +=
+              value !== "" ? Math.max(1, value.split(LIST_DISPLAY_SEPARATOR.trim()).length) : CLEARED_OPTION_VALUES_ESTIMATE;
+          } else {
+            optionInvalidations += 1;
+          }
           break;
         case "variant":
           variantWrite = 1;
@@ -2423,6 +2444,14 @@ export function estimateCalls(
           else calls += 1;
       }
     }
+    // One invalidation per translatable resource this group changed: the
+    // product's own fields, each metafield, each option and (estimated, like a
+    // cleared values cell) each option value, and the main image's alt.
+    calls +=
+      base * PRIMARY_INVALIDATION_CALLS +
+      (metafieldSets + metafieldDeletes) * PRIMARY_INVALIDATION_CALLS +
+      optionInvalidations * PRIMARY_INVALIDATION_CALLS +
+      imageAlt * PRIMARY_INVALIDATION_CALLS;
     calls +=
       base +
       Math.ceil(metafieldSets / METAFIELDS_SET_CHUNK) +
