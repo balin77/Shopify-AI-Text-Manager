@@ -546,6 +546,8 @@ export async function flushBulkRepairs(params: {
         policy,
         mirror,
         ...(shape.lockId ? { lockId: shape.lockId } : {}),
+        // Metaobject fields are watched by the drift sweep on a primary baseline.
+        ...(group.surface === "metaobject" ? { valueBaseline: true } : {}),
         ...(shape.taskResourceType ? { taskResourceType: shape.taskResourceType } : {}),
         ...(shape.translateAs ? { translateAs: shape.translateAs } : {}),
       });

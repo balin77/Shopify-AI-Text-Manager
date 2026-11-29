@@ -216,6 +216,7 @@ export class TranslationDriftAutoRunService {
           shop: settings.shop,
           foreignLocales,
           baselineOnly,
+          primaryLocale: locales.find((l: { primary: boolean }) => l.primary)?.locale,
         });
         stats.handed += result.handed;
 

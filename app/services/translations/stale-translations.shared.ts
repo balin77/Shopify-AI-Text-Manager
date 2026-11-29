@@ -250,6 +250,22 @@ export const MANAGED_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * "Every key" for the surfaces whose keys are not a fixed vocabulary — a
+ * metaobject's field keys, a theme's setting keys, a menu link's `title`. Passed
+ * as `managedKeys` where `MANAGED_TRANSLATION_KEYS` would otherwise decide which
+ * keys the gate's "cleared" signal and the primary baseline may judge.
+ * It lifts nothing about WHAT may be translated (that stays `anyKey` /
+ * `survivesValuePrompt` / the caller's declined keys); it only says the baseline
+ * records, and the gate may compare, whatever keys the resource reports.
+ */
+class EveryKey extends Set<string> {
+  override has(): boolean {
+    return true;
+  }
+}
+export const EVERY_TRANSLATION_KEY: ReadonlySet<string> = new EveryKey();
+
+/**
  * Keys a stale translation may be RE-translated for automatically (Max plan)
  * WITHOUT the merchant asking for that key by name.
  *
@@ -550,6 +566,25 @@ export function primaryDigestBaselineTarget(
     next[key] = entry.digest;
   }
   return next;
+}
+
+/**
+ * The per-(locale, key) "digest before this look" map of a VALUE surface, built
+ * from the resource's primary baseline: a value surface's mirrors carry no row
+ * digest, so the one baseline digest of a key stands in for every locale. The
+ * gate still needs Shopify's `outdated` flag beside it, and rule one holds — a
+ * key with no baseline digest yields no entry, hence no evidence.
+ */
+export function valueSurfacePreviousDigests(
+  baseline: Readonly<Record<string, string>> | null | undefined,
+  locales: Iterable<string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!baseline) return out;
+  for (const locale of new Set(locales)) {
+    for (const [key, digest] of Object.entries(baseline)) out[digestBaselineKey(locale, key)] = digest;
+  }
+  return out;
 }
 
 /**

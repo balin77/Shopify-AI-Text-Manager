@@ -90,6 +90,7 @@ import {
 import {
   classifyStaleTranslation,
   digestBaselineKey,
+  EVERY_TRANSLATION_KEY,
   findStaleTranslations,
   MANAGED_TRANSLATION_KEYS as MANAGED_KEYS_FOR_BASELINE,
   nextPrimaryDigestBaseline,
@@ -99,6 +100,7 @@ import {
   type PrimaryContentEntry,
   type StaleTranslation,
   type SyncedTranslation,
+  valueSurfacePreviousDigests,
 } from "./stale-translations.shared";
 
 export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translations.shared";
@@ -1003,6 +1005,27 @@ export interface ReconcileParams extends RepairTarget {
    * make the two passes of one webhook drop each other's fills.
    */
   featuredAlt?: { imageId: string };
+
+  /**
+   * A VALUE surface (`translateAs`: a metaobject field, a menu link title, a
+   * theme or filter or shop-metadata string) that keeps a primary baseline of
+   * its own under EVERY key it reports, because it has no content-field
+   * vocabulary and its translation mirrors carry no row digest (the drift
+   * sweep's value surfaces, `translation-drift-value-surfaces.server.ts`).
+   * The baseline then stands in for the per-row digest: `previousDigests` is
+   * derived from it for every (locale, key), so a key whose baseline digest
+   * moved AND which Shopify flags `outdated` is refreshed, and the second
+   * entrance fills the locales that hold nothing. Rule one holds. A claim this
+   * run won is handed back through `onUndelivered` when a REFRESH goes
+   * undelivered (no retry list serves these surfaces).
+   */
+  valueBaseline?: boolean;
+  /**
+   * Keys of this resource the automation must never translate (a type the
+   * single-line prompt would corrupt, a brand name): their entries are DECLINED
+   * — never translated, removed only if the merchant's stored answer says so.
+   */
+  declinedKeys?: ReadonlySet<string>;
 }
 
 export interface ReconcileResult {
@@ -1654,7 +1677,7 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // The client is resolved ONCE, before the detached run is spawned, and used
   // for the read, the claim and the write: a dynamic import racing that run's
   // own imports is not a place to find out which client answered.
-  const keepsBaseline = !params.translateAs || !!params.featuredAlt;
+  const keepsBaseline = !params.translateAs || !!params.featuredAlt || !!params.valueBaseline;
   const baselineId = params.featuredAlt ? featuredAltBaselineId(resourceId) : resourceId;
   const baselineDb = keepsBaseline
     ? await import("../../db.server").then((module) => module.db).catch(() => null)
@@ -1670,7 +1693,7 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     skipWrite: false,
     db: baselineDb,
     id: baselineId,
-    ...(params.featuredAlt ? { managedKeys: FEATURED_ALT_KEYS } : {}),
+    ...(params.featuredAlt ? { managedKeys: FEATURED_ALT_KEYS } : params.valueBaseline ? { managedKeys: EVERY_TRANSLATION_KEY } : {}),
   };
 
   let outcome: ReconcileResult;
@@ -1802,7 +1825,12 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
   // row alone, applied to every locale (Shopify's own `outdated` flag then says
   // which translations are really old); rule one holds — no baseline digest,
   // no evidence.
-  const previousDigests: Readonly<Record<string, string | null | undefined>> = surface
+  const previousDigests: Readonly<Record<string, string | null | undefined>> = params.valueBaseline
+    ? valueSurfacePreviousDigests(primaryBaseline, [
+        ...translations.map((row) => row.locale),
+        ...(params.foreignLocales ?? []),
+      ])
+    : surface
     ? Object.fromEntries(
         [...new Set([...translations.map((row) => row.locale), ...(params.foreignLocales ?? [])])].map((locale) => [
           digestBaselineKey(locale, "alt"),
@@ -1816,6 +1844,16 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
   const addressed = (list: StaleTranslation[]): StaleTranslation[] =>
     entryRef ? list.map((entry) => ({ ...entry, resourceId: entryRef.resourceId, resourceType: entryRef.resourceType })) : list;
   const retryId = surface ? featuredAltBaselineId(resourceId) : resourceId;
+  // A featured alt and a value surface have no retry list for REFRESHES: every
+  // proven move is CLAIMED, so an undelivered refresh can hand it back.
+  const claimsEveryMove = !!surface || !!params.valueBaseline;
+  // Keys the caller refuses to hand to the AI: marked, so the classifier files
+  // them under `declined` (never translated, removed only on the merchant's
+  // stored answer).
+  const declineKeys = (list: StaleTranslation[]): StaleTranslation[] =>
+    params.declinedKeys?.size
+      ? list.map((entry) => (params.declinedKeys!.has(entry.key) ? { ...entry, retranslatable: false } : entry))
+      : list;
   {
     // Same guard the sync's own translation rewrite uses: right after this app
     // wrote translations for the resource, Shopify's read-back is not reliably
@@ -1836,9 +1874,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // text digest) — must not pay for one. The fill can only ADD locales to
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
-    let stale = addressed(
+    let stale = declineKeys(addressed(
       findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
-    );
+    ));
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
     // translated handle yet, exactly like the same change made in this app
@@ -1866,7 +1904,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // The PRIMARY baseline rides along here and only here: all its entrance can
     // produce is a fill, and a fill only exists under auto-translate.
     if (policy.autoTranslateExternalChanges && params.foreignLocales?.length) {
-      stale = addressed(findStaleTranslations(translations, primaryContent, previousDigests, {
+      stale = declineKeys(addressed(findStaleTranslations(translations, primaryContent, previousDigests, {
         ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
@@ -1878,7 +1916,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         // path already carries a redirect is discarded; a blog is refused).
         translateHandles: handlesMayFill,
         ...(primaryBaseline ? { previousPrimaryDigests: primaryBaseline } : {}),
-      }));
+      })));
       if (params.unreadLocales?.length) {
         const unread = new Set(params.unreadLocales);
         const unreadFills = stale.filter((entry) => entry.filled && !entry.baselineFill && unread.has(entry.locale));
@@ -1983,7 +2021,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // their attempt count left alone, and the stand-down is reported once per
     // day. The first entrance's work still reaches the repair, whose own gate
     // stands it down the same way.
-    if (stale.some((entry) => entry.baselineFill) || (surface && stale.length > 0)) {
+    if (stale.some((entry) => entry.baselineFill) || (claimsEveryMove && stale.length > 0)) {
       const refusal = await managedRepairRefusal(shop, resourceId);
       if (refusal) {
         baseline.skipWrite = true;
@@ -1999,7 +2037,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         // A featured alt has ONE baseline key for fills and refreshes alike:
         // no claim may follow (it would advance `alt` past the refresh that
         // this stand-down leaves undone), so the whole run stands down here.
-        if (stale.length === 0 || surface) {
+        if (stale.length === 0 || claimsEveryMove) {
           return { removed: 0, retranslating: 0, startFailed: true, managedStandDown: refusal };
         }
       }
@@ -2034,10 +2072,10 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // of the retry list's own) are claimed even after the limit refused some
     // fill, so two overlapping webhooks cannot both refresh. A claim is a CAS
     // and cannot revert another event's; the refused fills are on the retry list.
-    if (surface ? stale.length > 0 : !baseline.skipWrite && stale.some((entry) => entry.baselineFill)) {
+    if (claimsEveryMove ? stale.length > 0 : !baseline.skipWrite && stale.some((entry) => entry.baselineFill)) {
       const won = await claimPrimaryBaseline(shop, resourceId, primaryContent, baseline);
       if (!won) {
-        stale = surface ? [] : stale.filter((entry) => !entry.baselineFill);
+        stale = claimsEveryMove ? [] : stale.filter((entry) => !entry.baselineFill);
       } else if (stale.some((entry) => entry.baselineFill)) {
         const granted =
           dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, retryId, baseline.db, dailyLimit);
@@ -2069,14 +2107,18 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // a claim we won can be handed back for a surface that has no retry for
     // refreshes. Settled against what the claim wrote.
     const repairParams: ReconcileParams =
-      surface && baseline.claimed && baseline.original !== null
+      claimsEveryMove && baseline.claimed && baseline.original !== null
         ? {
             ...params,
             // A featured alt's refreshes live on its baseline row alone: hand
             // the claim back when anything non-fill went undelivered.
             onUndelivered: async (entries, reason) => {
-              // A managed stand-down settles nothing, fills included.
-              if (reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
+              // A managed stand-down settles nothing, fills included. A VALUE
+              // surface is not on the retry list either, so for it a failed
+              // FILL hands the claim back too: the next night then proves the
+              // move again and fills only the languages that are still empty
+              // (the delivered ones hold a value by then).
+              if (!params.valueBaseline && reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
               await rollbackBaselineClaim({
                 shop,
                 baselineId: baseline.id,
@@ -2610,6 +2652,13 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
    * notices. One read, one decision.
    */
   policy: TranslationChangePolicy;
+  /**
+   * A value surface the drift sweep also watches (`ReconcileParams.valueBaseline`):
+   * this save IS the change event, so it records the text it just read back as
+   * the resource's primary baseline — for the keys it wrote, per resource — and
+   * an own save is never proven again as an outside edit.
+   */
+  valueBaseline?: boolean;
 }): Promise<ReconcileResult> {
   const { shop, resourceId, resourceType, changed, foreignLocales, policy } = params;
 
@@ -2862,6 +2911,18 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
           { alt: written.alt },
           FEATURED_ALT_KEYS,
         );
+      }
+    } else if (params.translateAs && params.valueBaseline) {
+      // Per resource (a menu save names several links, a theme save several
+      // theme resources) and only the keys THIS save wrote. A resource the
+      // read-back could not answer for is left alone: no read, no baseline.
+      for (const [id, keys] of wantedKeys) {
+        const content = primaryByResource.get(id);
+        if (!content) continue;
+        const written = Object.fromEntries(Object.entries(content).filter(([key]) => keys.has(key)));
+        if (Object.keys(written).length > 0) {
+          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY);
+        }
       }
     } else if (!params.translateAs) {
       // Only the keys THIS save wrote: overlaying every key would also record

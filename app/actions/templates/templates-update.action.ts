@@ -1662,6 +1662,10 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
             foreignLocales,
             policy: changePolicy!,
             mirror: themeTranslationMirror(session.shop, groupId, domain),
+            // The drift sweep watches theme texts on a primary baseline of
+            // their own (the `theme` domain only: the other rubrics have no
+            // primary save here at all).
+            valueBaseline: domain === "theme",
             translateAs: {
               kind: "values",
               context: "storefront theme texts",
