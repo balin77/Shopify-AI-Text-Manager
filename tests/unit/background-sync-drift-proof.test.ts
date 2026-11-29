@@ -6,7 +6,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * digest. The nightly drift sweep proves "the source moved" by comparing those
  * very digests, so an admin edit followed by one background sync left it with
  * nothing to compare. These tests run the REAL page / article sync against an
- * in-memory mirror and then the REAL sweep over the result.
+ * in-memory mirror and then the REAL sweep over the result. Articles run the
+ * real `ContentSyncService.syncArticle` (private fetches stubbed).
  */
 
 interface Row {
@@ -46,7 +47,27 @@ const { store, settings, fetched, db } = vi.hoisted(() => {
       createMany: async (args: any) => {
         for (const d of args.data) store.rows.push({ ...d });
       },
-      deleteMany: async () => ({ count: 0 }),
+      updateMany: async (args: any) => {
+        let count = 0;
+        for (const r of store.rows) {
+          const w = args.where;
+          if (
+            r.shop === w.shop && r.resourceId === w.resourceId && r.locale === w.locale &&
+            r.key === w.key && r.marketId === (w.marketId ?? "") && (w.digest === undefined || r.digest === w.digest)
+          ) {
+            r.digest = args.data.digest;
+            count++;
+          }
+        }
+        return { count };
+      },
+      deleteMany: async (args: any) => {
+        if (args.where.AND) return { count: 0 };
+        store.rows = store.rows.filter(
+          (r: any) => !(r.shop === args.where.shop && r.resourceId === args.where.resourceId && r.resourceType === args.where.resourceType),
+        );
+        return { count: 0 };
+      },
     },
     page: { upsert: async () => ({}) },
     shopPolicy: { upsert: async () => ({}) },
@@ -73,6 +94,7 @@ vi.mock("../../app/db.server", () => ({ db, default: db }));
 vi.mock("~/services/sync-utils", async (orig) => ({
   ...(await orig<typeof import("~/services/sync-utils")>()),
   fetchAllTranslations: vi.fn(async () => fetched.translations),
+  fetchShopLocales: vi.fn(async () => [{ locale: "en", primary: true, published: true }, { locale: "de", primary: false, published: true }]),
 }));
 
 import { BackgroundSyncService } from "~/services/background-sync.service";
@@ -216,5 +238,103 @@ describe("holdProvenMoveDigests", () => {
     const prev = { [`de\u0000title`]: OLD };
     const out = holdProvenMoveDigests([{ key: "title", locale: "de", digest: undefined }] as any, prev, {});
     expect(out[0].digest).toBeUndefined();
+  });
+});
+
+describe("the hold is released once the sweep has acted", () => {
+  it("a handed-over page is not handed over again the next night", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    expect(store.rows[0].digest).toBe(OLD);
+
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
+    const run = () =>
+      scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    expect((await run()).handed).toBe(1);
+    expect(store.rows[0].digest).toBe(NEW);
+    expect((await run()).handed).toBe(0);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("a managed stand-down advances nothing and ends the sweep", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 0, startFailed: true, managedStandDown: "budget" }));
+    const first = await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    expect(first.handed).toBe(1);
+    expect(store.rows[0].digest).toBe(OLD);
+    // the proof is still there for the night the budget is back
+    const second = await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    expect(second.handed).toBe(1);
+  });
+
+  it("a reconciliation that did nothing keeps the proof", async () => {
+    seed(OLD);
+    fetchedDe(true);
+    await backgroundSyncRuns();
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 0 }));
+    await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    expect(store.rows[0].digest).toBe(OLD);
+  });
+
+  it("a baseline-only sweep advances held digests so a move seen while the switch was off is not replayed", async () => {
+    seed(OLD);
+    await scanTranslationDrift({ gateway: sweepGateway(true), shop: SHOP, foreignLocales: ["de"], baselineOnly: true });
+    expect(store.rows[0].digest).toBe(NEW);
+  });
+
+  it("never overwrites a digest a repair wrote meanwhile", async () => {
+    seed("digest-written-by-repair");
+    const reconcile = vi.fn(async () => ({ removed: 1, retranslating: 0 }));
+    // previous digest read by the sweep is the stored one, so craft a stale read:
+    store.rows[0].digest = OLD;
+    const gw = sweepGateway(true);
+    const wrapped = {
+      graphql: async (...a: any[]) => {
+        const r = await gw.graphql(...a);
+        store.rows[0].digest = "digest-written-by-repair";
+        return r;
+      },
+    } as any;
+    await scanTranslationDrift({ gateway: wrapped, shop: SHOP, foreignLocales: ["de"], reconcile: reconcile as any, translateHandles: false });
+    expect(store.rows[0].digest).toBe("digest-written-by-repair");
+  });
+});
+
+describe("a failed policy lookup is not cached", () => {
+  it("the next call still holds", async () => {
+    const { loadDigestsToHold } = await import("../../app/services/translations/stale-translation-sync.server");
+    seed(OLD);
+    const original = db.aISettings.findUnique;
+    db.aISettings.findUnique = async () => {
+      throw new Error("blink");
+    };
+    expect(await loadDigestsToHold(SHOP, PAGE, "Page")).toEqual({});
+    db.aISettings.findUnique = original;
+    expect(Object.values(await loadDigestsToHold(SHOP, PAGE, "Page"))).toEqual([OLD]);
+  });
+});
+
+describe("articles", () => {
+  it("syncArticle without reconcile keeps the proof of an outdated own row and not of the alt row", async () => {
+    const { ContentSyncService } = await import("~/services/content-sync.service");
+    const ART = "gid://shopify/Article/9";
+    store.rows = [
+      { shop: SHOP, resourceId: ART, resourceType: "Article", key: "title", locale: "de", marketId: "", value: "alt", digest: OLD },
+    ];
+    fetched.translations = [
+      { key: "title", value: "alt", locale: "de", digest: NEW, outdated: true, marketId: "", resourceType: "Article" },
+    ];
+    const service = new ContentSyncService({ graphql: vi.fn() } as any, SHOP);
+    vi.spyOn(service as any, "fetchArticleData").mockResolvedValue({
+      id: ART, title: "t", handle: "h", body: "", updatedAt: new Date().toISOString(), blog: { id: "b", title: "B" },
+    });
+    vi.spyOn(service as any, "getMarkets").mockResolvedValue([]);
+    vi.spyOn(service as any, "graphqlFn").mockReturnValue(vi.fn());
+    await service.syncArticle(ART);
+    const title = store.rows.find((r: any) => r.resourceId === ART && r.key === "title");
+    expect(title.digest).toBe(OLD);
   });
 });

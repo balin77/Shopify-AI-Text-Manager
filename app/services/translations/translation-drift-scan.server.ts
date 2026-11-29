@@ -195,8 +195,13 @@ export async function scanTranslationDrift(params: {
   const perType = Math.max(1, Math.ceil(MAX_DRIFT_HANDOVERS / SCANNED_TYPES.length));
   /** Types this sweep really asked Shopify about — see the log at the end. */
   const queriedTypes: string[] = [];
+  /** A managed-AI stand-down is shop-wide (budget, consent, kill switch): every
+   *  further handover would be refused the same way, and would also take the
+   *  slots of the resources that stood down first, so the sweep ends there. */
+  let standDown = false;
 
   for (const type of SCANNED_TYPES) {
+    if (standDown) break;
 
     // The mirror's whole baseline for this type, in ONE query. Keyed by
     // resource, then by `digestBaselineKey(locale, key)` — the exact shape
@@ -329,15 +334,26 @@ export async function scanTranslationDrift(params: {
         // baseline is written from it either.
         if (Object.keys(primaryContent).length === 0) continue;
 
+        const translations = collectTranslations(node);
+
         if (params.baselineOnly) {
           const next = nextPrimaryDigestBaseline(previousPrimary, primaryContent);
           if (next) {
             pendingBaselines.push({ resourceId: node.resourceId, digests: next, exists: primaryBaselines.has(node.resourceId) });
           }
+          // The mirror's own digests are evidence too: the background sync holds
+          // them while a translation is outdated, so a move seen while the switch
+          // was off would otherwise be replayed by the first sweep after it is on.
+          await advanceRowDigests(
+            node.resourceId,
+            translations.flatMap((row) => {
+              const from = previousDigests[digestBaselineKey(row.locale, row.key)];
+              const to = primaryContent[row.key]?.digest ?? null;
+              return from && to && from !== to ? [{ locale: row.locale, key: row.key, from, to }] : [];
+            }),
+          );
           continue;
         }
-
-        const translations = collectTranslations(node);
 
         // The FULL gate, both entrances, exactly as the reconciliation will run
         // it — the same pure function rather than a hand-copied pre-check. A
@@ -351,7 +367,7 @@ export async function scanTranslationDrift(params: {
         //
         // `reconcileStaleTranslations` remains the authority and runs the gate
         // again; this only decides what is worth asking it about.
-        const stale =
+        const staleEntries =
           findStaleTranslations(translations, primaryContent, previousDigests, {
             fillLocales: foreignLocales,
             previousPrimaryDigests: previousPrimary,
@@ -360,8 +376,8 @@ export async function scanTranslationDrift(params: {
             // and, like there, never for a BLOG, whose handle the resolver
             // always refuses (a handover slot spent on nothing).
             translateHandles: translateHandles && type.mirror !== "Blog",
-          }).length > 0;
-        if (!stale) {
+          });
+        if (staleEntries.length === 0) {
           // Nothing to repair: record what we saw, so the NEXT move of this
           // resource is provable. Only where it changed — see the header.
           const next = nextPrimaryDigestBaseline(previousPrimary, primaryContent);
@@ -376,7 +392,7 @@ export async function scanTranslationDrift(params: {
         handedHere++;
         // The reconciliation writes this resource's next baseline itself, after
         // it has decided — or holds it back, when the daily brake refuses.
-        await reconcile({
+        const outcome = await reconcile({
           client: gateway,
           shop,
           resourceId: node.resourceId,
@@ -401,6 +417,31 @@ export async function scanTranslationDrift(params: {
           // into the ones that happened to hold a translation before.
           foreignLocales,
         });
+        if (outcome?.managedStandDown) {
+          // Nothing was touched and nothing may be advanced: the move must stay
+          // provable for the night the budget is back, and it is first in line
+          // then (paging always starts at the top).
+          standDown = true;
+          await flushBaselines();
+          return;
+        }
+        // The background sync HOLDS a proven row's digest (holdProvenMoveDigests)
+        // because only this sweep consumes it. Once the reconciliation has acted
+        // on the entry — a removal confirmed, or a re-translation started (its
+        // failures go to the fallback purge or the retry list, exactly as for a
+        // webhook, whose sync advances the digest before it reconciles) — the
+        // proof has been used, and keeping it would hand the same page over
+        // every night. A reconciliation that did nothing (a throw, a merchant
+        // save in flight, a start failure) keeps it for the next look.
+        if (outcome && !outcome.startFailed && (outcome.removed > 0 || outcome.retranslating > 0)) {
+          await advanceRowDigests(
+            node.resourceId,
+            staleEntries.flatMap((entry) => {
+              const from = previousDigests[digestBaselineKey(entry.locale, entry.key)];
+              return entry.filled || !from ? [] : [{ locale: entry.locale, key: entry.key, from, to: entry.digest ?? null }];
+            }),
+          );
+        }
       }
       await flushBaselines();
       if (!next) {
@@ -468,6 +509,33 @@ export async function scanTranslationDrift(params: {
         seen,
         mirrorRows: baseline.size,
         mirrorExample: [...baseline.keys()][0],
+      });
+    }
+  }
+
+  /**
+   * Move mirror digests from the value that was read to the current one. Each
+   * write is CONDITIONAL on the digest still being what was read, so a repair
+   * (or save) that wrote the row meanwhile is never overwritten. Best-effort.
+   */
+  async function advanceRowDigests(
+    resourceId: string,
+    moves: Array<{ locale: string; key: string; from: string; to: string | null }>,
+  ): Promise<void> {
+    if (moves.length === 0) return;
+    try {
+      for (const move of moves) {
+        await db.contentTranslation.updateMany({
+          where: { shop, resourceId, locale: move.locale, key: move.key, marketId: "", digest: move.from },
+          data: { digest: move.to },
+        });
+      }
+    } catch (error: unknown) {
+      logger.warn("[DriftScan] Could not advance mirror digests", {
+        context: "DriftScan",
+        shop,
+        resourceId,
+        error: error instanceof Error ? error.message : String(error),
       });
     }
   }

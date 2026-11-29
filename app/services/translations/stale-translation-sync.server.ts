@@ -1020,15 +1020,18 @@ export async function loadPreviousTranslationDigests(
   shop: string,
   resourceId: string,
   resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
 ): Promise<Record<string, string | null>> {
   try {
-    const { db } = await import("../../db.server");
+    const db = client ?? (await import("../../db.server")).db;
     const rows = await db.contentTranslation.findMany({
       where: { shop, resourceId, resourceType, marketId: "" },
       select: { key: true, locale: true, digest: true },
     });
     const out: Record<string, string | null> = {};
-    for (const row of rows) out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    for (const row of rows as Array<{ locale: string; key: string; digest: string | null }>) {
+      out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    }
     return out;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not read previous digests — skipping reconciliation", {
@@ -1053,23 +1056,36 @@ export async function loadPreviousTranslationDigests(
 const HOLD_POLICY_TTL_MS = 30_000;
 const holdPolicyCache = new Map<string, { at: number; hold: boolean }>();
 
+/**
+ * Is the digest hold in force for this shop? A policy lookup that FAILED
+ * (`DEFAULT_POLICY`) answers "no" for this call only and is never cached, so
+ * one database blink cannot switch the proof off for the next 30 seconds.
+ */
+async function digestHoldEnabled(shop: string): Promise<boolean> {
+  const cached = holdPolicyCache.get(shop);
+  if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) return cached.hold;
+  const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
+  const policy = await loadTranslationChangePolicy(shop);
+  if (policy === DEFAULT_POLICY) return false;
+  holdPolicyCache.set(shop, { at: Date.now(), hold: policy.autoTranslateExternalChanges });
+  return policy.autoTranslateExternalChanges;
+}
+
+/**
+ * `client`: pass the TRANSACTION the rewrite runs in, so the digests are read
+ * in the same snapshot the upsert follows (a repair that writes a row between
+ * a read outside and the upsert would otherwise be overwritten by the held
+ * digest it never saw).
+ */
 export async function loadDigestsToHold(
   shop: string,
   resourceId: string,
   resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
 ): Promise<Record<string, string | null>> {
   try {
-    const cached = holdPolicyCache.get(shop);
-    let hold: boolean;
-    if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) {
-      hold = cached.hold;
-    } else {
-      const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
-      hold = (await loadTranslationChangePolicy(shop)).autoTranslateExternalChanges;
-      holdPolicyCache.set(shop, { at: Date.now(), hold });
-    }
-    if (!hold) return {};
-    return await loadPreviousTranslationDigests(shop, resourceId, resourceType);
+    if (!(await digestHoldEnabled(shop))) return {};
+    return await loadPreviousTranslationDigests(shop, resourceId, resourceType, client);
   } catch {
     return {};
   }

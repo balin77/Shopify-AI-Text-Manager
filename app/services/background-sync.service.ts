@@ -552,20 +552,6 @@ export class BackgroundSyncService {
         )
       : {};
 
-    // This sync does not reconcile, so it must not consume the digest evidence
-    // the nightly drift sweep compares against (holdProvenMoveDigests).
-    const toStore = options.reconcileTranslations
-      ? allTranslations
-      : holdProvenMoveDigests(
-          allTranslations,
-          await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
-            this.shop,
-            pageData.id,
-            "Page",
-          ),
-          primaryContent,
-        );
-
     // Prepare current keys for cleanup (marketId is part of the row identity)
     const currentKeys = allTranslations.map((t) => ({ key: t.key, locale: t.locale, marketId: t.marketId || "" }));
     // Cleanup is SCOPED to the layers this run SUCCESSFULLY fetched: when
@@ -612,6 +598,22 @@ export class BackgroundSyncService {
           lastSyncedAt: new Date(),
         },
       });
+
+      // This sync does not reconcile, so it must not consume the digest evidence
+      // the nightly drift sweep compares against (holdProvenMoveDigests). Read
+      // inside the transaction, right before the upserts.
+      const toStore = options.reconcileTranslations
+        ? allTranslations
+        : holdProvenMoveDigests(
+            allTranslations,
+            await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+              this.shop,
+              pageData.id,
+              "Page",
+              tx,
+            ),
+            primaryContent,
+          );
 
       // Upsert translations instead of delete+create to prevent accumulation
       for (const t of toStore) {
@@ -940,20 +942,6 @@ export class BackgroundSyncService {
         )
       : {};
 
-    // This sync does not reconcile, so it must not consume the digest evidence
-    // the nightly drift sweep compares against (holdProvenMoveDigests).
-    const toStore = options.reconcileTranslations
-      ? allTranslations
-      : holdProvenMoveDigests(
-          allTranslations,
-          await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
-            this.shop,
-            policyData.id,
-            "ShopPolicy",
-          ),
-          primaryContent,
-        );
-
     // Prepare current keys for cleanup (marketId is part of the row identity);
     // cleanup is scoped to the successfully fetched layers — see syncSinglePageInternal.
     const currentKeys = allTranslations.map((t) => ({ key: t.key, locale: t.locale, marketId: t.marketId || "" }));
@@ -986,6 +974,22 @@ export class BackgroundSyncService {
           lastSyncedAt: new Date(),
         },
       });
+
+      // This sync does not reconcile, so it must not consume the digest evidence
+      // the nightly drift sweep compares against (holdProvenMoveDigests). Read
+      // inside the transaction, right before the upserts.
+      const toStore = options.reconcileTranslations
+        ? allTranslations
+        : holdProvenMoveDigests(
+            allTranslations,
+            await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+              this.shop,
+              policyData.id,
+              "ShopPolicy",
+              tx,
+            ),
+            primaryContent,
+          );
 
       // Upsert translations instead of delete+create to prevent accumulation
       for (const t of toStore) {
