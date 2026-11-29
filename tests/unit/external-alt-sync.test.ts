@@ -412,3 +412,57 @@ describe("review round 2", () => {
     expect(scope.currentOverrides).toBeUndefined();
   });
 });
+
+describe("a claim is handed back when a refresh was not delivered (onUndelivered)", () => {
+  async function runTwoImages() {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    states.byLocale = { en: { [M1]: { value: "old", outdated: true } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        content: new Map([
+          [M1, { value: "a", digest: "n1" }],
+          [M2, { value: "b", digest: "n2" }],
+        ]),
+        translations: [{ mediaId: M1, locale: "en", altText: "old", marketId: "", outdated: true }],
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+    db.primaryDigestBaseline.updateMany.mockClear();
+    const entry = (mediaId: string) => repairs[0].entries.find((e: any) => e.resourceId === mediaId);
+    return { hook: repairs[0].target.onUndelivered as (e: any[], r: string) => Promise<void>, refresh: entry(M1), fill: entry(M2) };
+  }
+  const rolledBack = () =>
+    (db.primaryDigestBaseline.updateMany.mock.calls as any[][]).map((c) => c[0].where.resourceId).sort();
+
+  it("managedRefusal: EVERY image's claim goes back, fills included", async () => {
+    const { hook, refresh, fill } = await runTwoImages();
+    await hook([refresh, fill], "managedRefusal");
+    expect(rolledBack()).toEqual([M1, M2]);
+    const call = (db.primaryDigestBaseline.updateMany.mock.calls as any[][])[0][0];
+    expect(call.where.digests).toEqual({ equals: { alt: expect.any(String) } });
+  });
+
+  it.each(["startFailed", "runFailed", "superseded", "purgeUnconfirmed"])("%s with a refresh: that image's claim goes back", async (reason) => {
+    const { hook, refresh, fill } = await runTwoImages();
+    await hook([refresh, fill], reason);
+    expect(rolledBack()).toEqual([M1]);
+  });
+
+  it("notDelivered names ONE image: only that image goes back", async () => {
+    const { hook, refresh } = await runTwoImages();
+    await hook([refresh], "notDelivered");
+    expect(rolledBack()).toEqual([M1]);
+  });
+
+  it("only FILL entries undelivered: the retry list owns them, nothing goes back", async () => {
+    const { hook, fill } = await runTwoImages();
+    await hook([fill], "notDelivered");
+    expect(rolledBack()).toEqual([]);
+  });
+
+  it("delivered (hook never called): no claim is touched beyond the winning CAS", async () => {
+    await runTwoImages();
+    expect(rolledBack()).toEqual([]);
+  });
+});

@@ -2178,6 +2178,38 @@ export class ShopifyContentService {
         }
       }
 
+      // A featured alt that changed WITHOUT the repair above (auto-translate
+      // off, the group cap, a failed image lookup) still has to be recorded as
+      // SEEN in the alt's own baseline row, or the next change event reads this
+      // very save as an outside edit and a shop that switches the
+      // auto-translation on later has it replayed as fresh evidence.
+      // Best-effort; a repaired save writes its baseline inside the repair.
+      if (featuredAltChanged && !repairFeaturedAlt) {
+        try {
+          const imageId = featuredImageId ?? (await this.fetchFeaturedImageResourceId(
+            resourceId,
+            resourceType as 'Collection' | 'Article',
+          ));
+          if (imageId) {
+            const { advanceFeaturedAltBaseline } = await import(
+              "../../app/services/translations/stale-translation-sync.server"
+            );
+            await advanceFeaturedAltBaseline({
+              client: this.admin,
+              shop,
+              parentId: resourceId,
+              parentType: resourceType,
+              imageId,
+            });
+          }
+        } catch (baselineError: unknown) {
+          loggers.translation('warn', '[updateContent] Featured alt baseline not recorded', {
+            resourceId,
+            error: baselineError instanceof Error ? baselineError.message : String(baselineError),
+          });
+        }
+      }
+
       // The repair that replaces the deletion for the webhook-less types.
       // Best-effort by contract: the primary write has already happened, so a
       // failure here costs a stale translation, never the merchant's text.

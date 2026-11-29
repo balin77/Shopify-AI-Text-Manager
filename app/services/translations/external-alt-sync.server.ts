@@ -458,7 +458,33 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       .map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)),
   );
   const result: ExternalAltResult = { moved: moved.length, started: 0, taskIds: [] };
-  const target = repairTarget(mediaOfEntries());
+  const target = {
+    ...repairTarget(mediaOfEntries()),
+    // The detached run hands back what it could not deliver. The retry list only
+    // FILLS empty languages, so a REFRESH that did not land is not its job and,
+    // with the baseline already advanced by our claim, would never be provable
+    // again: that image's claim is taken back (per image, conditionally). A
+    // managed refusal settles nothing, so every claim goes back, fills included.
+    onUndelivered: async (undelivered: readonly StaleTranslation[], reason: string) => {
+      const perImage = new Map<string, StaleTranslation[]>();
+      for (const entry of undelivered) {
+        const id = entry.resourceId as string;
+        perImage.set(id, [...(perImage.get(id) ?? []), entry]);
+      }
+      for (const [mediaId, claim] of claimed) {
+        const mine = perImage.get(mediaId);
+        const mustRollBack = reason === "managedRefusal" || !!mine?.some((entry) => !entry.filled);
+        if (!mustRollBack) continue;
+        await rollbackBaselineClaim(
+          shop,
+          mediaId,
+          { [MEDIA_ALT_KEY]: claim.next },
+          { [MEDIA_ALT_KEY]: claim.previous },
+          db,
+        );
+      }
+    },
+  };
   // The claim, BEFORE the repair starts: a later save of one of these images
   // supersedes its entries, and the shield keeps the sync's cache rewrite off.
   markTranslationSaved(target.lockId);

@@ -415,6 +415,7 @@ export const guideEn: GuideCopy = {
           heading: "Changes outside the app, too",
           paragraphs: [
             "If you edit text in the Shopify admin, with another app or through an import, the app notices: for products and collections immediately through Shopify's notifications, for pages, articles, blogs and policies through a daily check. The translations are then handled according to your setting.",
+            "The alt text of a collection image is recognised the same way: if you change it in the Shopify admin and automatic translation is on, the app translates it into the languages where it is still missing and refreshes translations that Shopify reports as outdated. For an article image this happens as soon as you reload the article in the app. The first check only notes the current state and translates nothing yet; an alt text that you clear in the Shopify admin is not recognised.",
             "Automatic translations run as a background task. If you save a translation yourself in the meantime, your version wins.",
           ],
         },
