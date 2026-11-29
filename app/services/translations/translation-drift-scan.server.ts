@@ -57,7 +57,7 @@
 
 import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import { logger } from "../../utils/logger.server";
-import type { SyncedTranslation, PrimaryContentEntry } from "./stale-translations.shared";
+import type { SyncedTranslation, PrimaryContentEntry, StaleTranslation } from "./stale-translations.shared";
 
 /**
  * The four types with no webhook. Theme content and menus are deliberately
@@ -108,6 +108,38 @@ export const MAX_DRIFT_HANDOVERS = 25;
  * skipped — and it is reported rather than silent.
  */
 const MAX_BASELINE_ROWS = 50_000;
+
+/** Candidates one sweep collects per type before handing any over. */
+const MAX_CANDIDATES = 1000;
+
+/**
+ * Per shop and type: the stale-entry signature of every resource an earlier
+ * sweep handed over. Process-local ORDER hint only — see `handOver`.
+ */
+const handedMemory = new Map<string, Map<string, { signature: string; at: number }>>();
+let handoverClock = 0;
+
+/** Test seam. */
+export function clearDriftHandoverMemory(): void {
+  handedMemory.clear();
+}
+
+interface Candidate {
+  node: ScanNode;
+  primaryContent: Record<string, PrimaryContentEntry>;
+  translations: SyncedTranslation[];
+  previousDigests: Record<string, string | null>;
+  previousPrimary: Record<string, string>;
+  staleEntries: StaleTranslation[];
+  signature: string;
+}
+
+function staleSignature(entries: ReadonlyArray<{ key: string; locale: string; digest?: string | null }>): string {
+  return entries
+    .map((entry) => `${entry.locale}/${entry.key}/${entry.digest ?? ""}`)
+    .sort()
+    .join("|");
+}
 
 export interface DriftScanResult {
   /** Resources the gate found stale — including any past the cap. */
@@ -260,24 +292,9 @@ export async function scanTranslationDrift(params: {
     // No shortcut for a type with no mirror rows any more — see point 2 of the
     // header: the primary baseline has something to learn about every resource.
 
-    // Resources whose retry row is still OPEN: work the retry list owns and has
-    // not finished, so the sweep keeps handing them over. `null` = unreadable,
-    // which is treated as "every resource has one" — the old behaviour.
-    let openRetries: Set<string> | null;
-    try {
-      const rows = await db.autoTranslateRetry.findMany({
-        where: { shop, resourceType: type.mirror, status: { in: ["pending", "running"] } },
-        select: { resourceId: true },
-        take: MAX_BASELINE_ROWS,
-      });
-      openRetries = new Set(rows.map((row: { resourceId: string }) => row.resourceId));
-    } catch {
-      openRetries = null;
-    }
-
     try {
       queriedTypes.push(type.shopify);
-      await scanType(type, baseline, primaryBaselines, openRetries);
+      await scanType(type, baseline, primaryBaselines);
     } catch (error: unknown) {
       result.failedTypes.push(type.shopify);
       logger.warn("[DriftScan] Sweep failed for a type — its resources stay unchecked", {
@@ -310,10 +327,11 @@ export async function scanTranslationDrift(params: {
     type: (typeof SCANNED_TYPES)[number],
     baseline: Map<string, Record<string, string | null>>,
     primaryBaselines: Map<string, Record<string, string>>,
-    openRetries: Set<string> | null,
   ): Promise<void> {
     let cursor: string | null = null;
-    let handedHere = 0;
+    /** Resources the gate found stale, in page order — handed over AFTER the
+     *  whole type was paged, see `handOver`. */
+    const candidates: Candidate[] = [];
     /** Baselines to write for the nodes this page did NOT hand over, flushed
      *  once per page — see `flushBaselines`. */
     const pendingBaselines: Array<{ resourceId: string; digests: Record<string, string>; exists: boolean }> = [];
@@ -322,17 +340,8 @@ export async function scanTranslationDrift(params: {
     let unmatched = 0;
     let seen = 0;
     for (let page = 0; page < MAX_PAGES_PER_TYPE; page++) {
-      if (handedHere >= perType) return;
-
       const { nodes, next } = await fetchPage(type.shopify, cursor);
       for (const node of nodes) {
-        // Past the cap the rest of this page is left for the next sweep — and
-        // with it their baselines, deliberately: a node not looked at must not
-        // have its baseline advanced past a move nobody compared.
-        if (handedHere >= perType) {
-          await flushBaselines();
-          return;
-        }
         seen++;
         const mirrored = baseline.get(node.resourceId);
         if (!mirrored) unmatched++;
@@ -384,7 +393,7 @@ export async function scanTranslationDrift(params: {
         //
         // `reconcileStaleTranslations` remains the authority and runs the gate
         // again; this only decides what is worth asking it about.
-        const allStale =
+        const staleEntries =
           findStaleTranslations(translations, primaryContent, previousDigests, {
             fillLocales: foreignLocales,
             previousPrimaryDigests: previousPrimary,
@@ -394,25 +403,6 @@ export async function scanTranslationDrift(params: {
             // always refuses (a handover slot spent on nothing).
             translateHandles: translateHandles && type.mirror !== "Blog",
           });
-        // A move that was ALREADY handed over: the reconciliation advances the
-        // primary baseline after it decided, so a baseline equal to today's
-        // digest means this very text was handed over before. The background
-        // sync keeps holding the row digest of whatever that run left standing
-        // (a decision that deliberately kept an entry, a failed run) and
-        // Shopify keeps saying `outdated`, so without this the same resource
-        // would take a handover slot every night and, with enough of them,
-        // starve the rest of its type. What a run could not DELIVER is not
-        // dropped: it is on the retry list, and an OPEN retry row keeps the
-        // resource in the sweep (the sync is not the one to give up on it).
-        // No baseline entry for a key, or an unreadable retry list, is "do not
-        // know" and hands the resource over exactly as before.
-        const staleEntries =
-          openRetries === null || openRetries.has(node.resourceId)
-            ? allStale
-            : allStale.filter((entry) => {
-                const seen = previousPrimary[entry.key];
-                return !(seen && entry.digest && seen === entry.digest);
-              });
         if (staleEntries.length === 0) {
           // Nothing to repair: record what we saw, so the NEXT move of this
           // resource is provable. Only where it changed — see the header.
@@ -422,6 +412,64 @@ export async function scanTranslationDrift(params: {
           }
           continue;
         }
+
+        // A stale node's baseline is NOT written here: the reconciliation writes
+        // it after it decided, and a node not handed over this night must not
+        // have its baseline advanced past a move nobody compared.
+        if (candidates.length < MAX_CANDIDATES) {
+          candidates.push({
+            node,
+            primaryContent,
+            translations,
+            previousDigests,
+            previousPrimary,
+            staleEntries,
+            signature: staleSignature(staleEntries),
+          });
+        }
+      }
+      await flushBaselines();
+      if (!next) break;
+      cursor = next;
+      if (page === MAX_PAGES_PER_TYPE - 1) result.truncatedTypes.push(type.shopify);
+    }
+    warnOnTotalMismatch();
+    await handOver();
+
+    /**
+     * Hand the candidates over, at most `perType` of them.
+     *
+     * ORDER is the only protection against one thing: a resource the
+     * reconciliation decided on but left standing (a handle it deliberately
+     * kept, a run that failed) stays provably stale — the background sync holds
+     * its digest and Shopify keeps saying `outdated` — so every night it would
+     * be first in page order and, with `perType` of them, starve the rest of
+     * the type. So a resource handed over by an earlier sweep with the SAME
+     * stale entries (key, locale, digest) goes after every candidate that is new
+     * or changed. Nothing is ever FILTERED: the whole type is paged first, the
+     * repeated ones are still handed over whenever slots are left (always,
+     * unless the type has more than `perType` genuinely new ones), and a
+     * restart only forgets the hint. The hint is process-local on purpose — an
+     * earlier attempt to remember "already handed over" in the primary baseline
+     * hid moves for good, because that baseline also records "seen".
+     */
+    async function handOver(): Promise<void> {
+      const memoryKey = `${shop}\u0000${type.mirror}`;
+      const before = handedMemory.get(memoryKey) ?? new Map<string, { signature: string; at: number }>();
+      const isRepeat = (c: Candidate) => before.get(c.node.resourceId)?.signature === c.signature;
+      const ordered = [
+        ...candidates.filter((c) => !isRepeat(c)),
+        // Repeats: the one handed over LONGEST ago first, so they rotate.
+        ...candidates
+          .filter(isRepeat)
+          .sort((a, b) => before.get(a.node.resourceId)!.at - before.get(b.node.resourceId)!.at),
+      ];
+      const clock = ++handoverClock;
+      const handedNow = new Set<string>();
+      let handedHere = 0;
+      for (const candidate of ordered) {
+        if (handedHere >= perType) break;
+        const { node, primaryContent, translations, previousDigests, previousPrimary, staleEntries } = candidate;
 
         // After a managed stand-down only a resource with NOTHING to translate
         // is handed over (removals involve no AI call and are never refused).
@@ -439,6 +487,7 @@ export async function scanTranslationDrift(params: {
         result.changed++;
         result.handed++;
         handedHere++;
+        handedNow.add(node.resourceId);
         // The reconciliation writes this resource's next baseline itself, after
         // it has decided — or holds it back, when the daily brake refuses.
         const outcome = await reconcile({
@@ -476,15 +525,16 @@ export async function scanTranslationDrift(params: {
           standDown = true;
         }
       }
-      await flushBaselines();
-      if (!next) {
-        warnOnTotalMismatch();
-        return;
+      // What to remember: the signature of every candidate handed over now, and
+      // of those handed over earlier that are still waiting unchanged.
+      const remembered = new Map<string, { signature: string; at: number }>();
+      for (const candidate of candidates) {
+        const id = candidate.node.resourceId;
+        if (handedNow.has(id)) remembered.set(id, { signature: candidate.signature, at: clock });
+        else if (isRepeat(candidate)) remembered.set(id, before.get(id)!);
       }
-      cursor = next;
-      if (page === MAX_PAGES_PER_TYPE - 1) result.truncatedTypes.push(type.shopify);
+      handedMemory.set(memoryKey, remembered);
     }
-    warnOnTotalMismatch();
 
     /**
      * Write the collected baselines: one `createMany` for the resources seen

@@ -1580,6 +1580,14 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
     return NOTHING;
   }
 
+  // A managed stand-down settles NOTHING: the repair touched nothing, so no
+  // key may count as seen — every key reverts to the baseline it had before
+  // any claim of this run (the held keys' rule), or the move is no longer
+  // provable the night the budget is back.
+  if (outcome.managedStandDown) {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+  }
+
   // AFTER the decision, on every path that reached one — including "nothing
   // stale" and "the switch is off": the baseline records what we SAW, and a
   // change seen while the switch was off must not be replayed as fresh
@@ -2479,8 +2487,20 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // registered twice. A content surface only; the value surfaces' keys are
     // not the resource's managed fields.
     if (!params.translateAs) {
+      // Only the keys THIS save wrote: overlaying every key would also record
+      // an admin edit to a field the save did not touch (body edited in the
+      // admin, then an app save of the title only) as "seen", and the sweep
+      // could never prove that move again.
       const ownContent = primaryByResource.get(resourceId);
-      if (ownContent) await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, ownContent);
+      if (ownContent) {
+        const savedKeys = new Set(
+          params.changed.filter((entry) => (entry.resourceId ?? resourceId) === resourceId).map((entry) => entry.key),
+        );
+        const written = Object.fromEntries(Object.entries(ownContent).filter(([key]) => savedKeys.has(key)));
+        if (Object.keys(written).length > 0) {
+          await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, written);
+        }
+      }
     }
 
     if (unreadableResources > 0 || declinedByReadBack > 0) {

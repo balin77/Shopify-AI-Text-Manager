@@ -101,7 +101,7 @@ vi.mock("~/services/sync-utils", async (orig) => ({
 import { BackgroundSyncService } from "~/services/background-sync.service";
 import { clearDigestHoldPolicyCache } from "../../app/services/translations/stale-translation-sync.server";
 import { holdProvenMoveDigests } from "../../app/services/translations/stale-translations.shared";
-import { scanTranslationDrift } from "../../app/services/translations/translation-drift-scan.server";
+import { scanTranslationDrift, clearDriftHandoverMemory } from "../../app/services/translations/translation-drift-scan.server";
 
 const SHOP = "test.myshopify.com";
 const PAGE = "gid://shopify/Page/1";
@@ -155,6 +155,7 @@ function fetchedDe(outdated: boolean) {
 }
 
 beforeEach(() => {
+  clearDriftHandoverMemory();
   store.baselines = [];
   store.retries = [];
   clearDigestHoldPolicyCache();
@@ -288,28 +289,40 @@ describe("handover bookkeeping of the sweep", () => {
     expect(store.rows[0].digest).toBe(OLD);
   });
 
-  it("a move that was already handed over is not handed over again (the baseline is the stamp)", async () => {
+  it("a resource handed over before with unchanged entries is NOT filtered: it is handed over again when slots are left", async () => {
     seed(OLD);
     fetchedDe(true);
     await backgroundSyncRuns();
-    const reconcile = vi.fn(async () => {
-      // what the real reconciliation does after it decided
-      store.baselines = [{ resourceId: PAGE, digests: { title: NEW } }];
-      return { removed: 0, retranslating: 1 };
-    });
-    expect((await sweep(reconcile)).handed).toBe(1);
-    expect((await sweep(reconcile)).handed).toBe(0);
-    expect(reconcile).toHaveBeenCalledTimes(1);
-  });
-
-  it("an OPEN retry row keeps the resource in the sweep", async () => {
-    seed(OLD);
-    fetchedDe(true);
-    await backgroundSyncRuns();
-    store.baselines = [{ resourceId: PAGE, digests: { title: NEW } }];
-    store.retries = [{ resourceId: PAGE, status: "pending" }];
     const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
     expect((await sweep(reconcile)).handed).toBe(1);
+    expect((await sweep(reconcile)).handed).toBe(1);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+
+  it("repeated resources go AFTER new ones, so they cannot starve the type", async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => `gid://shopify/Page/${100 + i}`);
+    store.rows = ids.map((id) => ({ shop: SHOP, resourceId: id, resourceType: "Page", key: "title", locale: "de", marketId: "", value: "a", digest: OLD }));
+    const gw = nodesGateway(ids.map((id) => pageNode(id, { title: NEW, body: NEW })));
+    const reconcile = vi.fn(async () => ({ removed: 0, retranslating: 1 }));
+    const handedIds = () => reconcile.mock.calls.map((c: any) => c[0].resourceId);
+
+    await sweep(reconcile, gw);
+    const first = handedIds();
+    expect(first).toEqual(ids.slice(0, 7));
+
+    reconcile.mockClear();
+    await sweep(reconcile, gw);
+    // the two never handed over come first; the repeated ones fill what is left
+    expect(handedIds().slice(0, 2)).toEqual(ids.slice(7));
+    expect(handedIds()).toHaveLength(7);
+
+    const second = handedIds();
+    reconcile.mockClear();
+    await sweep(reconcile, gw);
+    // the repeats rotate: the ones handed over longest ago come first, so the
+    // two that were left out of the second night are back in the third
+    expect(handedIds().slice(0, 2)).toEqual(first.filter((id) => !second.includes(id)));
+    expect(new Set([...first, ...second, ...handedIds()]).size).toBe(9);
   });
 
   it("a managed stand-down advances nothing", async () => {
