@@ -6,6 +6,7 @@
     assign has_gallery = true
   endif
   assign fallback_image = current_variant.featured_image | default: product.featured_image
+  assign cp_main_alt    = current_variant.featured_media.alt | default: current_variant.featured_image.alt | default: current_variant.title
 -%}
 
 {{ 'variant-gallery.css' | asset_url | stylesheet_tag }}
@@ -45,7 +46,7 @@
               "thumb":    {{ vfi | image_url: width: 160  | json | replace: '<', '\u003c' }},
               "w":        {{ vfi.width  | json | replace: '<', '\u003c' }},
               "h":        {{ vfi.height | json | replace: '<', '\u003c' }},
-              "alt":      {{ variant.title | json | replace: "<", "\u003c" | replace: ">", "\u003e" }}
+              "alt":      {{ variant.featured_media.alt | default: vfi.alt | default: variant.title | json | replace: "<", "\u003c" | replace: ">", "\u003e" }}
             }
             {%- assign cp_has_any = true -%}
           {%- endif -%}
@@ -56,6 +57,9 @@
                 {%- if cp_has_any %},{% endif -%}
                 {%- assign cp_w = img.preview_image.width  | default: img.width -%}
                 {%- assign cp_h = img.preview_image.height | default: img.height -%}
+                {%- assign cp_img_alt = variant.title -%}
+                {%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}
+                {%- if cp_img_pm.alt != blank -%}{%- assign cp_img_alt = cp_img_pm.alt -%}{%- endif -%}
                 {
                   "src_400":  {{ img | image_url: width: 400  | json | replace: '<', '\u003c' }},
                   "src_800":  {{ cp_src | json | replace: '<', '\u003c' }},
@@ -63,7 +67,7 @@
                   "thumb":    {{ img | image_url: width: 160  | json | replace: '<', '\u003c' }},
                   "w":        {{ cp_w | json | replace: '<', '\u003c' }},
                   "h":        {{ cp_h | json | replace: '<', '\u003c' }},
-                  "alt":      {{ variant.title | json | replace: "<", "\u003c" | replace: ">", "\u003e" }}
+                  "alt":      {{ cp_img_alt | json | replace: "<", "\u003c" | replace: ">", "\u003e" }}
                 }
                 {%- assign cp_has_any = true -%}
               {%- endif -%}
@@ -109,7 +113,7 @@
             loading: 'eager',
             sizes: '(min-width: 1024px) 50vw, 100vw',
             widths: '400, 800, 1200',
-            alt: current_variant.title
+            alt: cp_main_alt
         }}
       </div>
 
@@ -126,7 +130,7 @@
             data-h="{{ vfi.height }}"
             aria-label="{{ 'blocks.variant_gallery.thumbnail_label' | t: index: 1 }}"
           >
-            {{ vfi | image_url: width: 160 | image_tag: loading: 'lazy', width: 160, height: 160, alt: current_variant.title }}
+            {{ vfi | image_url: width: 160 | image_tag: loading: 'lazy', width: 160, height: 160, alt: cp_main_alt }}
           </button>
         {%- endif -%}
         {%- if has_gallery -%}
@@ -135,6 +139,9 @@
             {%- if cp_src != blank -%}
               {%- assign cp_w = img.preview_image.width  | default: img.width -%}
               {%- assign cp_h = img.preview_image.height | default: img.height -%}
+              {%- assign cp_img_alt = current_variant.title -%}
+              {%- assign cp_img_pm = product.media | where: 'id', img.id | first -%}
+              {%- if cp_img_pm.alt != blank -%}{%- assign cp_img_alt = cp_img_pm.alt -%}{%- endif -%}
               <button
                 class="cp-gallery__thumb{% if forloop.first and current_variant.featured_image == blank %} is-active{% endif %}"
                 type="button"
@@ -145,7 +152,7 @@
                 data-h="{{ cp_h }}"
                 aria-label="{{ 'blocks.variant_gallery.thumbnail_label' | t: index: forloop.index }}"
               >
-                {{ img | image_url: width: 160 | image_tag: loading: 'lazy', width: 160, height: 160, alt: current_variant.title }}
+                {{ img | image_url: width: 160 | image_tag: loading: 'lazy', width: 160, height: 160, alt: cp_img_alt }}
               </button>
             {%- endif -%}
           {%- endfor -%}

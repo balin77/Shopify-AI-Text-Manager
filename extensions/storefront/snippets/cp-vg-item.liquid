@@ -13,9 +13,18 @@
              model) -- or nil for the URL and metafield-model modes
     kind     forces the type of `m`; only 'image' is ever passed, for
              variant.featured_image (an image object has no media_type)
-    alt      raw alt text (item.alt, media.alt) or nil
+    alt      raw alt text (item.alt, media.alt, variant.featured_media.alt) or nil
+    pm       product.media (a reference, not a copy) for the galleries built from
+             custom.variant_gallery, or nil. The metafield's file object carries
+             the alt text of the PRIMARY language on every storefront language,
+             while product.media delivers it localized, so an entry whose id
+             equals a product.media id takes THAT alt. ID equality is NOT
+             measured on a shop (see CLAUDE.md, variant gallery alt text): no hit
+             (other id type, a library file that is no product medium, an empty
+             alt there) leaves the alt exactly as it was before
     fb       fallback alt text (variant.title or product.title); the object's
-             alt is `alt | default: fb`
+             alt is the product.media alt, else `alt`, else the alt of `m`
+             itself (a variant's main image: its own alt before the title), else fb
     url      an external video URL: URL mode (parsed by cp-external-video, the
              ONE Liquid URL parser)
     model    a model URL from custom.variant_3d_models: metafield-model mode
@@ -54,7 +63,12 @@
   so this snippet knows no state.
 {%- endcomment -%}
 {%- capture cp_i_out -%}
-  {%- assign cp_i_alt = alt | default: fb | json -%}
+  {%- assign cp_i_alt = alt | default: m.alt | default: fb -%}
+  {%- if pm != blank and m.id != blank -%}
+    {%- assign cp_i_pm = pm | where: 'id', m.id | first -%}
+    {%- if cp_i_pm.alt != blank -%}{%- assign cp_i_alt = cp_i_pm.alt -%}{%- endif -%}
+  {%- endif -%}
+  {%- assign cp_i_alt = cp_i_alt | json -%}
   {%- assign cp_i_kind = kind | default: m.media_type -%}
   {%- if url != blank -%}
     {%- capture cp_i_pair -%}{%- render 'cp-external-video', url: url -%}{%- endcapture -%}

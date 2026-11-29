@@ -66,6 +66,37 @@
   cp_fb_items stays nil for a product whose
   variants all have metafields.
 {%- endcomment -%}
+{%- comment -%}
+  ALT-TEXT DIAGNOSIS (setting "Alt text diagnosis", default OFF; with it off NOTHING
+  below is printed and the page is byte-identical to before). A passive JSON
+  island that no script reads: open the product page in the language to check,
+  "view source" and search for cp-vg-alt-debug. For the selected variant it names
+  per gallery image the id and alt of the metafield's file object (`item.*`) next
+  to the id and alt of the product.media entry with the SAME id (`pm_*`; empty
+  `pm_id` = no hit: other id type or a library file that is no product medium),
+  the ids of all product.media, the alt/id of variant.featured_media and
+  variant.featured_image, the language Liquid renders in, and the alt this embed
+  hands the main image. Only public storefront data is printed (alt texts, media
+  ids), every value with the `<` and `>` escapes of the other islands.
+  Where the main image comes from: if the DOM main image is rendered by this embed
+  its alt equals main_alt_embed; if it differs, or the element has no cp- class,
+  the THEME draws it. Bounded: the selected variant only, at most 40 gallery files.
+{%- endcomment -%}
+{%- if block.settings.debug_alt -%}
+  {%- assign cp_dv = product.selected_or_first_available_variant -%}
+  {%- assign cp_dvg = cp_dv.metafields.custom.variant_gallery -%}
+<script type="application/json" id="cp-vg-alt-debug-{{ block.id }}">
+  {"locale":{{ request.locale.iso_code | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"variant":{{ cp_dv.id | default: '' | json | replace: '<', '\u003c' }},"product_media_ids":{{ product.media | map: 'id' | join: ',' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"featured_media":{"id":{{ cp_dv.featured_media.id | default: '' | json | replace: '<', '\u003c' }},"alt":{{ cp_dv.featured_media.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"featured_image":{"id":{{ cp_dv.featured_image.id | default: '' | json | replace: '<', '\u003c' }},"alt":{{ cp_dv.featured_image.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"main_alt_embed":{{ cp_dv.featured_media.alt | default: cp_dv.featured_image.alt | default: cp_dv.title | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"gallery":[
+  {%- if cp_dvg != blank and cp_dvg.value != blank -%}
+    {%- for item in cp_dvg.value limit: 40 -%}
+      {%- assign cp_dpm = product.media | where: 'id', item.id | first -%}
+      {%- unless forloop.first %},{% endunless -%}
+      {"item_id":{{ item.id | json | replace: '<', '\u003c' }},"item_alt":{{ item.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"pm_id":{{ cp_dpm.id | default: '' | json | replace: '<', '\u003c' }},"pm_alt":{{ cp_dpm.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}}
+    {%- endfor -%}
+  {%- endif -%}
+  ]}
+</script>
+{%- endif -%}
 {%- assign cp_fb_items = nil -%}
 {%- assign cp_fb_built = false -%}
 <script type="application/json" id="cp-embed-data-{{ block.id }}">
@@ -114,7 +145,7 @@
             {%- assign vfi = variant.featured_image -%}
             {%- assign vfi_id_str = vfi.id | append: '' -%}
             {%- assign cp_seen_file_ids = cp_seen_file_ids | append: vfi_id_str | append: ',' -%}
-            {%- capture cp_o -%}{%- render 'cp-vg-item', m: vfi, kind: 'image', fb: variant.title -%}{%- endcapture -%}
+            {%- capture cp_o -%}{%- render 'cp-vg-item', m: vfi, kind: 'image', alt: variant.featured_media.alt, fb: variant.title -%}{%- endcapture -%}
             {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
           {%- endif -%}
           {%- for entry in cp_order_mf.value -%}
@@ -172,7 +203,7 @@
                 {%- endfor -%}
               {%- endif -%}
             {%- endif -%}
-            {%- capture cp_o -%}{%- render 'cp-vg-item', m: cp_rm, url: cp_ru, model: cp_rmod, preview: cp_rpv, alt: cp_rm.alt, fb: variant.title -%}{%- endcapture -%}
+            {%- capture cp_o -%}{%- render 'cp-vg-item', m: cp_rm, url: cp_ru, model: cp_rmod, preview: cp_rpv, alt: cp_rm.alt, pm: product.media, fb: variant.title -%}{%- endcapture -%}
             {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
           {%- endfor -%}
           {%- comment -%}
@@ -188,7 +219,7 @@
               {%- if cp_seen_file_ids contains tail_needle -%}{%- continue -%}{%- endif -%}
               {%- assign cp_seen_file_ids = cp_seen_file_ids | append: item_id_str | append: ',' -%}
               {%- if item.media_type == 'image' or item.media_type == 'video' -%}
-                {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, fb: variant.title -%}{%- endcapture -%}
+                {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, pm: product.media, fb: variant.title -%}{%- endcapture -%}
                 {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
               {%- endif -%}
             {%- endfor -%}
@@ -241,7 +272,7 @@
         {%- endcomment -%}
         {%- elsif cp_has_vg or cp_has_models -%}
           {%- if variant.featured_image != blank -%}
-            {%- capture cp_o -%}{%- render 'cp-vg-item', m: variant.featured_image, kind: 'image', fb: variant.title -%}{%- endcapture -%}
+            {%- capture cp_o -%}{%- render 'cp-vg-item', m: variant.featured_image, kind: 'image', alt: variant.featured_media.alt, fb: variant.title -%}{%- endcapture -%}
             {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
           {%- endif -%}
           {%- comment -%}
@@ -260,13 +291,13 @@
           {%- endcomment -%}
           {%- for item in vg.value -%}
             {%- if item.media_type == 'image' -%}
-              {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, fb: variant.title -%}{%- endcapture -%}
+              {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, pm: product.media, fb: variant.title -%}{%- endcapture -%}
               {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
             {%- endif -%}
           {%- endfor -%}
           {%- for item in vg.value -%}
             {%- if item.media_type == 'video' -%}
-              {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, fb: variant.title -%}{%- endcapture -%}
+              {%- capture cp_o -%}{%- render 'cp-vg-item', m: item, alt: item.alt, pm: product.media, fb: variant.title -%}{%- endcapture -%}
               {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
             {%- endif -%}
           {%- endfor -%}
@@ -310,7 +341,7 @@
         {%- unless cp_has_any -%}
           {%- assign cp_vfi_id = '' -%}
           {%- if variant.featured_image != blank -%}
-            {%- capture cp_o -%}{%- render 'cp-vg-item', m: variant.featured_image, kind: 'image', fb: variant.title -%}{%- endcapture -%}
+            {%- capture cp_o -%}{%- render 'cp-vg-item', m: variant.featured_image, kind: 'image', alt: variant.featured_media.alt, fb: variant.title -%}{%- endcapture -%}
             {%- if cp_o contains '"type"' -%}{%- if cp_has_any %},{% endif -%}{{ cp_o | split: '-->' | last | split: '<!--' | first | strip }}{%- assign cp_has_any = true -%}{%- endif -%}
             {%- assign cp_vfi_id = variant.featured_image.id -%}
           {%- endif -%}
@@ -474,6 +505,13 @@
       "id": "extra_hide_selector",
       "label": "Extra elements to hide (optional)",
       "info": "Comma-separated CSS selectors for separate native thumbnail / zoom elements some themes render outside the gallery. Leave empty unless leftover native thumbnails appear."
+    },
+    {
+      "type": "checkbox",
+      "id": "debug_alt",
+      "label": "Alt text diagnosis (support only)",
+      "default": false,
+      "info": "Prints a hidden data block (id cp-vg-alt-debug-...) into the page source with the alt texts and media ids the gallery works from. Visitors see nothing. Leave off unless support asks for it."
     },
     {
       "type": "paragraph",

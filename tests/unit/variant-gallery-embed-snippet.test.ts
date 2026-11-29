@@ -326,7 +326,7 @@ const READ_BY_CONTROLLER = [
 /** Properties of a video source entry. */
 const READ_BY_CONTROLLER_SOURCE = ['src', 'mime'];
 
-const SNIPPET_PARAMS = ['m', 'kind', 'alt', 'fb', 'url', 'model', 'preview'];
+const SNIPPET_PARAMS = ['m', 'kind', 'alt', 'pm', 'fb', 'url', 'model', 'preview'];
 
 // The cut of Shopify's snippet annotation, printed inline (no extra assign: every assign counts
 // against Shopify's memory limit). The emptiness test is `contains '"type"'`: an emitted object
@@ -353,7 +353,7 @@ describe('cp-vg-item: static contract', () => {
   });
 
   it('every alt goes through the single `| json` assign, never raw', () => {
-    expect(snippet).toContain('{%- assign cp_i_alt = alt | default: fb | json -%}');
+    expect(snippet).toContain('{%- assign cp_i_alt = cp_i_alt | json -%}');
     const altUses = snippet.match(/"alt":\{\{[^}]*\}\}/g) ?? [];
     expect(altUses.length).toBeGreaterThanOrEqual(4);
     for (const u of altUses) expect(u).toBe('"alt":{{ cp_i_alt }}');

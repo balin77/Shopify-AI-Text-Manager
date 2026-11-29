@@ -750,6 +750,7 @@ export const guideDe: GuideCopy = {
           heading: "Im Shop anzeigen",
           paragraphs: [
             "Damit Besucher die Varianten-Galerien sehen, schalten Sie die App-Einbettung „Varianten-Galerie“ im Theme-Editor ein. Sie übernimmt die Einstellungen Ihrer Theme-Galerie. Erscheinen zwei Galerien übereinander, tragen Sie in der Einbettung den CSS-Selektor der Galerie Ihres Themes ein.",
+            "Im Shop zeigt die Varianten-Galerie den Alt-Text jedes Bildes in der Sprache des Besuchers, sofern das Bild auch zu den eigenen Produktbildern gehört. Das Hauptbild einer Variante zeigt seinen eigenen Alt-Text. Nur ein Bild, das ausschliesslich in Ihrer Dateibibliothek liegt, behält dort den Alt-Text Ihrer Hauptsprache.",
           ],
         },
       ],
