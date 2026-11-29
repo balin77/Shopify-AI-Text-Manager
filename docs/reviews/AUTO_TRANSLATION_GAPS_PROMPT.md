@@ -62,6 +62,36 @@ Prüfe ausserdem an Shopifys öffentlichem Schema (`https://shopify.dev/admin-gr
 
 Jedes Paket ist ein eigener Commit, oder mehrere, mit eigener Review-Schleife.
 
+### Paket 0 – Variantengalerie zeigt deutsche Alt-Texte im Storefront (Bericht §4b)
+
+Kundensichtbar und unabhängig von allem anderen, daher zuerst.
+
+**Befund:** Das Embed `extensions/storefront/blocks/variant-gallery-embed.liquid` gibt drei Arten von Alt-Text aus:
+- Galeriebilder aus `custom.variant_gallery`: `item.alt` aus dem Metafeld-Dateiobjekt. Auf `/fr/` erscheint der deutsche Text, obwohl die französische Übersetzung registriert und nicht veraltet ist.
+- Hauptbild der Variante (`variant.featured_image`): bekommt nie seinen Alt-Text, sondern nur den Variantentitel (`fb: variant.title`, ohne `alt:`).
+- Der ältere Block `blocks/variant-gallery.liquid`: nimmt für alle Bilder nur Varianten- oder Produkttitel.
+
+**Umsetzung:**
+1. **Messung bauen.** Für mich zum Ausführen; du wartest nicht darauf. Kein Theme-Code des Händlers wird angefasst (CLAUDE.md: "The app never edits the merchant's theme CODE").
+   - Am besten als Diagnose im App-Embed selbst, hinter einem Debug-Schalter, oder als Anleitung für ein unveröffentlichtes Test-Theme.
+   - Sie zeigt auf einer Fremdsprachen-Seite für jedes Galeriebild nebeneinander: `item.id`, `item.alt`, und `alt` und `id` des passenden Eintrags in `product.media`.
+   - So klären sich zwei Fragen: Lokalisiert Liquid den Alt-Text von `file_reference`-Metafeldern? Stimmen die IDs überein?
+2. **Embed ändern.**
+   - Für jedes Bild-Item den Eintrag in `product.media` mit gleicher ID suchen (`product.media | where: 'id', item.id | first`) und dessen `alt` nehmen. Nur ohne Treffer `item.alt`.
+   - Das Hauptbild bekommt `alt: variant.featured_image.alt` mit dem Variantentitel als Rückfall.
+   - Den älteren Block `variant-gallery.liquid` gleich behandeln, sofern er noch ausgeliefert wird.
+   - Ist die ID-Gleichheit nicht gemessen, so bauen, dass ein Fehlschlag auf das heutige Verhalten zurückfällt, nie auf einen leeren Alt-Text.
+3. **Bibliotheksdateien** (nicht in `product.media`). Liquid hat dafür keine lokalisierte Quelle; siehe die drei Möglichkeiten im Bericht §4b.
+   - Baue die Messung für Möglichkeit 1: Löst der Storefront die Übersetzung eines JSON-Metafelds auf?
+   - Setze die gewählte Möglichkeit um, falls sie ohne zweiten Spiegel auskommt. Sonst begründet in KNOWN_ISSUES.
+   - Eine neue App-eigene Metafeld-Konvention ist eine wichtige Entscheidung: frag mich vorher.
+4. **Pflichten:**
+   - Liquid-Budget einhalten: `npm run minify:blocks`, Grenze 100 KiB.
+   - `tests/unit/liquid-minify-render-parity.test.ts` muss grün bleiben.
+   - Einen liquidjs-Rendertest ergänzen, der zeigt: das Galeriebild nimmt den `product.media`-Alt, das Hauptbild seinen eigenen Alt, und ohne Treffer gilt der Rückfall.
+   - Kommentare in den Blocks und Snippets aktuell halten.
+   - Deployen musst du nicht. Das Deploy (`npm run deploy`) mache ich.
+
 ### Paket 1 – Stiller Verlust bei Alt-Läufen (H2, H3)
 
 **H2.** Alt-Übersetzungsläufe werden nie wiederholt (`retryableTarget` in `stale-translation-sync.server.ts`, Ausschluss über `translateAs`/`mirror`). Startet ein Lauf gar nicht (`startFailed`) oder wirft er, bleibt die alte Übersetzung live.

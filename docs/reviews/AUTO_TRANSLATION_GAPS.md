@@ -255,7 +255,54 @@ Zweistufig. Vorher H2 beheben, sonst gehen Fehler der neuen Läufe genauso still
 
 ---
 
+## 4b. Frage 4: Französische Seite zeigt den deutschen Alt-Text der Masszeichnung
+
+**Beobachtung (2026-11-29):** Auf `/fr/products/stifthalter-tacta?variant=48928033079628` hat die Masszeichnung (`gid://shopify/MediaImage/73182620549452`) den deutschen Alt-Text „Masszeichnung Stifthalter Tacta“. Die französische Übersetzung ist bei Shopify registriert und nicht veraltet. Das Variantenbild daneben erscheint auf Französisch.
+
+### Wie die Galerie den Alt-Text ausgibt
+
+Das Embed `extensions/storefront/blocks/variant-gallery-embed.liquid` baut eine JSON-Insel. Das JavaScript `assets/variant-gallery-embed.js` setzt daraus `alt="…"` (`:507`, `:583`).
+
+Jeder Eintrag läuft durch `snippets/cp-vg-item.liquid`, wo `alt | default: fb` gilt (`:57` ✔). Es gibt drei Fälle:
+
+| Bild | Was als `alt` übergeben wird | Beleg |
+|---|---|---|
+| Galeriebilder aus `custom.variant_gallery` (`list.file_reference`) | `item.alt`, also der Alt-Text des Datei-Objekts aus dem Metafeld | Embed `:135-145`, `:191`, `:263`, `:269` ✔ |
+| Hauptbild der Variante (`variant.featured_image`) | **gar kein Alt-Text**, nur `fb: variant.title`. Das Bild bekommt also immer den **Variantentitel** als Alt, nie seinen eigenen Alt-Text | Embed `:117`, `:244`, `:313` ✔ |
+| Rückfall ohne Galerie-Metafeld (`product.media`) | `media.alt` | Embed `:322` ✔ |
+
+Der ältere Block `blocks/variant-gallery.liquid` nimmt für alle Bilder `variant.title` bzw. `product.title` (`:48`, `:66`, `:112`, `:129`, `:148`, `:166` ✔). Er zeigt nie einen Alt-Text.
+
+### Antworten
+
+- **Warum das Variantenbild französisch ist:** Sehr wahrscheinlich ist das gar nicht sein übersetzter Alt-Text, sondern der übersetzte **Variantentitel**. Den liefert Liquid lokalisiert. Das ist ein eigener Fehler: Das Hauptbild zeigt nie seinen Alt-Text, auf keiner Sprache.
+  - **Prüfen:** Auf der Seite im DOM das `alt` des Hauptbilds mit dem Variantentitel vergleichen.
+- **Liefert Liquid bei `file_reference`-Metafeldern den übersetzten Alt-Text?** Aus dem Code nicht entscheidbar. Die Beobachtung spricht dagegen: Die Übersetzung ist registriert und nicht veraltet, die Seite zeigt trotzdem Deutsch. Das Embed nimmt den Wert ungefiltert aus `item.alt`. Vermutlich löst Shopify ein Datei-Objekt aus einem Metafeld ohne Sprachkontext auf.
+  - Das ist eine Beobachtung, keine Messung. **Prüfen** in einem unveröffentlichten Test-Theme auf `/fr/`:
+    - `{{ (product.media | where: 'id', 73182620549452 | first).alt }}`
+    - gegen `{% for f in variant.metafields.custom.variant_gallery.value %}{{ f.id }}={{ f.alt }} {% endfor %}`
+    - Ist das erste französisch und das zweite deutsch, ist es bestätigt.
+  - **Prüfen:** Ist die Masszeichnung ein Produktmedium, steht also in `product.media`? Davon hängt ab, welche Lösung greift.
+- **Lösung für Produktmedien** (der gemeldete Fall, falls die Masszeichnung Produktmedium ist):
+  - Für jedes Galeriebild das gleiche Medium in `product.media` suchen (gleiche numerische ID) und dessen `alt` nehmen. Dort ist er lokalisiert, wie der Rückfall-Pfad `:322` zeigt.
+  - Erst wenn das Medium dort nicht steht, `item.alt` nehmen.
+  - Liquid: `{%- assign cp_pm = product.media | where: 'id', item.id | first -%}` und `alt: cp_pm.alt | default: item.alt`.
+  - Beim Hauptbild `alt: variant.featured_image.alt` übergeben, mit dem Variantentitel als Rückfall.
+  - Kosten: ein `where` über `product.media` pro Galeriebild; wenige hundert Bytes Liquid. Budget prüfen (`npm run minify:blocks`, Grenze 100 KiB).
+  - **Unklar:** ob `media.id` und `item.id` für dasselbe MediaImage in Liquid gleich sind. CLAUDE.md warnt nur, dass `product.images`- und `product.media`-IDs abweichen. Mit dem Test oben gleich mitprüfen.
+- **Lösung für Bibliotheksdateien** (nicht in `product.media`): Liquid hat dafür keine lokalisierte Quelle. Drei Möglichkeiten, alle **unklar**, bis gemessen:
+  1. Die App schreibt die übersetzten Alt-Texte als Übersetzung eines eigenen JSON-Metafelds, etwa `custom.cp_gallery_alts`. Liquid liefert übersetzte Metafeldwerte, falls Shopify JSON-Metafeld-Übersetzungen im Storefront auflöst – messen.
+  2. Eine JSON-Insel mit allen Sprachen (`{ mediaId: { locale: alt } }`) in einem App-Metafeld, aus dem das Snippet über `request.locale.iso_code` wählt. Das bedeutet einen weiteren Spiegel, den jeder Alt-Schreibweg nachführen muss. Wartungsrisiko.
+  3. Das Asset holt die Alt-Texte über die Storefront-API mit `@inContext(language:)`. Ob `MediaImage.alt` dort für Dateireferenzen lokalisiert ist, muss gemessen werden.
+  
+  Empfehlung: zuerst Möglichkeit 1 messen; sie braucht keinen zweiten Spiegel.
+- **Folge für den Kunden:** Selbst die korrekt registrierten Übersetzungen der 2600 Bilder erscheinen in der Variantengalerie nicht, solange das Embed `item.alt` nimmt. Das ist für ihn sichtbarer als jede Lücke in der automatischen Übersetzung.
+
+---
+
 ## 5. Empfehlung: Reihenfolge
+
+0. **Galerie-Alt-Texte im Storefront (§4b).** Kundensichtbar, klein und unabhängig von allem anderen. Erst die Messung im Test-Theme, dann die `product.media`-Suche und der Alt-Text des Hauptbilds.
 
 1. **H2 und H3.** Sie treffen jeden Alt-Text, auch die in der App geänderten, und jede neue Erkennung würde auf denselben stillen Verlust laufen.
 2. **F-A prüfen und beheben.** Der Hintergrund-Sync entwertet womöglich den bestehenden Sweep für Seiten, Artikel und Richtlinien. Erst den Test schreiben, dann beheben: entweder den Abgleich vor dem Überschreiben der Digests laufen lassen, oder im Hintergrund-Sync die Digests nicht anfassen.
