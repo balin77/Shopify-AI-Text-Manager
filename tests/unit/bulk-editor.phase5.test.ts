@@ -335,24 +335,26 @@ describe("estimateCalls — Phase-5 rows", () => {
     value,
   });
 
-  it("counts a blog row as 1 call, plus 1 when an SEO half is CLEARED (metafieldsDelete)", () => {
-    expect(estimateCalls([entry("blog", BLOG_ID, "field.title", "T")], byType.blog)).toBe(1);
+  it("counts a blog row as 1 call + 1 invalidation, plus 1 when an SEO half is CLEARED (metafieldsDelete)", () => {
+    expect(estimateCalls([entry("blog", BLOG_ID, "field.title", "T")], byType.blog)).toBe(2);
     expect(
       estimateCalls(
         [entry("blog", BLOG_ID, "field.title", "T"), entry("blog", BLOG_ID, "field.seoTitle", "S")],
         byType.blog,
       ),
-    ).toBe(1);
+    ).toBe(2);
     expect(
       estimateCalls(
         [entry("blog", BLOG_ID, "field.title", "T"), entry("blog", BLOG_ID, "field.seoTitle", "")],
         byType.blog,
       ),
-    ).toBe(2);
+    ).toBe(3);
   });
 
   it("counts policy and metaobject rows as one call each", () => {
-    expect(estimateCalls([entry("policy", POLICY_ID, "field.body", "<p>x</p>")], byType.policy)).toBe(1);
+    // One write + one invalidation of the stale foreign translations (all
+    // keys x every foreign locale in one call).
+    expect(estimateCalls([entry("policy", POLICY_ID, "field.body", "<p>x</p>")], byType.policy)).toBe(2);
     expect(
       estimateCalls(
         [
@@ -361,7 +363,7 @@ describe("estimateCalls — Phase-5 rows", () => {
         ],
         byType.metaobject,
       ),
-    ).toBe(1);
+    ).toBe(2);
   });
 });
 

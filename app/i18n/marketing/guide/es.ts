@@ -405,7 +405,7 @@ export const guideEs: GuideCopy = {
         },
         {
           heading: "Tus dos opciones",
-          paragraphs: ["En Ajustes → Instrucciones de IA → Traducciones:"],
+          paragraphs: ["La eliminación abarca todos los idiomas de su tienda (también los aún no publicados) y funciona igual en el editor masivo, incluso para traducciones creadas directamente en Shopify o con otra app. En un texto alternativo que aplique con «Aceptar y traducir», los idiomas que no se volvieron a traducir y las anulaciones por mercado se limpian según el mismo ajuste.", "En Ajustes → Instrucciones de IA → Traducciones:"],
           list: [
             "Borrar traducciones al cambiar (por defecto: activado) — se elimina la traducción desactualizada. La tienda muestra entonces el texto original en ese idioma hasta que vuelvas a traducir.",
             "Retraducir automáticamente (plan Max) — la IA traduce el texto nuevo a todos los idiomas publicados, incluso a los que nunca tuvieron ese campo. Esta opción sustituye al borrado.",

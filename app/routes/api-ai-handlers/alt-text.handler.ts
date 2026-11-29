@@ -545,6 +545,14 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
   const gidErr2 = invalidProductGidResponse(productId);
   if (gidErr2) return gidErr2;
   const productTitle = getFormString(formData, "productTitle");
+  // Sent ONLY by "accept and translate" (see alt-accept-cleanup.server.ts): the
+  // primary alt was just rewritten, so what this request does not write is
+  // cleaned up - after the server READ the new alt back from Shopify.
+  const primaryAltChanged = getFormString(formData, "primaryAltChanged") === "1";
+  const primaryAltText = getFormString(formData, "primaryAltText") || sourceAltText;
+  const keepLocalesFromCaller = safeJsonParse<unknown[]>(getFormString(formData, "keepLocales") || "[]", []).filter(
+    (l): l is string => typeof l === "string" && isValidLocale(l),
+  );
 
   if (!sourceAltText) {
     return json({ success: false, errorCode: ALT_NO_SOURCE_TEXT, error: "No source alt-text available" }, { status: 400 });
@@ -577,13 +585,15 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
   // The medium is resolved by its id BEFORE any AI work is spent: a client
   // position is not a DB position, and an image that cannot be found is
   // refused, never replaced by another one.
-  let resolvedDbImage: { mediaId: string | null } | undefined;
+  let resolvedDbImage: { id?: string; mediaId: string | null } | undefined;
+  let resolvedProductTitle = productTitle;
   if (productId && contentType === 'products') {
     const preloaded = await db.product.findUnique({
       where: { shop_id: { shop: session.shop, id: productId } },
       include: { images: { orderBy: { position: 'asc' } } },
     });
     resolvedDbImage = pickProductImage(preloaded?.images, { mediaId: requestedMediaId, imageIndex });
+    resolvedProductTitle = preloaded?.title || productTitle;
     if (requestedMediaId && !resolvedDbImage) {
       return json(
         { success: false, errorCode: ALT_IMAGE_NOT_FOUND, error: "Image not found on this product" },
@@ -686,6 +696,7 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
     // Save translations to Shopify first, then DB only on success
     const failedLocales: string[] = [];
     const savedLocales: string[] = [];
+    let retranslationTaskIds: string[] = [];
 
     // Articles/Collections: featured-image alt-text lives on a separate translatable
     // resource (ArticleImage / CollectionImage) and is persisted to `contentTranslation`
@@ -715,6 +726,17 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
           failedLocales.push(locale);
         }
       }
+      if (primaryAltChanged) {
+        const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+        await cleanupAfterAcceptTranslate({
+          gateway,
+          db,
+          shop: session.shop,
+          target: { kind: "featured", resourceId: itemId, resourceType, contentService: shopifyContentService },
+          primaryAltText,
+          keepLocales: [...savedLocales, ...keepLocalesFromCaller],
+        });
+      }
     } else if (productId && contentType === 'products') {
       const { ShopifyApiGateway } = await import("~/services/shopify-api-gateway.service");
       const gateway = new ShopifyApiGateway(admin, session.shop);
@@ -738,6 +760,24 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
           if (saved) savedLocales.push(locale);
           else failedLocales.push(locale);
         }
+        if (primaryAltChanged && dbImage.id) {
+          const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+          const cleaned = await cleanupAfterAcceptTranslate({
+            gateway,
+            db,
+            shop: session.shop,
+            target: {
+              kind: "product",
+              productId,
+              productTitle: resolvedProductTitle,
+              imageId: dbImage.id,
+              mediaId: dbImage.mediaId,
+            },
+            primaryAltText,
+            keepLocales: [...savedLocales, ...keepLocalesFromCaller],
+          });
+          retranslationTaskIds = cleaned.taskIds;
+        }
       }
     }
 
@@ -758,6 +798,7 @@ export async function handleTranslateAltTextToAllLocales(ctx: AIActionContext): 
       targetLocales,
       savedLocales,
       failedLocales,
+      ...(retranslationTaskIds.length > 0 ? { retranslationTaskIds } : {}),
     });
   } catch (error: unknown) {
     // Update task to failed

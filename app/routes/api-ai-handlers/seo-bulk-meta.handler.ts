@@ -176,10 +176,12 @@ async function runSeoBulkMeta(taskId: string, args: RunArgs): Promise<void> {
     // Phase 4b: published foreign locales — target set for the primary-save
     // stale-translation invalidation inside applyBulkDiff (cached read).
     const { getCachedShopLocales } = await import("~/utils/shop-locales-cache.server");
-    const shopLocalesForSave = await getCachedShopLocales(admin, shop).catch(() => []);
-    const foreignLocales = shopLocalesForSave
-      .filter((l) => l.published && !l.primary)
-      .map((l) => l.locale);
+    // `[]` is a FAILED lookup, not "no languages" (see foreign-locales.server.ts);
+    // a 401 is rethrown by the cache on purpose and fails the task.
+    const shopLocalesForSave = await getCachedShopLocales(admin, shop);
+    const { foreignLocalesForBulkSave } = await import("~/services/bulk-editor/foreign-locales.server");
+    // Every non-primary locale, UNPUBLISHED ones included (translationForeignLocales).
+    const foreignLocales = await foreignLocalesForBulkSave(db, shop, shopLocalesForSave);
     // Source language of the auto-translation's value prompts; see app.bulk.tsx.
     const primaryLocale = shopLocalesForSave.find((l) => l.primary)?.locale;
     const result = await applyBulkDiff({ db, shop, admin, columnsByType, foreignLocales, primaryLocale }, diff, async (processed, total) => {

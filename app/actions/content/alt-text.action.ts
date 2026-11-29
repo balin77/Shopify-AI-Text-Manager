@@ -611,6 +611,20 @@ export async function handleTranslateAltTextToAllLocales(
   if (!targetLocales) {
     return json({ success: false, error: "Invalid targetLocales format" }, { status: 400 });
   }
+  // Sent ONLY by "accept and translate", whose primary save carries no
+  // `changedAltTextIndices` (a purge there would delete what this handler is
+  // about to write). It makes this handler clean up what it did NOT write: the
+  // languages outside `targetLocales`, the ones that failed, and the market
+  // overrides (`repairAltRemainingLocales`, M8 of AUTO_TRANSLATION_GAPS.md).
+  // `keepLocales` names a language the caller already wrote exactly (the
+  // accepted foreign alt), which must not be touched either.
+  const primaryAltChanged = getFormString(formData, "primaryAltChanged") === "1";
+  // The PRIMARY text that was saved (when the source of this request is a
+  // foreign-language alt, `sourceAltText` is not it).
+  const primaryAltText = getFormString(formData, "primaryAltText") || sourceAltText;
+  const keepLocalesFromCaller = (getFormJSON<string[]>(formData, "keepLocales") ?? []).filter(
+    (l): l is string => typeof l === "string",
+  );
   // Nothing to translate: refused before any AI work (see handleTranslateAltText).
   if (altTranslateSourceText(sourceAltText) === null) {
     return json(
@@ -624,13 +638,15 @@ export async function handleTranslateAltTextToAllLocales(
   // refused, never replaced by image 0. (Articles/Collections have no
   // ProductImage rows and keep the index.)
   const isFeaturedImageResource = contentConfig.resourceType === 'Article' || contentConfig.resourceType === 'Collection';
-  let resolvedDbImage: { mediaId: string | null } | undefined;
+  let resolvedDbImage: { id?: string; mediaId: string | null } | undefined;
+  let resolvedProductTitle = productTitle;
   if (!isFeaturedImageResource) {
     const dbProduct = await db.product.findUnique({
       where: { shop_id: { shop: session.shop, id: itemId } },
       include: { images: { orderBy: { position: 'asc' } } },
     });
     resolvedDbImage = pickProductImage(dbProduct?.images, { mediaId: requestedMediaId, imageIndex });
+    resolvedProductTitle = dbProduct?.title || productTitle;
     if (requestedMediaId && !resolvedDbImage) {
       return json(
         { success: false, errorCode: ALT_IMAGE_NOT_FOUND, error: "Image not found on this product" },
@@ -720,6 +736,24 @@ export async function handleTranslateAltTextToAllLocales(
         }
       }
 
+      if (primaryAltChanged) {
+        const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+        const { ShopifyApiGateway: Gw } = await import("~/services/shopify-api-gateway.service");
+        await cleanupAfterAcceptTranslate({
+          gateway: new Gw(admin, session.shop),
+          db,
+          shop: session.shop,
+          target: {
+            kind: "featured",
+            resourceId: itemId,
+            resourceType: contentConfig.resourceType as "Article" | "Collection",
+            contentService: shopifyContentService,
+          },
+          primaryAltText,
+          keepLocales: [...savedLocales, ...keepLocalesFromCaller],
+        });
+      }
+
       await db.task.update({
         where: { id: task.id },
         data: {
@@ -804,6 +838,28 @@ export async function handleTranslateAltTextToAllLocales(
       }
     }
 
+    // "Accept and translate" changed the PRIMARY alt: every language this
+    // request did not write still holds a translation of the old text.
+    let retranslationTaskIds: string[] = [];
+    if (primaryAltChanged && dbImage?.mediaId && dbImage.id) {
+      const { cleanupAfterAcceptTranslate } = await import("~/services/translations/alt-accept-cleanup.server");
+      const cleaned = await cleanupAfterAcceptTranslate({
+        gateway,
+        db,
+        shop: session.shop,
+        target: {
+          kind: "product",
+          productId: itemId,
+          productTitle: resolvedProductTitle,
+          imageId: dbImage.id,
+          mediaId: dbImage.mediaId,
+        },
+        primaryAltText,
+        keepLocales: [...savedLocales, ...keepLocalesFromCaller],
+      });
+      retranslationTaskIds = cleaned.taskIds;
+    }
+
     await db.task.update({
       where: { id: task.id },
       data: {
@@ -822,6 +878,7 @@ export async function handleTranslateAltTextToAllLocales(
       targetLocales,
       savedLocales,
       failedLocales,
+      ...(retranslationTaskIds.length > 0 ? { retranslationTaskIds } : {}),
     });
   } catch (error: unknown) {
     const errorMsg = getFullErrorMessage(error);
