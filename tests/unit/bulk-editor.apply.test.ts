@@ -859,15 +859,17 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
     expect(del).toEqual(["de"]); // only the echoed locale loses its local row
   });
 
-  it("M6: a userError on the multi-key removal re-sends each unechoed key on its own", async () => {
+  it("M6: a userError that NAMES a key sends exactly ONE second call with the other keys", async () => {
     const { admin, calls } = mockAdmin({
       respond: (query, variables) => {
         if (!query.includes("translationsRemove(")) return undefined;
         const keys = (variables?.translationKeys ?? []) as string[];
         if (keys.length > 1) {
-          return { data: { translationsRemove: { translations: [], userErrors: [{ field: ["translationKeys"], message: "bad key" }] } } };
+          return {
+            data: { translationsRemove: { translations: [], userErrors: [{ field: ["translationKeys", "0"], message: "bad key" }] } },
+          };
         }
-        return undefined; // single key: the default echo
+        return undefined; // the second call: the default echo
       },
     });
     const db = mockDb();
@@ -879,11 +881,26 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
 
     expect(result.failures).toEqual([]);
     const removes = calls.filter((c) => c.query.includes("translationsRemove("));
-    expect(removes.map((c) => (c.variables?.translationKeys as string[]).length)).toEqual([2, 1, 1]);
+    expect(removes.map((c) => c.variables?.translationKeys)).toEqual([["title", "body_html"], ["body_html"]]);
     const deleted = db.contentTranslation.deleteMany.mock.calls.flatMap(
       (c) => (c[0] as unknown as { where: { key: { in: string[] } } }).where.key.in,
     );
-    expect(deleted.sort()).toEqual(["body_html", "title"]);
+    expect(deleted).toEqual(["body_html"]); // the named key stays: nothing confirmed it
+  });
+
+  it("M6: a userError that names no key (a locale, say) is only logged, nothing is re-sent", async () => {
+    const { admin, calls } = mockAdmin({
+      respond: (query) =>
+        query.includes("translationsRemove(")
+          ? { data: { translationsRemove: { translations: [], userErrors: [{ field: ["locales"], message: "bad locale" }] } } }
+          : undefined,
+    });
+    const db = mockDb();
+    await applyBulkDiff(
+      { db: db as never, shop: SHOP, admin: admin as never, columnsByType: columnsFor([]), foreignLocales: ["de"] },
+      [entry("field.title", "New title"), entry("field.descriptionHtml", "<p>x</p>")],
+    );
+    expect(calls.filter((c) => c.query.includes("translationsRemove("))).toHaveLength(1);
   });
 
   it("M9: a failing cache mirror after a confirmed Shopify write still runs the invalidation", async () => {

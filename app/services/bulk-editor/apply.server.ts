@@ -655,10 +655,13 @@ interface InvalidateOptions {
  * `removeAndVerifyAcrossLocales` for the §6.6 sweeps, with its `userErrors`
  * evaluated. ONE call carries every changed key; a key Shopify refuses (for
  * example one that no longer exists on the resource, as with a cleared value)
- * could otherwise make the whole call remove nothing - NOT measured. So a
- * userError is always logged, and with several keys each key that echoed
- * nothing is sent once more on its own, so one refused key cannot hold the
- * others' removal back. Never throws more than the helper it wraps.
+ * could otherwise make the whole call remove nothing - NOT measured. A
+ * userError is always logged. When it NAMES keys (a `field` path entry equal to
+ * a key, or an index into `translationKeys`), exactly ONE second call carries
+ * the keys that were neither named nor echoed; an error that names no key (a
+ * locale, say) is only logged, because re-sending the same keys cannot change
+ * the answer. `estimateCalls` charges the second call for every resource with
+ * more than one key. Never throws more than the helper it wraps.
  */
 async function removeAcrossLocalesResilient(
   gateway: PersistDeps["gateway"],
@@ -676,22 +679,34 @@ async function removeAcrossLocalesResilient(
     errors: first.userErrors.map((e) => e.message).slice(0, 5),
   });
   if (keys.length < 2) return confirmed;
-  for (const key of keys) {
-    if (locales.some((locale) => confirmed.has(`${locale}${LOCALE_KEY_SEP}${key}`))) continue;
-    try {
-      const single = await removeAndVerifyAcrossLocales(gateway, resourceId, [key], locales, "");
-      for (const pair of single.confirmedPairs) confirmed.add(pair);
-      if (single.userErrors.length > 0) {
-        logger.warn("[BULK] translationsRemove refused a key", {
-          context: "Bulk",
-          resourceId,
-          key,
-          errors: single.userErrors.map((e) => e.message).slice(0, 3),
-        });
+  const named = new Set<string>();
+  for (const err of first.userErrors) {
+    const path = Array.isArray(err.field) ? err.field : typeof err.field === "string" ? [err.field] : [];
+    path.forEach((part, at) => {
+      if (keys.includes(part)) named.add(part);
+      else if (at > 0 && path[0] === "translationKeys" && /^\d+$/.test(part) && keys[Number(part)]) {
+        named.add(keys[Number(part)]);
       }
-    } catch {
-      // The key stays; the next sync corrects the local row.
+    });
+  }
+  if (named.size === 0) return confirmed;
+  const rest = keys.filter(
+    (key) => !named.has(key) && !locales.some((locale) => confirmed.has(`${locale}${LOCALE_KEY_SEP}${key}`)),
+  );
+  if (rest.length === 0) return confirmed;
+  try {
+    const second = await removeAndVerifyAcrossLocales(gateway, resourceId, rest, locales, "");
+    for (const pair of second.confirmedPairs) confirmed.add(pair);
+    if (second.userErrors.length > 0) {
+      logger.warn("[BULK] translationsRemove refused again", {
+        context: "Bulk",
+        resourceId,
+        keys: rest,
+        errors: second.userErrors.map((e) => e.message).slice(0, 3),
+      });
     }
+  } catch {
+    // The keys stay; the next sync corrects the local rows.
   }
   return confirmed;
 }

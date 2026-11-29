@@ -77,6 +77,10 @@ const ALLOWLIST: Record<string, Entry> = {
     why: "Only DEFINES the collectionUpdate / articleUpdate documents; the writer is ShopifyContentService.updateContent (allowlisted above).",
     requires: [],
   },
+  "app/routes/app.seo.performance.tsx": {
+    why: "The SEO performance page's alt generator calls saveImageAltTextPrimary, which snapshots, writes and repairs (repairAltsAfterWrite + library purge) itself.",
+    requires: ["saveImageAltTextPrimary"],
+  },
   "app/services/localized-media/image-stamp-probe.server.ts": {
     why: "Probe (Settings > Probes): writes an alt to measure a stamp and restores the original value; nothing translated is at stake.",
     requires: [],
@@ -106,7 +110,7 @@ function stripComments(source: string): string {
 // in a file that also builds an `altText` (the input may be assembled in a
 // variable or helper, e.g. `const image = { altText }`), and `image.altText =`.
 const WRITE_DIRECT =
-  /\b(?:productUpdateMedia|fileUpdate)\s*\(|\bimage\s*[:=]\s*\{[^}]*\baltText\b(?!\s*\??:\s*(?:string|null))|\bimage\.altText\s*=/;
+  /\b(?:productUpdateMedia|fileUpdate|writeMediaAltText|writeFileAltText|saveImageAltTextPrimary)\s*\(|\bimage\s*[:=]\s*\{[^}]*\baltText\b(?!\s*\??:\s*(?:string|null))|\bimage\.altText\s*=/;
 const WRITE = {
   test(code: string): boolean {
     return WRITE_DIRECT.test(code) || (/\b(?:collectionUpdate|articleUpdate)\s*\(/.test(code) && /\baltText\b/.test(code));

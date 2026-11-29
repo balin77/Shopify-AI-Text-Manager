@@ -19,12 +19,17 @@ describe("foreignLocalesForBulkSave", () => {
   });
 
   it("an EMPTY list is a failed lookup: the mirror's locales stand in, never 'no languages'", async () => {
-    const db = { contentTranslation: { findMany: vi.fn(async () => [{ locale: "fr" }, { locale: "es" }]) } };
-    expect(await foreignLocalesForBulkSave(db as never, "s", [])).toEqual(["fr", "es"]);
+    const db = {
+      contentTranslation: { findMany: vi.fn(async () => [{ locale: "fr" }, { locale: "es" }]) },
+      productImageAltTranslation: { findMany: vi.fn(async () => [{ locale: "es" }, { locale: "it" }]) },
+      metaobjectTranslation: { findMany: vi.fn(async () => { throw new Error("db"); }) },
+    };
+    expect((await foreignLocalesForBulkSave(db as never, "s", [])).sort()).toEqual(["es", "fr", "it"]);
   });
 
   it("and a failing mirror read yields nothing rather than throwing", async () => {
-    const db = { contentTranslation: { findMany: vi.fn(async () => { throw new Error("db"); }) } };
+    const boom = { findMany: vi.fn(async () => { throw new Error("db"); }) };
+    const db = { contentTranslation: boom, productImageAltTranslation: boom, metaobjectTranslation: boom };
     expect(await foreignLocalesForBulkSave(db as never, "s", [])).toEqual([]);
   });
 });

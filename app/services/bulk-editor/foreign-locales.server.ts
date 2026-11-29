@@ -27,14 +27,22 @@ export async function foreignLocalesForBulkSave(
     context: "Bulk",
     shop,
   });
-  try {
-    const rows = await db.contentTranslation.findMany({
-      where: { shop },
+  // Every mirror that holds translations. They only ever hold FOREIGN locales
+  // (the primary locale is never a translation row; no primary locale is stored
+  // anywhere else to filter by), so no further filtering is needed.
+  const locales = new Set<string>();
+  const reads: Array<Promise<Array<{ locale: string }>>> = [
+    db.contentTranslation.findMany({ where: { shop }, distinct: ["locale"], select: { locale: true } }),
+    db.productImageAltTranslation.findMany({
+      where: { image: { product: { shop } } },
       distinct: ["locale"],
       select: { locale: true },
-    });
-    return rows.map((r) => r.locale).filter(Boolean);
-  } catch {
-    return [];
+    }),
+    db.metaobjectTranslation.findMany({ where: { shop }, distinct: ["locale"], select: { locale: true } }),
+  ];
+  for (const read of await Promise.allSettled(reads)) {
+    if (read.status !== "fulfilled") continue;
+    for (const row of read.value) if (row.locale) locales.add(row.locale);
   }
+  return [...locales];
 }

@@ -2397,13 +2397,16 @@ export function estimateCalls(
       if (entries.some(([columnId]) => { const c = columnById.get(columnId); return !!c && isFeaturedImageAltColumn(c); })) {
         calls += 2;
       }
-      // ...and the row's own translatable fields invalidate once per resource.
+      // ...and the row's own translatable fields invalidate once per resource
+      // (+1 for the possible second call when several keys are carried).
       calls += PRIMARY_INVALIDATION_CALLS;
+      if (entries.filter(([columnId]) => columnById.get(columnId)?.kind === "field").length > 1) calls += 1;
       continue;
     }
     let base = 0;
     let metafieldSets = 0;
     let metafieldDeletes = 0;
+    let fieldCells = 0;
     let optionInvalidations = 0;
     let imageAlt = 0;
     // The three single-variant cells share ONE productVariantsBulkUpdate, so
@@ -2419,6 +2422,7 @@ export function estimateCalls(
       switch (column.kind) {
         case "field":
           base = 1;
+          fieldCells += 1;
           break;
         case "metafield":
           if (value === "") metafieldDeletes += 1;
@@ -2448,6 +2452,9 @@ export function estimateCalls(
     // product's own fields, each metafield, each option and (estimated, like a
     // cleared values cell) each option value, and the main image's alt.
     calls +=
+      // A resource whose invalidation carries several keys may need ONE second
+      // call when Shopify names a refused key (removeAcrossLocalesResilient).
+      (fieldCells > 1 ? 1 : 0) +
       base * PRIMARY_INVALIDATION_CALLS +
       (metafieldSets + metafieldDeletes) * PRIMARY_INVALIDATION_CALLS +
       optionInvalidations * PRIMARY_INVALIDATION_CALLS +
