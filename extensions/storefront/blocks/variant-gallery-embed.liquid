@@ -77,7 +77,9 @@
   the ids of all product.media, the alt/id of variant.featured_media and
   variant.featured_image, the language Liquid renders in, and the alt this embed
   hands the main image. Only public storefront data is printed (alt texts, media
-  ids), every value with the `<` and `>` escapes of the other islands.
+  ids), PLUS the value of the product metafield the merchant names in `debug_metafield`:
+  that value becomes publicly visible in the page source while the diagnosis is on
+  (the merchant chooses it; pick a harmless test metafield), every value with the `<` and `>` escapes of the other islands.
   Where the main image comes from: if the DOM main image is rendered by this embed
   its alt equals main_alt_embed; if it differs, or the element has no cp- class,
   the THEME draws it. Bounded: the selected variant only, at most 40 gallery files.
@@ -95,8 +97,10 @@
   {%- assign cp_main_alt = '' -%}
   {%- if cp_dv.featured_image != blank -%}{%- assign cp_main_alt = cp_dv.featured_media.alt | default: cp_dv.featured_image.alt | default: cp_dv.title -%}{%- endif -%}
   {%- assign cp_pk = block.settings.debug_metafield | split: '.' -%}
+  {%- assign cp_pk_ok = false -%}
+  {%- if cp_pk.size == 2 and cp_pk[0] != blank and cp_pk[1] != blank -%}{%- assign cp_pk_ok = true -%}{%- endif -%}
 <script type="application/json" id="cp-vg-alt-debug-{{ block.id }}">
-  {"locale":{{ request.locale.iso_code | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"locale_primary":{{ request.locale.primary | json | replace: '<', '\u003c' }},"variant":{{ cp_dv.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"product_media_ids":{{ product.media | map: 'id' | join: ',' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"featured_media":{"id":{{ cp_dv.featured_media.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"alt":{{ cp_dv.featured_media.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"featured_image":{"id":{{ cp_dv.featured_image.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"alt":{{ cp_dv.featured_image.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"main_alt_embed":{{ cp_main_alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"probe":{"key":{{ block.settings.debug_metafield | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"type":{{ product.metafields[cp_pk[0]][cp_pk[1]].type | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"value":{{ product.metafields[cp_pk[0]][cp_pk[1]].value | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"gallery":[
+  {"locale":{{ request.locale.iso_code | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"locale_primary":{{ request.locale.primary | json | replace: '<', '\u003c' }},"variant":{{ cp_dv.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"product_media_ids":{{ product.media | map: 'id' | join: ',' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"featured_media":{"id":{{ cp_dv.featured_media.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"alt":{{ cp_dv.featured_media.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"featured_image":{"id":{{ cp_dv.featured_image.id | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"alt":{{ cp_dv.featured_image.alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}},"main_alt_embed":{{ cp_main_alt | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"probe":{"valid":{{ cp_pk_ok | json | replace: '<', '\u003c' }},"key":{{ block.settings.debug_metafield | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }},"type":{% if cp_pk_ok %}{{ product.metafields[cp_pk[0]][cp_pk[1]].type | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}{% else %}""{% endif %},"value":{% if cp_pk_ok %}{{ product.metafields[cp_pk[0]][cp_pk[1]].value | default: '' | json | replace: '<', '\u003c' | replace: '>', '\u003e' }}{% else %}""{% endif %}},"gallery":[
   {%- if cp_dvg != blank and cp_dvg.value != blank -%}
     {%- for item in cp_dvg.value limit: 40 -%}
       {%- assign cp_dpm = nil -%}
@@ -524,13 +528,13 @@
       "id": "debug_alt",
       "label": "Alt text diagnosis (support only)",
       "default": false,
-      "info": "Prints a hidden data block (id cp-vg-alt-debug-...) into the page source with the alt texts and media ids the gallery works from. Visitors see nothing. Leave off unless support asks for it."
+      "info": "Prints a hidden data block (id cp-vg-alt-debug-...) into the page source with the alt texts and media ids the gallery works from. Visitors see nothing on the page, but the block is public in the page source, including the value of the metafield named below. Leave off unless support asks for it."
     },
     {
       "type": "text",
       "id": "debug_metafield",
       "label": "Metafield to check (namespace.key, diagnosis only)",
-      "info": "Only used while 'Alt text diagnosis' is on: the value of this PRODUCT metafield is printed into the diagnosis block, to see whether the storefront delivers its translation."
+      "info": "Only used while 'Alt text diagnosis' is on: the value of this PRODUCT metafield is printed into the diagnosis block (publicly visible in the page source; use a harmless test metafield), to see whether the storefront delivers its translation."
     },
     {
       "type": "paragraph",

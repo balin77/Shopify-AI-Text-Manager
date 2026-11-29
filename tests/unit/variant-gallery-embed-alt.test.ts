@@ -187,6 +187,18 @@ describe('variant-gallery-embed alt diagnosis setting', () => {
     const d = JSON.parse(m[1]);
     expect(d.main_alt_embed).toBe('media alt');
     expect(d.probe.key).toBe('test.alt_probe');
+    expect(d.probe.valid).toBe(true);
+  });
+  it.each(['', 'nodot', 'a.b.c', '.x'])('a probe key without exactly two parts (%j) is reported invalid and prints no value', async (key) => {
+    const { html } = await render({
+      media: [],
+      variant: { featured_image: null, metafields: { custom: {} } },
+      settings: { debug_alt: true, debug_metafield: key },
+    });
+    const d = JSON.parse(html.match(/id="cp-vg-alt-debug-blk1">([\s\S]*?)<\/script>/)![1]);
+    expect(d.probe.valid).toBe(false);
+    expect(d.probe.value).toBe('');
+    expect(d.probe.type).toBe('');
   });
 });
 
