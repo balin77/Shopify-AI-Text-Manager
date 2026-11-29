@@ -42,6 +42,7 @@
  */
 
 import { logger } from "../../utils/logger.server";
+import { ALL_LOCALES, expandWildcardPairs } from "./shop-locales-resilient.server";
 
 export const MAX_RETRY_ATTEMPTS = 2;
 
@@ -442,8 +443,27 @@ export async function processTranslationRetries(
   const published = new Set(params.foreignLocales);
 
   for (const row of rows) {
+    // A WILDCARD pair (the work was recorded while the shop's languages could
+    // not be read, shop-locales-resilient.server.ts) becomes one pair per
+    // foreign locale HERE, in the stored row too: the settle step works as a
+    // difference against what the row holds, so the row must hold exactly what
+    // the retry is handed. Without a locale list the row waits untouched - never
+    // filtered to nothing and deleted.
+    let stored = retryPairsOf(row.pairs);
+    if (stored.some((pair) => pair.locale === ALL_LOCALES)) {
+      const expanded = expandWildcardPairs(stored, params.foreignLocales);
+      if (!expanded) {
+        stats.postponed++;
+        continue;
+      }
+      stored = expanded;
+      await db.autoTranslateRetry.update({
+        where: { id: row.id },
+        data: { pairs: stored as unknown as object },
+      });
+    }
     // A locale the shop no longer publishes is owed nothing.
-    const pairs = retryPairsOf(row.pairs).filter((pair) => published.has(pair.locale));
+    const pairs = stored.filter((pair) => published.has(pair.locale));
     if (pairs.length === 0) {
       await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
       stats.settled++;

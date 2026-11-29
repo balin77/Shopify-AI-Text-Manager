@@ -284,3 +284,31 @@ describe("processTranslationRetries", () => {
     expect(fake.rows[0]).toMatchObject({ status: "pending", attempts: 1, lastError: "unreadable" });
   });
 });
+
+describe("a wildcard row (work recorded while the shop languages were unreadable, M4)", () => {
+  it("is expanded to every foreign locale IN THE STORED ROW before the retry, so the settle works as a difference", async () => {
+    const fake = fakeDb();
+    await enqueueTranslationRetry(
+      { shop: SHOP, resourceId: PRODUCT, resourceType: "Product", contentKind: "product", pairs: [{ key: "title", locale: "*" }], reason: "failed" },
+      fake.db,
+    );
+    const retry = vi.fn(async () => "started" as const);
+    await processTranslationRetries({ shop: SHOP, client: {} as never, foreignLocales: ["de", "fr"], retry }, fake.db);
+    expect((retry.mock.calls[0] as any[])[0].pairs).toEqual([pair("de"), pair("fr")]);
+    expect(fake.rows[0].pairs).toEqual([pair("de"), pair("fr")]);
+  });
+
+  it("without a locale list it waits untouched (never filtered to nothing and deleted)", async () => {
+    const fake = fakeDb();
+    await enqueueTranslationRetry(
+      { shop: SHOP, resourceId: PRODUCT, resourceType: "Product", contentKind: "product", pairs: [{ key: "title", locale: "*" }], reason: "failed" },
+      fake.db,
+    );
+    const retry = vi.fn();
+    const stats = await processTranslationRetries({ shop: SHOP, client: {} as never, foreignLocales: [], retry: retry as never }, fake.db);
+    expect(retry).not.toHaveBeenCalled();
+    expect(stats.postponed).toBe(1);
+    expect(fake.rows).toHaveLength(1);
+    expect(fake.rows[0]).toMatchObject({ status: "pending", attempts: 0 });
+  });
+});

@@ -47,11 +47,11 @@ const ALLOWLIST: Record<string, Entry> = {
   "app/actions/content/alt-text.action.ts": {
     why:
       "saveImageAltTextPrimary (image manager, SEO page, SKU generator) and the SKU generator's bulk fileUpdate: " +
-      "snapshot before, repairAltsAfterWrite + library purge after; accept-and-translate cleans the remaining " +
+      "snapshot before, repairAltsAfterWrite + repairLibraryAltsAfterWrite (re-translation or removal) after; accept-and-translate cleans the remaining " +
       "languages through repairAltRemainingLocales / the featured remainder.",
     requires: [
       "repairAltsAfterWrite",
-      "purgeLibraryAltTranslationsAfterWrite",
+      "repairLibraryAltsAfterWrite",
       "cleanupAfterAcceptTranslate",
     ],
   },
@@ -59,7 +59,7 @@ const ALLOWLIST: Record<string, Entry> = {
     why:
       "Template apply (fileUpdate): snapshot before the loop, one repair per product for what was CONFIRMED " +
       "written, also after an unexpected throw (runRepairs).",
-    requires: ["repairAltsAfterWrite", "purgeLibraryAltTranslationsAfterWrite", "runRepairs"],
+    requires: ["repairAltsAfterWrite", "repairLibraryAltsAfterWrite", "runRepairs"],
   },
   "app/routes/api-ai-handlers/seo-bulk-fix.handler.ts": {
     why: "SEO bulk fix, product-image branch (productUpdateMedia): repairAltsAfterWrite; collections/articles go through updateContent.",

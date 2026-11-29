@@ -352,11 +352,25 @@ export async function repairAltsAfterWrite(params: {
     const policy = await loadTranslationChangePolicy(shop, db);
     if (!policy.autoTranslateExternalChanges && !policy.purgeUnreconciledSurfaces) return [];
 
-    const [{ fetchShopLocales }, { translationForeignLocales }] = await Promise.all([
-      import("../sync-utils"),
+    const [{ readShopLocalesResilient, deferAltsToRetryAllLocales }, { translationForeignLocales }] = await Promise.all([
+      import("./shop-locales-resilient.server"),
       import("./stale-translations.shared"),
     ]);
-    const locales = await fetchShopLocales(gateway.graphql.bind(gateway));
+    // Read twice (M4); still unreadable with auto-translate on: the changed
+    // media go on the retry list for every foreign locale instead of being
+    // dropped, and the warning says so.
+    const locales = await readShopLocalesResilient(gateway.graphql.bind(gateway));
+    if (!locales) {
+      if (policy.autoTranslateExternalChanges) {
+        await deferAltsToRetryAllLocales(shop, [...groups.values()].flatMap((g) => g.changes.map((c) => c.mediaId ?? "")));
+      }
+      logger.warn("[AltRepair] Shop languages unreadable - the alt translation repair was not run", {
+        context: "AltRepair",
+        shop,
+        deferredToRetryList: policy.autoTranslateExternalChanges,
+      });
+      return [];
+    }
     const foreignLocales = translationForeignLocales(locales);
     const primaryLocale = locales.find((l) => l.primary)?.locale ?? "";
 
@@ -437,11 +451,21 @@ export async function repairAltRemainingLocales(params: {
     const policy = await loadTranslationChangePolicy(shop, db);
     if (!policy.autoTranslateExternalChanges && !policy.purgeUnreconciledSurfaces) return {};
 
-    const [{ fetchShopLocales }, { translationForeignLocales }] = await Promise.all([
-      import("../sync-utils"),
+    const [{ readShopLocalesResilient, deferAltsToRetryAllLocales }, { translationForeignLocales }] = await Promise.all([
+      import("./shop-locales-resilient.server"),
       import("./stale-translations.shared"),
     ]);
-    const locales = await fetchShopLocales(gateway.graphql.bind(gateway));
+    const locales = await readShopLocalesResilient(gateway.graphql.bind(gateway));
+    if (!locales) {
+      if (policy.autoTranslateExternalChanges) await deferAltsToRetryAllLocales(shop, [mediaId], params.productTitle);
+      logger.warn("[AltRepair] Shop languages unreadable - the remaining-locale alt repair was not run", {
+        context: "AltRepair",
+        shop,
+        mediaId,
+        deferredToRetryList: policy.autoTranslateExternalChanges,
+      });
+      return {};
+    }
     const foreignLocales = translationForeignLocales(locales);
     const primaryLocale = locales.find((l) => l.primary)?.locale ?? "";
     // An empty list is a FAILED lookup, not "no languages" (getCachedShopLocales
