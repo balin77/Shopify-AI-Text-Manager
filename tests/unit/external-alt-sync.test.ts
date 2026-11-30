@@ -425,6 +425,45 @@ describe("a moved digest", () => {
     expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
   });
 
+  const scopeOfLastRepair = async () => {
+    const only = (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
+    return ((only as any).mock.calls.at(-1) as any[])[3];
+  };
+  const overrideOf = (mediaId: string, locale: string) => ({ mediaId, locale, altText: "O", marketId: "gid://shopify/Market/1" });
+
+  it("a medium whose CLAIM was lost contributes no override (only the winner's image does)", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    db.primaryDigestBaseline.updateMany.mockImplementation(async (args: any) => ({ count: args?.where?.resourceId === M1 ? 0 : 1 }));
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        content: new Map([
+          [M1, { value: "a", digest: "n1" }],
+          [M2, { value: "b", digest: "n2" }],
+        ]),
+        translations: [overrideOf(M1, "en"), overrideOf(M2, "en")],
+      }),
+    );
+    const scope = await scopeOfLastRepair();
+    expect([...scope.onlyOverrides].map((k: string) => k.split("\u0000")[0])).toEqual([M2]);
+  });
+
+  it("a pair dropped by the pre-claim Shopify check (translation changed meanwhile) keeps its override", async () => {
+    states.byLocale = { en: { [M1]: { value: "vom Skript", outdated: false } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en", "fr"],
+        translations: [
+          { mediaId: M1, locale: "en", altText: "alt-original", marketId: "", outdated: false },
+          overrideOf(M1, "en"),
+          overrideOf(M1, "fr"),
+        ],
+      }),
+    );
+    const scope = await scopeOfLastRepair();
+    expect([...scope.onlyOverrides].map((k: string) => k.split("\u0000")[2])).toEqual(["fr"]);
+  });
+
   it("with auto-translate OFF the change is only RECORDED - never replayed later", async () => {
     policy.autoTranslateExternalChanges = false;
     await reconcileExternalAltChanges(params());

@@ -2401,11 +2401,25 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           }
         : params;
 
-    const provenLocales = new Set<string>(
-      surface && policy.autoTranslateExternalChanges && !featuredCleared
-        ? stale.filter((entry) => entry.digestProof || entry.filled).map((entry) => entry.locale)
-        : [],
-    );
+    // The overrides of a language go only where this run really treats it. A
+    // fill passed the presence check above; a digest-proven REFRESH is asked of
+    // Shopify HERE (the same value + source-digest check the run repeats before
+    // each write): a translation that changed meanwhile, or a source that moved
+    // again, is no refresh owed - and an unanswered check holds the language.
+    const provenLocales = new Set<string>();
+    if (surface && policy.autoTranslateExternalChanges && !featuredCleared) {
+      for (const entry of stale) if (entry.filled) provenLocales.add(entry.locale);
+      const proofEntries = stale.filter((entry) => entry.digestProof && !entry.filled);
+      const gateway = gatewayFor(params.client, shop);
+      for (const locale of new Set(proofEntries.map((entry) => entry.locale))) {
+        const states = await localeStatesOnShopify(gateway, [surface.imageId], locale, "alt");
+        const state = states?.get(surface.imageId);
+        if (!state) continue;
+        if (proofEntries.filter((e) => e.locale === locale).some((e) => digestProofRefreshOwed(e, state))) {
+          provenLocales.add(locale);
+        }
+      }
+    }
     return await repairStaleTranslations(await withHandleResolver(repairParams, policy), stale, policy, {
       keys: [...new Set(stale.map((entry) => entry.key))],
       // Every locale this shop could hold an override in: the rows the sync

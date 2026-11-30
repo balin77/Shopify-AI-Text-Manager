@@ -4938,6 +4938,83 @@ describe("featured-image alt of a collection / article reconciled from outside (
         db.contentTranslation.findMany.mockResolvedValue([]);
       });
 
+      /** A client whose image answers the pre-purge check: `state` = what Shopify holds for the locale now. */
+      const refreshClient = (state: { value: string; sourceDigest?: string } | "throws") => {
+        const base = imageHolding({ de: ["alt"], fr: ["alt"] }) as any;
+        return {
+          graphql: vi.fn(async (q: string, o?: any) => {
+            if (!q.includes("localeStatePresentOne")) return base.graphql(q, o);
+            if (state === "throws") return { json: async () => ({ data: { translatableResource: { resourceId: IMAGE } } }) };
+            return {
+              json: async () => ({
+                data: {
+                  translatableResource: {
+                    resourceId: IMAGE,
+                    translatableContent: [{ key: "alt", digest: state.sourceDigest ?? NEW }],
+                    translations: [{ key: "alt", value: state.value, outdated: false }],
+                  },
+                },
+              }),
+            };
+          }),
+        } as never;
+      };
+      const globalDe = { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: false };
+      const deOverride = { key: "alt", value: "Altes Bild M1", locale: "de", marketId: "gid://shopify/Market/1", outdated: false };
+
+      it("a digest-proven REFRESH purges the override when Shopify still holds the translation the move was proven against", async () => {
+        arm();
+        await run({ client: refreshClient({ value: "Altes Bild" }), foreignLocales: ["de"], rows: [globalDe, deOverride] });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual(["gid://shopify/Market/1"]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("a refresh no longer owed (value changed meanwhile) or whose source moved again leaves the override alone", async () => {
+        for (const state of [{ value: "Vom Skript" }, { value: "Altes Bild", sourceDigest: "moved-again" }]) {
+          arm();
+          shopify.removeMarkets = [];
+          await run(
+            { client: refreshClient(state), foreignLocales: ["de"], rows: [globalDe, deOverride] },
+            `gid://shopify/Collection/${++nextProductId}7`,
+          );
+          await awaitDetachedRetranslations();
+          expect(shopify.removeMarkets).toEqual([]);
+        }
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("an unanswered pre-purge check holds the language: no override is purged", async () => {
+        arm();
+        await run({ client: refreshClient("throws"), foreignLocales: ["de"], rows: [globalDe, deOverride] });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual([]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("a managed stand-down purges nothing", async () => {
+        arm();
+        gate.refusal = "consentMissing";
+        await run({ client: refreshClient({ value: "Altes Bild" }), foreignLocales: ["de"], rows: [globalDe, deOverride] });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual([]);
+        gate.refusal = null;
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("a CLEARED alt still follows the old cleared rule: every read override of a readable market goes", async () => {
+        arm();
+        await clearedRun({
+          rows: [
+            { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: false },
+            deOverride,
+          ],
+        });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual(["gid://shopify/Market/1"]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
       it("an override read WITHOUT a text is never purged", async () => {
         arm();
         await run({ rows: rows.map((row) => ({ ...row, value: " " })) });
