@@ -242,6 +242,21 @@ export interface StaleTranslation {
    * baseline back when it refuses.
    */
   baselineFill?: boolean;
+  /**
+   * This REFRESH is proven by the source DIGEST alone (a stored baseline, a
+   * digest that moved, a non-empty text), not by Shopify's `outdated` flag -
+   * MEASURED 2026-11-30 (cp-testbericht 3.1): Shopify never flags a translation
+   * of an IMAGE alt (`MediaImage`, `CollectionImage`) as outdated, so waiting for
+   * the flag meant an already translated alt was never refreshed. Owner decision
+   * 2026-11-30 ("the proof is enough") - for the image-alt surfaces only. The
+   * flag's protection is replaced by a value check right before the write: the
+   * repair re-reads the locale, and a translation whose VALUE differs from
+   * `existingValue` (somebody translated meanwhile) or a source whose digest no
+   * longer equals `digest` (the text moved again) is not written.
+   */
+  digestProof?: boolean;
+  /** With `digestProof`: the value of the existing translation when the move was proven. */
+  existingValue?: string;
   reason: StaleReason;
   /** The CURRENT primary value ("" when the field was cleared). */
   primaryValue: string;
@@ -353,6 +368,12 @@ export function findStaleTranslations(
      * article's featured image) passes its own.
      */
     managedKeys?: ReadonlySet<string>;
+    /**
+     * The first entrance is satisfied by the digest alone for a translation that
+     * HOLDS a value (see `StaleTranslation.digestProof`). Only for the image-alt
+     * surfaces, where Shopify never sets `outdated`.
+     */
+    digestProof?: boolean;
   } = {},
 ): StaleTranslation[] {
   const managedKeys = opts.managedKeys ?? MANAGED_TRANSLATION_KEYS;
@@ -398,10 +419,14 @@ export function findStaleTranslations(
     if (!primaryKnown) continue;
 
     let reason: StaleReason | null = null;
+    let digestProof = false;
     if (row.outdated === true) {
       reason = "outdated";
     } else if (primaryEmpty && managedKeys.has(row.key)) {
       reason = "primary-empty";
+    } else if (opts.digestProof && !primaryEmpty && !!row.value && !!row.value.trim() && !!entry?.digest) {
+      reason = "outdated";
+      digestProof = true;
     }
     if (!reason) continue;
 
@@ -421,6 +446,7 @@ export function findStaleTranslations(
       reason,
       primaryValue,
       digest: entry?.digest ?? null,
+      ...(digestProof ? { digestProof: true, existingValue: row.value ?? "" } : {}),
     });
   }
 
@@ -503,6 +529,25 @@ export function findStaleTranslations(
   }
 
   return stale;
+}
+
+/**
+ * Is a REFRESH proven by the digest alone (`StaleTranslation.digestProof`) still
+ * owed, given what Shopify holds RIGHT NOW (the re-read right before the write)?
+ * Replaces the `outdated` flag's protection on the image-alt surfaces: the
+ * existing translation must still be exactly the one the move was proven against
+ * (somebody who translated meanwhile wins) and the source must still be the
+ * proven text (a source that moved again is the next event's work). An unknown
+ * current digest (not listed) does not veto - the value check stands alone then.
+ */
+export function digestProofRefreshOwed(
+  entry: Pick<StaleTranslation, "existingValue" | "digest">,
+  state: { value: string; sourceDigest?: string | null },
+): boolean {
+  if (!state.value || !state.value.trim()) return false;
+  if ((entry.existingValue ?? "").trim() !== state.value.trim()) return false;
+  if (state.sourceDigest && entry.digest && state.sourceDigest !== entry.digest) return false;
+  return true;
 }
 
 /**

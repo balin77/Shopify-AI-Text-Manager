@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom';
+import { afterEach } from 'vitest';
 
 // Mock environment variables for tests
 process.env.NODE_ENV = 'test';
@@ -10,3 +11,8 @@ process.env.SHOPIFY_API_KEY = 'test-api-key';
 process.env.SHOPIFY_API_SECRET = 'test-api-secret';
 
 console.log('✅ Test setup loaded');
+
+// A stand-down plans a delayed re-check (a 45 s unref'd timer): never let one outlive its test.
+afterEach(() => {
+  (globalThis as { __cpExternalRecheckReset?: () => void }).__cpExternalRecheckReset?.();
+});

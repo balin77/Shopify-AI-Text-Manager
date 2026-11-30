@@ -204,3 +204,14 @@ Die Übersetzungsschreibvorgänge der App (u.a. 11:25:27, 11:41:26, 11:42:41, 11
 Die Zuordnung «Anlegen / Medium» und «Medienverarbeitung» zu den vier Webhooks um 11:24 ist eine Deutung: Shopify schickt beim Anlegen mit Medium mehrere `products/update`.
 
 Für Teil C war der Tunnel nicht mehr aktiv; dort gibt es keine Webhook-Liste.
+
+## 6. Stand nach Korrektur (30.11.2026, Branch `claude/atg-test-fixes`)
+
+Der Bericht oben bleibt unverändert; dieser Abschnitt hält fest, was daraus geworden ist.
+
+| Befund | Behandlung |
+|---|---|
+| 3.1 Bild-Alt-Texte werden nicht aufgefrischt (A2, A5 «C») | Behoben für Produktbilder, Bibliotheksdateien (Paket 3 und nächtlicher Bilderdurchgang) und das Titelbild von Kollektion und Artikel (Paket 7.2). Entscheid des Besitzers: «Der Beweis reicht.» Ein bewiesen geänderter Alt-Text (gespeicherter Fingerabdruck, neuer Fingerabdruck, Text nicht leer) übersetzt eine bestehende globale Übersetzung neu, auch wenn Shopify sie nicht als veraltet meldet. Ersatzschutz: Der Wert der bestehenden Übersetzung wird bei der Erkennung festgehalten und unmittelbar vor dem Schreiben neu gelesen; ist er inzwischen ein anderer, oder hat sich der Quell-Fingerabdruck erneut bewegt, wird für diese Sprache nichts geschrieben. Eine bewiesene Auffrischung wird nie gelöscht, auch wenn die KI ausfällt. Optionen, Optionswerte und Metafelder bleiben bei «nur bei `outdated`»: Dort ist nicht gemessen, ob Shopify das Flag setzt (Messvorschlag in KNOWN_ISSUES). Inhaltsflächen (Titel, Beschreibung usw.) und Wertflächen unverändert. |
+| 3.2 Änderung kurz nach eigenem Schreibvorgang geht verloren (A3 «D», A5 Leeren) | Behoben durch eine verzögerte Nachprüfung: Steht eine Erkennung wegen einer Sperre oder des Fünf-Minuten-Fensters zurück, plant sie einmal den normalen Abgleich des Produkts, der Kollektion oder des Artikels nach Ablauf des Fensters (45 s; beim Fünf-Minuten-Fenster nach dessen Ende). Höchstens drei Versuche, pro Shop 50 gleichzeitig. Der Zeitgeber liegt im Arbeitsspeicher; Restrisiken (Neustart, Kollektionsbild/Artikel/Optionen ohne Nachtabgleich, Zusatzkosten nach jedem Speichern) stehen in KNOWN_ISSUES. Die Frage aus 3.2, ob Sperrfenster oder laufender Lauf die Ursache war, ist im Code beantwortet: Es war das Sperrfenster (der Eingang stand zurück, ohne später wiederzukommen). |
+| B Bibliotheksbild | Weiterhin nicht geprüft. Die Dev-App schläft auf Railway, ihre Zeitgeber stoppen; der nächtliche Abgleich läuft dort nicht (KNOWN_ISSUES). |
+| Offen für den Besitzer | Markt-Überschreibungen von Bild-Alts bei bewiesener Änderung (bleiben stehen, weil Shopify sie nie als veraltet meldet); Messung `outdated` bei Optionen und Metafeldern. |

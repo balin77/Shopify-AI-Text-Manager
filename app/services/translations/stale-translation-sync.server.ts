@@ -96,6 +96,7 @@ import {
   isMediaImageGid,
   MEDIA_ALT_KEY,
 } from "./media-alt-baseline.server";
+import { recheckKindOfResourceType, scheduleExternalRecheck } from "./external-recheck.server";
 import { SUB_RESOURCE_KEY, subResourceTypeOfGid } from "./sub-resource-baseline.server";
 import {
   classifyStaleTranslation,
@@ -106,6 +107,7 @@ import {
   nextPrimaryDigestBaseline,
   primaryDigestBaselineTarget,
   partitionStaleTranslations,
+  digestProofRefreshOwed,
   primaryBaselineMovedKeys,
   type PrimaryContentEntry,
   type StaleTranslation,
@@ -1516,8 +1518,8 @@ export async function localeStatesOnShopify(
   resourceIds: readonly string[],
   locale: string,
   key: string = MEDIA_ALT_KEY,
-): Promise<Map<string, { value: string; outdated: boolean | null }> | null> {
-  const out = new Map<string, { value: string; outdated: boolean | null }>();
+): Promise<Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }> | null> {
+  const out = new Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }>();
   try {
     for (const ids of chunk([...new Set(resourceIds)], 250)) {
       const response = await gateway.graphql(
@@ -1527,6 +1529,10 @@ export async function localeStatesOnShopify(
               edges {
                 node {
                   resourceId
+                  translatableContent {
+                    key
+                    digest
+                  }
                   translations(locale: $locale) {
                     key
                     value
@@ -1544,6 +1550,7 @@ export async function localeStatesOnShopify(
             edges?: Array<{
               node?: {
                 resourceId?: string;
+                translatableContent?: Array<{ key: string; digest?: string | null }> | null;
                 translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
               } | null;
             }> | null;
@@ -1561,6 +1568,8 @@ export async function localeStatesOnShopify(
         out.set(node.resourceId, {
           value: row?.value && row.value.trim() ? row.value : "",
           outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
+          // The CURRENT source digest of this key (null = not listed: unknown, never "moved").
+          sourceDigest: node.translatableContent?.find((c) => c.key === key)?.digest ?? null,
         });
       }
     }
@@ -1893,6 +1902,12 @@ async function notifyUndelivered(
   }
 }
 
+/** Plan the delayed re-check of the object a repair target belongs to (a product, a collection or an article; nothing else has a sync path to re-run). */
+function scheduleRecheckForTarget(target: RepairTarget): void {
+  const kind = recheckKindOfResourceType(target.resourceType);
+  if (kind) scheduleExternalRecheck({ shop: target.shop, kind, id: target.resourceId });
+}
+
 /** Take a claim this run won back (every key held, conditional on what the
  *  claim wrote). Best-effort, never throws. */
 async function settleLostClaim(
@@ -1993,6 +2008,14 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // admin edit made in the same window for good, while leaving it costs at
       // most one look that finds the locales already filled by that save.
       baseline.skipWrite = true;
+      // Stood down: an outside edit made inside this window is not proven and
+      // no further event comes, so the object is looked at once more after it
+      // (external-recheck.server.ts). Only objects a sync path can re-run; the
+      // webhook-less types and the value surfaces have the nightly sweep.
+      if (!params.valueBaseline && (!params.translateAs || surface)) {
+        const kind = recheckKindOfResourceType(resourceType);
+        if (kind) scheduleExternalRecheck({ shop, kind, id: resourceId });
+      }
       return NOTHING;
     }
 
@@ -2008,7 +2031,13 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
     let stale = declineKeys(addressed(
-      findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
+      findStaleTranslations(translations, primaryContent, previousDigests, {
+        ...(managedKeys ? { managedKeys } : {}),
+        // An image alt is never flagged `outdated` by Shopify (MEASURED 2026-11-30):
+        // the digest move is the proof (owner decision), guarded by the value
+        // re-check right before the write.
+        ...(surface ? { digestProof: true } : {}),
+      }),
     ));
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
@@ -2066,6 +2095,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
+        ...(surface ? { digestProof: true } : {}),
         // The SAME option the repair partitions with: without it a handle
         // fill is never emitted, and a changed primary handle made in the
         // Shopify admin left every untranslated language on the primary slug.
@@ -4394,20 +4424,26 @@ export async function repairStaleTranslations(
         // hand-written value is newer than everything decided here, and
         // deleting it would be the one unrecoverable outcome. The next change
         // event repairs whatever is genuinely still stale.
+        // A refresh proven by the DIGEST alone (`digestProof`: image alts) is never
+        // purged here either: nothing but the source digest says the translation
+        // is stale (Shopify never flags it), so a failed AI call or a re-read that
+        // could not answer must leave it standing - the claim is handed back and
+        // the next event proves the move again.
+        const purgeable = failedLive.filter((entry) => !entry.digestProof);
         if (
           mayPurge &&
           !target.neverPurge &&
           !outcome.startFailed &&
-          failedLive.length > 0 &&
+          purgeable.length > 0 &&
           !superseded
         ) {
-          const removed = await purgeStaleEntries(runGateway, target, mirror, failedLive);
+          const removed = await purgeStaleEntries(runGateway, target, mirror, purgeable);
           const expected = new Set(
-            failedLive
+            purgeable
               .filter((entry) => !entry.filled)
               .map((entry) => `${entry.resourceId ?? resourceId}${IN_FLIGHT_SEP}${entry.locale}${IN_FLIGHT_SEP}${entry.key}`),
           ).size;
-          if (removed < expected) await notifyUndelivered(target, failedLive, "purgeUnconfirmed");
+          if (removed < expected) await notifyUndelivered(target, purgeable, "purgeUnconfirmed");
         }
         if (outcome.registered.length > 0) claim();
         // A MANAGED refusal is not "could not deliver": nothing was tried.
@@ -4460,6 +4496,13 @@ export async function repairStaleTranslations(
             retranslate.filter((entry) => !accounted.has(entry)),
             "superseded",
           );
+        }
+        // A digest-proven refresh whose SOURCE moved again before the write: the
+        // newer move may have lost its own claim to ours, so the claim goes back
+        // and the object is looked at again once the window is over.
+        if (outcome.sourceMoved?.length) {
+          await notifyUndelivered(target, outcome.sourceMoved, "superseded");
+          scheduleRecheckForTarget(target);
         }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
@@ -5263,6 +5306,10 @@ interface RetranslateOutcome {
   /** Entries the pre-register re-check found delivered by somebody else: owed
    *  nothing, and NOT undelivered (never reported to `onUndelivered`). */
   alreadyDelivered?: StaleTranslation[];
+  /** Digest-proven refreshes (also in `alreadyDelivered`) skipped because the
+   *  SOURCE moved again before the write: the claim is handed back and a
+   *  re-check is planned, because the newer move may have lost its own claim. */
+  sourceMoved?: StaleTranslation[];
   /**
    * The run could not START (a DB error on the settings read or the Task row).
    * NOT the same as "the AI failed": the entries are untouched and the fallback
@@ -5358,6 +5405,7 @@ async function runRetranslation(
   const failed: StaleTranslation[] = [];
   /** Entries the pre-register re-check found delivered by somebody else. */
   const alreadyDelivered: StaleTranslation[] = [];
+  const sourceMoved: StaleTranslation[] = [];
   /** Entries left alone because the merchant (or a later save) wrote them since. */
   let supersededEntries = 0;
   /**
@@ -5807,8 +5855,11 @@ async function runRetranslation(
         // PER KEY: a sub-resource translates `name` or `value`, an alt `alt`;
         // asking the default key for them read "empty" and let a translation
         // delivered meanwhile be overwritten.
-        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null }> | null>();
-        if (params.recheckBeforeWrite) {
+        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null; sourceDigest?: string | null }> | null>();
+        // An entry proven by the digest alone (image alts) is re-checked on every
+        // target: its value check replaces the `outdated` flag Shopify never sets.
+        const anyDigestProof = writes.some((w) => w.entry.digestProof);
+        if (params.recheckBeforeWrite || anyDigestProof) {
           const idsByKey = new Map<string, Set<string>>();
           for (const group of byResource.values()) {
             for (const write of group.writes) {
@@ -5823,17 +5874,35 @@ async function runRetranslation(
         }
 
         for (const { ref, writes: resourceWrites } of byResource.values()) {
-          if (params.recheckBeforeWrite) {
+          if (params.recheckBeforeWrite || anyDigestProof) {
             const keep: typeof resourceWrites = [];
             for (const write of resourceWrites) {
+              if (!params.recheckBeforeWrite && !write.entry.digestProof) {
+                keep.push(write);
+                continue;
+              }
               const state = recheckByKey.get(write.entry.key)?.get(ref.resourceId);
               if (!state) {
                 // Unknown: register nothing over a state we could not see. A
                 // fill goes back on the retry list, a refresh to the fallback.
                 undelivered(write.entry);
-              } else if (write.entry.filled ? !!state.value : !!state.value && state.outdated === false) {
+              } else if (
+                write.entry.digestProof
+                  ? !digestProofRefreshOwed(write.entry, state)
+                  : write.entry.filled
+                  ? !!state.value
+                  : !!state.value && state.outdated === false
+              ) {
                 // Somebody delivered it meanwhile: owed nothing.
                 alreadyDelivered.push(write.entry);
+                if (
+                  write.entry.digestProof &&
+                  state.sourceDigest &&
+                  write.entry.digest &&
+                  state.sourceDigest !== write.entry.digest
+                ) {
+                  sourceMoved.push(write.entry);
+                }
               } else {
                 keep.push(write);
               }
@@ -6084,7 +6153,7 @@ async function runRetranslation(
     }
   }
 
-  return { registered, failed, kept: keptHandles, alreadyDelivered };
+  return { registered, failed, kept: keptHandles, alreadyDelivered, sourceMoved };
 }
 
 /**

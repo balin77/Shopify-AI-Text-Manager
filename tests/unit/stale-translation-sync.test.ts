@@ -291,6 +291,10 @@ import {
   awaitDetachedRetranslations,
   IN_APP_RETRANSLATED_RESOURCE_TYPES,
 } from "../../app/services/translations/stale-translation-sync.server";
+import {
+  __pendingExternalRechecksForTests,
+  __resetExternalRechecksForTests,
+} from "../../app/services/translations/external-recheck.server";
 import { markSelfRefreshingAdminClient } from "../../app/utils/offline-admin.server";
 import { digestBaselineKey } from "../../app/services/translations/stale-translations.shared";
 import { ManagedAiRefusedError } from "../../src/services/ai.service";
@@ -298,7 +302,7 @@ import {
   markTranslationSaved,
   isTranslationRecentlySaved,
 } from "../../app/utils/translation-save-lock.server";
-import { altRepairLocks } from "../../app/services/translations/translation-locks.shared";
+import { altRepairLocks, featuredAltLockId } from "../../app/services/translations/translation-locks.shared";
 
 const SHOP = "test.myshopify.com";
 const OLD = "digest-old";
@@ -751,6 +755,57 @@ describe("auto-translation path (Max)", () => {
     // this run decided.
     expect(shopify.registerCalls).toEqual([]);
     expect(shopify.removeCalls).toEqual([]);
+  });
+
+  describe("stood down by our own mark: ONE delayed re-check (cp-testbericht 3.2)", () => {
+    afterEach(() => __resetExternalRechecksForTests());
+
+    it("a product / collection / article event inside the window plans a re-check and leaves the baseline alone", async () => {
+      for (const [type, id] of [
+        ["Product", "gid://shopify/Product/7001"],
+        ["Collection", "gid://shopify/Collection/7002"],
+        ["Article", "gid://shopify/Article/7003"],
+      ] as const) {
+        __resetExternalRechecksForTests();
+        markTranslationSaved(id);
+        const result = await reconcileStaleTranslations(baseParams({ resourceId: id, resourceType: type }));
+        expect(result).toEqual({ removed: 0, retranslating: 0 });
+        expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+        // a second stand-down of the same object only postpones it
+        await reconcileStaleTranslations(baseParams({ resourceId: id, resourceType: type }));
+        expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+      }
+      expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    });
+
+    it("a page, blog or policy has no sync path to re-run (the nightly sweep is its net): nothing is planned", async () => {
+      for (const [type, id] of [
+        ["Page", "gid://shopify/Page/7011"],
+        ["Blog", "gid://shopify/Blog/7012"],
+        ["ShopPolicy", "gid://shopify/ShopPolicy/7013"],
+      ] as const) {
+        markTranslationSaved(id);
+        await reconcileStaleTranslations(baseParams({ resourceId: id, resourceType: type }));
+      }
+      expect(__pendingExternalRechecksForTests(SHOP)).toBe(0);
+    });
+
+    it("a featured alt stands down on ITS lock (the collection's featuredAltLockId) and plans the collection's re-check", async () => {
+      const parent = "gid://shopify/Collection/7021";
+      markTranslationSaved(featuredAltLockId(parent));
+      await reconcileFeaturedAlt({
+        client: { graphql: vi.fn() } as never,
+        shop: SHOP,
+        parentId: parent,
+        parentType: "Collection",
+        imageId: "gid://shopify/CollectionImage/77",
+        rows: [],
+        primaryContent: { alt: { value: "Ein Bild", digest: NEW } },
+        foreignLocales: ["fr"],
+        sourceLocale: "en",
+      });
+      expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+    });
   });
 
   it("waits for a running re-translation and actually WRITES the second event's work", async () => {
@@ -2218,6 +2273,91 @@ describe("a group spanning several resources (sub-resources)", () => {
         );
         await awaitDetachedRetranslations();
         expect(shopify.registerCalls).toEqual([]);
+      });
+
+      describe("a refresh proven by the DIGEST alone (image alts: Shopify never sets outdated)", () => {
+        /** The re-read right before the write: what Shopify holds NOW for `fr`. */
+        const rereadClient = (state: { value: string; sourceDigest?: string }) => {
+          const base = (target() as any).client.graphql;
+          return {
+            graphql: vi.fn(async (q: string, o?: any) => {
+              if (!q.includes("localeStatesPresent")) return base(q, o);
+              return {
+                json: async () => ({
+                  data: {
+                    translatableResourcesByIds: {
+                      edges: [
+                        {
+                          node: {
+                            resourceId: MEDIA,
+                            translatableContent: state.sourceDigest ? [{ key: "alt", digest: state.sourceDigest }] : [],
+                            translations: [{ key: "alt", value: state.value, outdated: false }],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                }),
+              };
+            }),
+          };
+        };
+        const proven = () => altEntry(MEDIA, "fr", { digestProof: true, existingValue: "Ancien alt" });
+        const runProof = async (client: unknown, onUndelivered?: (e: any[], r: string) => void) => {
+          await repairStaleTranslations(
+            // NOT recheckBeforeWrite: the entry's own proof asks for the re-read.
+            target({
+              client,
+              ...altRepairLocks(PRODUCT, [MEDIA]),
+              ...(onUndelivered ? { onUndelivered: async (e: any[], r: string) => onUndelivered(e, r) } : {}),
+            }) as never,
+            [proven()],
+            policy as never,
+            { keys: ["alt"], locales: ["fr"] },
+          );
+          await awaitDetachedRetranslations();
+        };
+
+        it("the existing translation is still the one the move was proven against and the source is still the proven text: it is refreshed although outdated is false", async () => {
+          translated = { fr: [MEDIA] };
+          await runProof(rereadClient({ value: "Ancien alt", sourceDigest: NEW }));
+          expect(shopify.registerCalls.map((c) => c.locale)).toEqual(["fr"]);
+        });
+
+        it("somebody translated meanwhile (the VALUE changed): not written, no failure, nothing owed, nothing deleted", async () => {
+          translated = { fr: [MEDIA] };
+          const calls: string[] = [];
+          await runProof(rereadClient({ value: "Von Hand uebersetzt", sourceDigest: NEW }), (_e, r) => calls.push(r));
+          expect(shopify.registerCalls).toEqual([]);
+          expect(shopify.removeCalls).toEqual([]);
+          expect(calls).toEqual([]);
+          expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+        });
+
+        it("the SOURCE moved again meanwhile: not written; the claim is handed back (superseded) and the product is re-checked later", async () => {
+          translated = { fr: [MEDIA] };
+          __resetExternalRechecksForTests();
+          const calls: string[] = [];
+          await runProof(rereadClient({ value: "Ancien alt", sourceDigest: "D-newer" }), (_e, r) => calls.push(r));
+          expect(shopify.registerCalls).toEqual([]);
+          expect(shopify.removeCalls).toEqual([]);
+          expect(calls).toEqual(["superseded"]);
+          expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+          __resetExternalRechecksForTests();
+        });
+
+        it("a re-read that cannot answer writes NOTHING (undelivered, never deleted)", async () => {
+          translated = { fr: [MEDIA] };
+          const base = (target() as any).client.graphql;
+          const client = {
+            graphql: vi.fn(async (q: string, o?: any) =>
+              q.includes("localeStatesPresent") ? { json: async () => ({ errors: [{ message: "Throttled" }] }) } : base(q, o),
+            ),
+          };
+          await runProof(client);
+          expect(shopify.registerCalls).toEqual([]);
+          expect(shopify.removeCalls).toEqual([]);
+        });
       });
 
       it("an own save records the new alt digest in the baseline - and only where the read-back shows what was written", async () => {
@@ -4327,11 +4467,36 @@ describe("featured-image alt of a collection / article reconciled from outside (
     expect(shopify.removeCalls).toEqual([]);
   });
 
-  it("REFRESHES a translation Shopify flags outdated and never touches one it does not", async () => {
+  it("REFRESHES an existing translation on the DIGEST move alone - Shopify never flags an image alt outdated (owner 2026-11-30)", async () => {
     db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
 
+    const held: Record<string, string> = { de: "Altes Bild", fr: "Image à la main" };
+    const base = imageHolding({ de: ["alt"], fr: ["alt"] }) as any;
+    const client = {
+      graphql: vi.fn(async (q: string, o?: any) =>
+        q.includes("localeStatesPresent")
+          ? {
+              json: async () => ({
+                data: {
+                  translatableResourcesByIds: {
+                    edges: [
+                      {
+                        node: {
+                          resourceId: IMAGE,
+                          translatableContent: [{ key: "alt", digest: NEW }],
+                          translations: [{ key: "alt", value: held[o.variables.locale], outdated: false }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              }),
+            }
+          : base.graphql(q, o),
+      ),
+    } as never;
     await run({
-      client: imageHolding({ de: ["alt"], fr: ["alt"] }),
+      client,
       rows: [
         { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: true },
         { key: "alt", value: "Image à la main", locale: "fr", marketId: "", outdated: false },
@@ -4339,7 +4504,55 @@ describe("featured-image alt of a collection / article reconciled from outside (
     });
     await awaitDetachedRetranslations();
 
-    expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`)).toEqual(["de:alt"]);
+    expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`).sort()).toEqual(["de:alt", "fr:alt"]);
+    expect(shopify.removeCalls).toEqual([]);
+  });
+
+  it("RULE ONE still holds for a refresh: an existing translation and a moved text but NO stored baseline ⇒ nothing is written", async () => {
+    const parent = `gid://shopify/Collection/${++nextProductId}8`;
+    await run(
+      {
+        client: imageHolding({ fr: ["alt"] }),
+        rows: [{ key: "alt", value: "Image", locale: "fr", marketId: "", outdated: false }],
+      },
+      parent,
+    );
+    await awaitDetachedRetranslations();
+    expect(shopify.registerCalls).toEqual([]);
+  });
+
+  it("a translation written by somebody else between the detection and the write is NOT overwritten (the re-read is the protection)", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const base = imageHolding({ fr: ["alt"] }) as any;
+    const client = {
+      graphql: vi.fn(async (q: string, o?: any) => {
+        if (!q.includes("localeStatesPresent")) return base.graphql(q, o);
+        return {
+          json: async () => ({
+            data: {
+              translatableResourcesByIds: {
+                edges: [
+                  {
+                    node: {
+                      resourceId: IMAGE,
+                      translatableContent: [{ key: "alt", digest: NEW }],
+                      translations: [{ key: "alt", value: "Vom Skript", outdated: false }],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      }),
+    } as never;
+    await run({
+      client,
+      foreignLocales: ["fr"],
+      rows: [{ key: "alt", value: "Image à la main", locale: "fr", marketId: "", outdated: false }],
+    });
+    await awaitDetachedRetranslations();
+    expect(shopify.registerCalls).toEqual([]);
     expect(shopify.removeCalls).toEqual([]);
   });
 

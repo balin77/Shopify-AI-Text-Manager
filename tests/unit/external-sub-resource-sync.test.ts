@@ -85,6 +85,10 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
 
 import { reconcileExternalSubResourceChanges } from "../../app/services/translations/external-sub-resource-sync.server";
 import { markTranslationSaved } from "../../app/utils/translation-save-lock.server";
+import {
+  __pendingExternalRechecksForTests,
+  __resetExternalRechecksForTests,
+} from "../../app/services/translations/external-recheck.server";
 import { subResourceExternalRunLockId, subResourceLockId, subResourceSyncShieldId } from "../../app/services/translations/translation-locks.shared";
 
 const SHOP = "s.myshopify.com";
@@ -476,6 +480,21 @@ describe("our own saves are never proven twice", () => {
       }),
     );
     expect([...new Set(repairs[0].entries.map((e) => e.resourceId))]).toEqual([VAL]);
+  });
+});
+
+describe("a stand-down plans ONE delayed re-check of the product (cp-testbericht 3.2)", () => {
+  it("the product-wide lock and a sub-resource's own mark each plan one re-check, deduplicated", async () => {
+    __resetExternalRechecksForTests();
+    markTranslationSaved(subResourceSyncShieldId(PRODUCT));
+    await reconcileExternalSubResourceChanges(params());
+    await reconcileExternalSubResourceChanges(params());
+    expect(__pendingExternalRechecksForTests("s.myshopify.com")).toBe(1);
+    __resetExternalRechecksForTests();
+    markTranslationSaved(OPT);
+    await reconcileExternalSubResourceChanges(params());
+    expect(__pendingExternalRechecksForTests("s.myshopify.com")).toBe(1);
+    __resetExternalRechecksForTests();
   });
 });
 

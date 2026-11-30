@@ -101,6 +101,7 @@ import {
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
 import { clearedEntry, clearedRemovalPolicy, isClearedSource, mayRemoveClearedText } from "./cleared-text-removal.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
+import { scheduleExternalRecheck } from "./external-recheck.server";
 import { isBatchTranslatableValueType } from "../metaobject-fields.shared";
 
 export interface ExternalSubResourceParams {
@@ -180,6 +181,10 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
     isTranslationRecentlySaved(subResourceSyncShieldId(productId)) ||
     isTranslationRecentlySaved(subResourceExternalRunLockId(productId))
   ) {
+    // Stood down WITHOUT touching a baseline: a real outside edit inside this
+    // window would never be proven (and nothing else sweeps sub-resources), so
+    // the product is looked at once more after the window.
+    scheduleExternalRecheck({ shop, kind: "product", id: productId });
     return NONE;
   }
 
@@ -192,7 +197,11 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
   const emptied: Candidate[] = [];
   for (const [id, source] of params.content) {
     const type = subResourceTypeOfGid(id);
-    if (!type || standDown(id)) continue;
+    if (!type) continue;
+    if (standDown(id)) {
+      scheduleExternalRecheck({ shop, kind: "product", id: productId });
+      continue;
+    }
     if (isClearedSource(source)) {
       emptied.push({ id, type, key: SUB_RESOURCE_KEY[type], value: "", digest: source.digest as string, translatable: false });
       continue;
