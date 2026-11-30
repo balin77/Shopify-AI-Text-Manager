@@ -2589,7 +2589,7 @@ export class ProductSyncService {
     // takes the cache rows that name them.
     const ownedBaselineIds = await (
       await import("./translations/sub-resource-baseline.server")
-    ).collectProductOwnedBaselineIds(db, this.shop, [productId]);
+    ).collectProductOwnedBaselineIds(db, this.shop, [productId], { productsDeletedOnShopify: true });
     await db.$transaction([
       db.contentTranslation.deleteMany({
         where: { shop: this.shop, resourceId: productId },

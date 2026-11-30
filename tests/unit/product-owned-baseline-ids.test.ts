@@ -19,7 +19,7 @@ function tx(over: Record<string, unknown> = {}) {
     },
     productOption: { findMany: vi.fn(async () => [{ id: OPT, values: JSON.stringify([{ id: VAL, name: "x" }, { name: "no id" }]) }]) },
     productMetafield: { findMany: vi.fn(async () => [{ id: MF }, { id: "legacy-numeric-id" }]) },
-    mediaLibraryImage: { findMany: vi.fn(async () => [{ id: M_LIB }]) },
+    mediaLibraryImage: { findMany: vi.fn(async () => [{ id: M_LIB, usageKind: "product" }]) },
     ...over,
   } as never;
 }
@@ -28,6 +28,15 @@ describe("collectProductOwnedBaselineIds", () => {
   it("names the sub-resources and only the media nothing else still uses", async () => {
     const ids = await collectProductOwnedBaselineIds(tx(), "s.myshopify.com", ["gid://shopify/Product/1"]);
     expect(ids.sort()).toEqual([MF, OPT, VAL, M_OWN].sort());
+  });
+
+  it("a REAL delete takes the product's media out of the library (MEASURED 2026-11-30): a cache row that only says `product` no longer keeps the baseline, one with another usage still does", async () => {
+    const real = { productsDeletedOnShopify: true };
+    const ids = await collectProductOwnedBaselineIds(tx(), "s.myshopify.com", ["gid://shopify/Product/1"], real);
+    expect(ids.sort()).toEqual([MF, OPT, VAL, M_OWN, M_LIB].sort());
+    const other = tx({ mediaLibraryImage: { findMany: vi.fn(async () => [{ id: M_LIB, usageKind: "metaobject" }]) } });
+    const kept = await collectProductOwnedBaselineIds(other, "s.myshopify.com", ["gid://shopify/Product/1"], real);
+    expect(kept.sort()).toEqual([MF, OPT, VAL, M_OWN].sort());
   });
 
   it("answers [] for no products and on a failed read (orphans cost rows, never data)", async () => {

@@ -279,7 +279,9 @@ beforeEach(() => {
 describe("the cost of a page", () => {
   it("stays under Shopify's 1000-point single-query ceiling", () => {
     expect(MEDIA_SWEEP_PAGE_SIZE).toBe(250);
-    expect(mediaSweepPageCost()).toBe(752);
+    // MEASURED 24 points for 250 nodes (CP_MESSBERICHT_2026-11-30.md, B3).
+    expect(mediaSweepPageCost()).toBeGreaterThanOrEqual(24);
+    expect(mediaSweepPageCost()).toBe(25);
     expect(mediaSweepPageCost()).toBeLessThan(1000);
   });
 
@@ -304,6 +306,43 @@ describe("the cost of a page", () => {
     expect(byIds).toHaveLength(2);
     for (const q of byIds)
       expect((q.match(/translations\(locale:/g) ?? []).length).toBe(1);
+  });
+});
+
+describe("what an image file without text looks like (MEASURED 2026-11-30)", () => {
+  const EMPTY_SHA =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+  it("a node with no entry (ExternalVideo behind a MediaImage gid), a foreign id and an empty alt WITHOUT a baseline are never evidence and never a baseline", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([]);
+    const reconcile = reconcileSpy();
+    const gw = makeGateway([
+      [
+        { id: mid(1), digest: EMPTY_SHA, value: "" },
+        { id: mid(2) },
+        { id: "gid://shopify/ExternalVideo/3", digest: "x" },
+      ],
+    ]);
+    await sweep(gw.gateway, { reconcile });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(gw.calls.filter((c) => c.kind === "byIds")).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an alt CLEARED outside (empty value, digest moved against a stored baseline) is handed over as a removal-only unit with its EMPTY text", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(mid(1), "old")]);
+    db.productImage.findMany.mockResolvedValue([
+      { mediaId: mid(1), productId: pid(1), product: { title: "P" } },
+    ]);
+    const reconcile = reconcileSpy();
+    const gw = makeGateway([[{ id: mid(1), digest: EMPTY_SHA, value: "" }]]);
+    await sweep(gw.gateway, { reconcile });
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    const content = (reconcile.mock.calls[0] as any[])[0].content as Map<string, any>;
+    expect(content.get(mid(1))).toEqual({ value: "", digest: EMPTY_SHA });
+    // never seeded
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
   });
 });
 

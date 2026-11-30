@@ -359,3 +359,18 @@ Jedes Paket wurde von einem Sonnet-Agenten umgesetzt und von unabhängigen Opus-
 | Paket 7.5 Filter, Shop | **Umgesetzt.** Der Shopname wird nie angefasst. Abschaltbar über `TRANSLATION_DRIFT_VALUE_SURFACES_DISABLED`. |
 | Paket 7.6 `translatable_content/update` | **Nicht abonniert.** Ein Live-Schema-Test (`SHOPIFY_SCHEMA_CHECK=1`) meldet, sobald es das Thema gibt. Der Schema-Proxy war aus der Sandbox nicht erreichbar. |
 | Messung M-a / M-b | **Gebaut, nicht ausgeführt.** Settings → Probes → Translation, Karte „Alt write: webhook and translatable-resource timing“ (nur im Dev-Build). |
+
+### Messungen vom 30.11.2026
+
+Grundlage: [CP_MESSBERICHT_2026-11-30.md](CP_MESSBERICHT_2026-11-30.md). Was sich dadurch geändert hat:
+
+| Punkt | Ergebnis |
+|---|---|
+| M-a / M-b | **Gemessen.** `fileUpdate` und `productUpdateMedia` (je 3/3) und ein reines `metafieldsSet` (2/2) lösen `products/update` aus (2,7 bis 4,0 s). Wert und neue Prüfsumme des Alt-Texts stehen bei der ersten Abfrage (0,3 bis 0,4 s). Die Rücklese-Sicherung (`deferLaggedReadBack`) bleibt, nur noch als Netz. |
+| `MEDIA_IMAGE` | **Gemessen: ganze Bibliothek** (3854 von 3854, auch die 535 ohne Produkt). Eine Seite à 250 kostet 24 Punkte, nicht 752 (Schätzung `mediaSweepPageCost` auf 25 korrigiert, sie begrenzte nichts; Nachtgrenze von 20 Seiten bleibt, ein Shop mit 16 Seiten läuft in einer Nacht durch). Zwei von 3856 IDs sind keine Bilder und werden übersprungen (Test ergänzt). |
+| Leerer Wert | **Annahme widerlegt.** Ein geleerter Text ist kein fehlender Eintrag, sondern `value: ""` mit der Prüfsumme des leeren Texts. Der zweite Beweis der Inhaltsflächen war schon wertbasiert; `holdProvenMoveDigests` schaute nur auf den fehlenden Schlüssel und ist nachgezogen. Neu (Entscheid des Besitzers): Wird ein Bild-Alt (Produktbild, Bibliotheksdatei, Featured-Alt), ein Optionsname, Optionswert oder einzeiliger Metafeldtext ausserhalb geleert, entfernt die App die Übersetzungen, wenn automatisches Übersetzen an ist oder das Löschen bei Änderung des Haupttexts eingeschaltet ist (`cleared-text-removal.server.ts`); sonst bleibt alles stehen. Ein leerer Text geht nie an die KI. |
+| `translationsRemove` | **Lehnt nie ab** (unbekannter Schlüssel und Sprache «xx» ohne Fehler, `translations: null`). Der zweite Aufruf in `removeAcrossLocalesResilient` und seine Zählung in `estimateCalls` sind entfernt. |
+| Wertflächen | Alle neun Typen antworten wie erwartet, jeder Eintrag hat eine Prüfsumme; `SHOP` hat keinen Shop-Namen; nur das veröffentlichte Theme wird geliefert; Kosten hängen an der Knotenzahl (Formel bleibt als vorsichtige Obergrenze). |
+| Webhook `translatable_content` | Nur in `unstable`. Die Fehlermeldung des Live-Tests nennt jetzt eine abgelaufene API-Version als Ursache. |
+| `productDelete` | Nimmt die Produktmedien aus der Bibliothek mit: beim echten Löschen halten Bibliothekseinträge mit Verwendung «Produkt» die Bild-Basislinie nicht mehr fest. |
+| Unbeantwortet | Ob `translatableContent` für `ARTICLE_IMAGE`/`COLLECTION_IMAGE` pagebar ist (Typen existieren), und was die Storefront aus einem übersetzten JSON-Metafeld macht. |

@@ -736,10 +736,10 @@ describe("estimateCalls", () => {
     // seoTitle without seoDescription: the untouched half is read live (one batched call).
     // ...plus one invalidation per translatable resource changed: the product's
     // own fields, two metafields, the option name and the main image alt.
-    // +1: two field cells carry two keys in one removal, which may need a second call.
+    // (two field cells carry two keys in ONE removal: no second call, MEASURED 2026-11-30)
     // +4: each sub-resource and the alt also READ live to record their own
     // baseline (two metafields, the option name, the main image alt).
-    expect(estimateCalls(diff, productColumns)).toBe(15);
+    expect(estimateCalls(diff, productColumns)).toBe(14);
   });
 
   it("counts a metafieldsDelete for cleared metafield cells separately from the set chunk", () => {
@@ -782,8 +782,8 @@ describe("estimateCalls", () => {
       { rowId: "gid://shopify/Page/1", rowType: "page", locale: "", marketId: "", columnId: "field.body", value: "y" },
       { rowId: "gid://shopify/Page/2", rowType: "page", locale: "", marketId: "", columnId: "field.title", value: "z" },
     ];
-    // Page 1 carries two keys (+1 possible second removal call).
-    expect(estimateCalls(diff, BULK_COLUMNS_BY_TYPE.page)).toBe(5);
+    // Page 1 carries two keys in ONE removal (no second call, MEASURED 2026-11-30).
+    expect(estimateCalls(diff, BULK_COLUMNS_BY_TYPE.page)).toBe(4);
   });
 });
 

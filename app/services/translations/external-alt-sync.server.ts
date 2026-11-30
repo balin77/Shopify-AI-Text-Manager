@@ -51,13 +51,23 @@
  *    stamp says a save of ours is in flight - WITHOUT touching its baseline, so
  *    the move is still provable at the next event.
  *
- * NOT MEASURED: whether `fileUpdate` (the write the image manager and the
- * Files API use) fires `products/update` for the product that shows the file.
- * `productUpdateMedia` is relied on to. Where it does not, nothing is lost - the
- * alt is simply not seen by this entrance, and the nightly sweep over
- * MEDIA_IMAGE (translation-drift-media-sweep.server.ts, which hands over to this
- * very function) is what catches it. This module is written so
- * that a negative answer costs nothing.
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B2): `fileUpdate` (3/3)
+ * AND `productUpdateMedia` (3/3) fire `products/update` for the product that
+ * shows the file, 2.7-4.0 s after the write, so this entrance sees an alt
+ * edited with either write. The nightly sweep over MEDIA_IMAGE
+ * (translation-drift-media-sweep.server.ts, which hands over to this very
+ * function) still covers what no webhook reaches (a library file with no
+ * product, a missed delivery). Probe: Settings -> Probes -> Translation
+ * (`kind=altTiming`), re-measurable in one click.
+ *
+ * MEASURED 2026-11-30 (B3 / "leerer Wert"): `translatableContent` of an image
+ * WITHOUT an alt is NOT empty - it lists `{ key: "alt", value: "", digest:
+ * sha256("") }`. A text cleared outside is therefore DISTINGUISHABLE from an
+ * unread node (which has no entry at all). This entrance still never deletes
+ * (`neverPurge`) and never hands an empty text to the AI: removing the
+ * translations of an alt cleared outside is a visible behaviour change the
+ * owner has to decide (KNOWN_ISSUES, "Zu entscheiden"), not something the
+ * detection lacks.
  *
  * Never throws: the sync that calls it has already written its cache.
  */
@@ -82,7 +92,9 @@ import {
   mediaAltLockId,
 } from "./translation-locks.shared";
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import type { TranslationMirror } from "./stale-translation-sync.server";
 import { libraryAltRepairShape } from "./library-alt-repair.server";
+import { clearedEntry, clearedRemovalPolicy, isClearedSource, mayRemoveClearedText } from "./cleared-text-removal.server";
 import { enqueueTranslationRetry } from "./translation-retry.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
 
@@ -198,32 +210,40 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     isTranslationRecentlySaved(marketLayerLockId(mediaId));
 
   const candidates: Array<{ mediaId: string; value: string; digest: string }> = [];
+  // MEASURED 2026-11-30: a text cleared outside is listed with `value: ""` and
+  // the digest of the empty string - provable against a stored baseline (see
+  // cleared-text-removal.server.ts). Never a candidate for the AI, never seeded.
+  const emptied: Array<{ mediaId: string; digest: string }> = [];
   for (const [mediaId, source] of params.content) {
     if (!isMediaImageGid(mediaId) || standDown(mediaId)) continue;
-    // An empty alt has no `translatableContent` entry at all: indistinguishable
-    // from a node that came back unread, so it is never evidence of anything.
+    if (isClearedSource(source)) {
+      emptied.push({ mediaId, digest: source.digest as string });
+      continue;
+    }
     if (!source.digest || !source.value.trim()) continue;
     candidates.push({ mediaId, value: source.value, digest: source.digest });
   }
-  if (candidates.length === 0) return NONE;
+  if (candidates.length === 0 && emptied.length === 0) return NONE;
 
-  const baselines = await loadMediaAltBaselines(shop, candidates.map((c) => c.mediaId), db);
+  const baselines = await loadMediaAltBaselines(shop, [...candidates, ...emptied].map((c) => c.mediaId), db);
   // A failed read: neither act nor write - overwriting an unknown baseline
   // would erase the evidence of a move this look never compared against.
   if (baselines === null) return NONE;
+  const known: ReadonlyMap<string, string> = baselines;
 
   const toSeed = candidates.filter((c) => !baselines.has(c.mediaId));
   const moved = candidates.filter((c) => baselines.has(c.mediaId) && baselines.get(c.mediaId) !== c.digest);
   if (toSeed.length > 0) {
     await seedMediaAltBaselines(shop, toSeed.map((c) => ({ mediaId: c.mediaId, digest: c.digest })), db);
   }
-  if (moved.length === 0) return NONE;
+  const clearedMoved = emptied.filter((c) => baselines.has(c.mediaId) && baselines.get(c.mediaId) !== c.digest);
+  if (moved.length === 0 && clearedMoved.length === 0) return NONE;
 
   const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
   const policy = await loadTranslationChangePolicy(shop);
   // A failed policy read answers DEFAULT_POLICY ("switch off"): advancing the
   // baselines on it would swallow moves the next look could still prove.
-  if (policy === DEFAULT_POLICY) return { ...NONE, moved: moved.length };
+  if (policy === DEFAULT_POLICY) return { ...NONE, moved: moved.length + clearedMoved.length };
 
   /** Record what was SEEN for these media (the move is handed over or owed nothing). */
   const advance = async (list: ReadonlyArray<{ mediaId: string; digest: string }>) => {
@@ -238,6 +258,124 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       }
     }
   };
+
+  /** The repair target of this entrance (one definition for the AI run and the removal-only run). */
+  const buildTarget = (mirror: TranslationMirror, mediaIds: readonly string[], neverPurge: boolean) => {
+    const libShape = lib ? libraryAltRepairShape(mirror as never, params.primaryLocale) : null;
+    return {
+      client: params.client,
+      shop,
+      resourceId: productId,
+      resourceType: libShape ? libShape.resourceType : "Product",
+      contentKind: "product" as const,
+      resourceTitle: params.productTitle || productId,
+      // A PRIVATE run key plus each image's own key (M1): a later save of ANOTHER
+      // image of this product never aborts the run, a later save of one of ITS
+      // images supersedes just that image's entries. A library file is its own
+      // unit: its GID is the lock, as in the library repair.
+      ...(lib
+        ? { lockId: productId, alsoMark: [] as string[], entryLockOf: undefined }
+        : altRepairLocks(productId, mediaIds)),
+      mirror: mirror as never,
+      translateAs: libShape
+        ? libShape.translateAs
+        : { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
+      recheckBeforeWrite: true,
+      // The AI run never deletes (a digest move is not the merchant's intent: not
+      // for an AI failure, not for a re-check that cannot answer). Only the
+      // removal-only run for a PROVEN cleared text may.
+      neverPurge,
+    };
+  };
+
+  /** A text cleared outside: remove its translations where the policy allows it, advance the baseline. */
+  async function removeClearedAlts(): Promise<void> {
+    const record = async (list: ReadonlyArray<{ mediaId: string; digest: string }>) => {
+      for (const item of list) {
+        const previous = known.get(item.mediaId);
+        if (previous !== undefined && previous !== item.digest) {
+          await claimBaselineDigests(shop, item.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: item.digest }, db);
+        }
+      }
+    };
+    if (!mayRemoveClearedText(policy) || foreignLocales.length === 0) {
+      // Nothing may be removed: the translations stay, the baseline records the move.
+      await record(clearedMoved);
+      return;
+    }
+    const unread = new Set(params.unreadLocales);
+    // (media, locale) pairs that HOLD a translation, in any layer: removal is sent only there.
+    const holding = new Map<string, Set<string>>();
+    for (const row of params.translations) {
+      if (!row.altText?.trim()) continue;
+      const set = holding.get(row.mediaId) ?? new Set<string>();
+      set.add(row.locale);
+      holding.set(row.mediaId, set);
+    }
+    const held = new Set<string>();
+    const entries: StaleTranslation[] = [];
+    for (const media of clearedMoved) {
+      for (const locale of foreignLocales) {
+        // A locale nobody could read loses nothing, and its media keeps its baseline (proven again later).
+        if (unread.has(locale)) {
+          held.add(media.mediaId);
+          continue;
+        }
+        if (holding.get(media.mediaId)?.has(locale)) {
+          entries.push(
+            clearedEntry({ resourceId: media.mediaId, resourceType: "MediaImage", key: MEDIA_ALT_KEY, locale, digest: media.digest }),
+          );
+        }
+      }
+    }
+    const toClaim = clearedMoved.filter((m) => !held.has(m.mediaId));
+    const claimedHere = new Map<string, { previous: string; next: string }>();
+    for (const media of toClaim) {
+      const previous = known.get(media.mediaId)!;
+      const result = await claimBaselineDigests(shop, media.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: media.digest }, db);
+      if (result === "won") claimedHere.set(media.mediaId, { previous, next: media.digest });
+      else for (let i = entries.length - 1; i >= 0; i--) if (entries[i].resourceId === media.mediaId) entries.splice(i, 1);
+    }
+    // A held media (a locale unread) is still cleaned in the locales that WERE read; it just keeps its baseline.
+    const mine = entries.filter((e) => claimedHere.has(e.resourceId as string) || held.has(e.resourceId as string));
+    if (mine.length === 0) return;
+    const giveBack = async (mediaIds: Iterable<string>) => {
+      for (const mediaId of mediaIds) {
+        const claim = claimedHere.get(mediaId);
+        if (claim) {
+          await rollbackBaselineClaim(shop, mediaId, { [MEDIA_ALT_KEY]: claim.next }, { [MEDIA_ALT_KEY]: claim.previous }, db);
+        }
+      }
+    };
+    try {
+      const { gateway: _g, mirror } = await targetParts(params);
+      const { repairStaleTranslations } = await import("./stale-translation-sync.server");
+      const target = buildTarget(mirror, [...new Set(mine.map((e) => e.resourceId as string))], false);
+      markTranslationSaved(target.lockId);
+      for (const id of target.alsoMark) markTranslationSaved(id);
+      const outcome = await repairStaleTranslations(target as never, mine, clearedRemovalPolicy(policy), {
+        keys: [MEDIA_ALT_KEY],
+        locales: [...new Set(mine.map((e) => e.locale))],
+      });
+      // Only CONFIRMED removals count (echo or re-read): anything short of that hands the claim back.
+      if (outcome.removed < mine.length) await giveBack(new Set(mine.map((e) => e.resourceId as string)));
+    } catch (error: unknown) {
+      logger.warn("[ExternalAlt] The removal of a cleared alt's translations failed - claims handed back", {
+        context: "ExternalAlt",
+        shop,
+        productId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await giveBack(claimedHere.keys());
+    }
+  }
+
+  // A text CLEARED outside: removal only (no AI, no limit, no managed gate),
+  // under the policy's permission (see cleared-text-removal.server.ts).
+  if (clearedMoved.length > 0) {
+    await removeClearedAlts();
+    if (moved.length === 0) return { ...NONE, moved: clearedMoved.length };
+  }
 
   // The switch is OFF: a change seen now must not be replayed as fresh evidence
   // the day it is switched on, so the baseline records it and nothing happens.
@@ -308,32 +446,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     }
   }
 
-  // A library file's target is the library repair's shape (one definition,
-  // including the prompt context), not a second copy of it.
-  const libShape = lib ? libraryAltRepairShape(mirror, params.primaryLocale) : null;
-  const repairTarget = (mediaIds: readonly string[]) => ({
-    client: params.client,
-    shop,
-    resourceId: productId,
-    resourceType: libShape ? libShape.resourceType : "Product",
-    contentKind: "product" as const,
-    resourceTitle: params.productTitle || productId,
-    // A PRIVATE run key plus each image's own key (M1): a later save of ANOTHER
-    // image of this product never aborts the run, a later save of one of ITS
-    // images supersedes just that image's entries. A library file is its own
-    // unit: its GID is the lock, as in the library repair.
-    ...(lib
-      ? { lockId: productId, alsoMark: [] as string[], entryLockOf: undefined }
-      : altRepairLocks(productId, mediaIds)),
-    mirror,
-    translateAs: libShape
-      ? libShape.translateAs
-      : { kind: "values" as const, context: "product image alt texts", sourceLocale: params.primaryLocale },
-    recheckBeforeWrite: true,
-    // This entrance sees a digest move, not the merchant's intent: it never
-    // deletes - not for an AI failure, not for a re-check that cannot answer.
-    neverPurge: true,
-  });
+  const repairTarget = (mediaIds: readonly string[]) => buildTarget(mirror, mediaIds, true);
 
   const movedMedia = (mediaId: string) => moved.find((m) => m.mediaId === mediaId)!;
   const finishAdvance = async () => {

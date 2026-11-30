@@ -140,12 +140,22 @@ export async function seedSubResourceBaselines(
  * otherwise live on as orphans. A medium is left out while any OTHER
  * `ProductImage` row (another product) or a media-library cache row still
  * names it, because the sweep that owns that file keeps using its baseline.
+ *
+ * `productsDeletedOnShopify` (default false: the old, conservative rule) is for
+ * a delete that REALLY happened in Shopify (the products/delete webhook, the
+ * app's own delete). MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md):
+ * `productDelete` takes the product's media out of the file library too, so a
+ * library cache row that only says `usageKind: "product"` describes a file that
+ * is gone with the product and no longer keeps the baseline; a row with another
+ * usage still does. The plan-cap cleanup keeps the products in Shopify and so
+ * must NOT pass it: those images still exist and keep their baseline (rule one).
  * Never throws: a failed read answers `[]` (orphans cost rows, never data).
  */
 export async function collectProductOwnedBaselineIds(
   tx: Pick<Db, "productImage" | "productOption" | "productMetafield" | "mediaLibraryImage">,
   shop: string,
   productIds: readonly string[],
+  opts: { productsDeletedOnShopify?: boolean } = {},
 ): Promise<string[]> {
   if (productIds.length === 0) return [];
   try {
@@ -181,11 +191,14 @@ export async function collectProductOwnedBaselineIds(
           where: { mediaId: { in: media }, productId: { notIn: ids }, product: { shop } },
           select: { mediaId: true },
         }),
-        tx.mediaLibraryImage.findMany({ where: { shop, id: { in: media } }, select: { id: true } }),
+        tx.mediaLibraryImage.findMany({ where: { shop, id: { in: media } }, select: { id: true, usageKind: true } }),
       ]);
       const keep = new Set<string>([
         ...(elsewhere as Array<{ mediaId: string | null }>).map((r) => r.mediaId ?? ""),
-        ...(library as Array<{ id: string }>).map((r) => r.id),
+        ...(library as Array<{ id: string; usageKind?: string | null }>)
+          // A cache row that only says "product" names a file the deleted product took along.
+          .filter((r) => !(opts.productsDeletedOnShopify && r.usageKind === "product"))
+          .map((r) => r.id),
       ]);
       ownedMedia = media.filter((id) => !keep.has(id));
     }

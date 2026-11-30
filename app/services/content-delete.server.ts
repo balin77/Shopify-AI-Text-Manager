@@ -59,7 +59,7 @@ export async function purgeContentFromCache(
     resource === "product"
       ? await (
           await import("./translations/sub-resource-baseline.server")
-        ).collectProductOwnedBaselineIds(db, shop, [gid])
+        ).collectProductOwnedBaselineIds(db, shop, [gid], { productsDeletedOnShopify: true })
       : [];
 
   await db.$transaction(async (tx) => {

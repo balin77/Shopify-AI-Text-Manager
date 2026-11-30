@@ -14,7 +14,12 @@
  * request has to block for the 60 s webhook window; rows sent BEFORE the restore
  * can only come from the probe's first write, later ones are ambiguous.
  *
- * NOT measured until the owner reports the output (see CLAUDE.md).
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B1/B2): M-a - `fileUpdate`
+ * (3/3) and `productUpdateMedia` (3/3) both fire `products/update`, 2.7-4.0 s
+ * after the write (a plain `metafieldsSet` fires it too, 2/2); M-b - value AND
+ * new digest of key `alt` are already there at the FIRST read, 0.3-0.4 s after
+ * the write, with both writers. The probe stays so a later API version can be
+ * re-measured in one click.
  */
 import { data as json } from "react-router";
 import { logger } from "~/utils/logger.server";

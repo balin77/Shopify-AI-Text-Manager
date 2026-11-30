@@ -2390,9 +2390,6 @@ export function estimateCalls(
           (columnId === "field.seoTitle" || columnId === "field.seoDescription") && value === "",
       );
       calls += 1 + (clearsSeo ? 1 : 0) + PRIMARY_INVALIDATION_CALLS;
-      // Several translatable keys in one removal may need the ONE second call
-      // (`removeAcrossLocalesResilient`), like every other row type.
-      if (entries.filter(([columnId]) => columnById.get(columnId)?.kind === "field").length > 1) calls += 1;
       continue;
     }
     if (group.rowType !== "product") {
@@ -2408,26 +2405,17 @@ export function estimateCalls(
         calls += 2;
       }
       // ...and the row's own translatable fields invalidate once per resource
-      // (+1 for the possible second call when several keys are carried).
+      // (ONE call however many keys it carries: MEASURED 2026-11-30 that
+      // `translationsRemove` never answers a key-naming error, so there is no
+      // second call).
       calls += PRIMARY_INVALIDATION_CALLS;
       // An image row's alt records its own baseline with one live read.
       if (group.rowType === "image") calls += 1;
-      // Metaobject fields (kind "mofield") are invalidated like fields: several
-      // keys in one removal may need the ONE second call.
-      if (
-        entries.filter(([columnId]) => {
-          const kind = columnById.get(columnId)?.kind;
-          return kind === "field" || kind === "mofield";
-        }).length > 1
-      ) {
-        calls += 1;
-      }
       continue;
     }
     let base = 0;
     let metafieldSets = 0;
     let metafieldDeletes = 0;
-    let fieldCells = 0;
     let optionInvalidations = 0;
     let imageAlt = 0;
     // The three single-variant cells share ONE productVariantsBulkUpdate, so
@@ -2443,7 +2431,6 @@ export function estimateCalls(
       switch (column.kind) {
         case "field":
           base = 1;
-          fieldCells += 1;
           break;
         case "metafield":
           if (value === "") metafieldDeletes += 1;
@@ -2473,9 +2460,6 @@ export function estimateCalls(
     // product's own fields, each metafield, each option and (estimated, like a
     // cleared values cell) each option value, and the main image's alt.
     calls +=
-      // A resource whose invalidation carries several keys may need ONE second
-      // call when Shopify names a refused key (removeAcrossLocalesResilient).
-      (fieldCells > 1 ? 1 : 0) +
       base * PRIMARY_INVALIDATION_CALLS +
       (metafieldSets + metafieldDeletes) * SUB_RESOURCE_INVALIDATION_CALLS +
       optionInvalidations * SUB_RESOURCE_INVALIDATION_CALLS +

@@ -313,6 +313,34 @@ describe("scanValueSurfaces - the engine", () => {
     expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
   });
 
+  it("a field CLEARED on Shopify (listed with value \"\" and the digest of the empty string, MEASURED 2026-11-30) is a removal, never a fill: the baseline is not advanced to it and the empty text is handed over as empty", async () => {
+    const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baselineOf("gid://shopify/Metaobject/1", { [KEY]: OLD })]);
+    const { gateway } = fakeGateway({
+      METAOBJECT: [
+        {
+          resourceId: "gid://shopify/Metaobject/1",
+          content: [{ key: KEY, value: "", digest: EMPTY_SHA }],
+          translated: { de: { [KEY]: { value: "Hallo", outdated: false } } },
+        },
+      ],
+    });
+    const reconcile = reconcileFn();
+
+    await scanValueSurfaces({ ...base, gateway, reconcile, surfaces: [testSurface()] });
+
+    // The empty text is never a baseline: the overlay keeps the digest of the last real text.
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+    for (const call of reconcile.mock.calls as any[]) {
+      const primary = call[0].primaryContent as Record<string, { value: string }>;
+      expect(primary[KEY].value).toBe("");
+    }
+    // Nothing is filled into the language that holds nothing (fr).
+    expect(
+      (reconcile.mock.calls as any[]).flatMap((call) => call[0].translations).filter((row: any) => row.locale === "fr" && row.value),
+    ).toEqual([]);
+  });
+
   it("keys a surface ignores never reach the baseline or the repair", async () => {
     db.primaryDigestBaseline.findMany.mockResolvedValue([
       baselineOf("gid://shopify/Metaobject/1", { [KEY]: NEW, link: OLD }),

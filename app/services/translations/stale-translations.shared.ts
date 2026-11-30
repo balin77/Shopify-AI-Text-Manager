@@ -37,11 +37,12 @@
  *     against the new source in between, Shopify reports `false` and we leave
  *     it alone — which is why this is checked in addition to the digest.
  *
- *  2. **The primary value is gone.** `translatableContent` only lists keys
- *     that HAVE a primary value (CLAUDE.md: the trap that produced the wrong
- *     "collection images are not translatable" invariant). So a key that has a
- *     translation but no entry in `translatableContent` is a field the
- *     merchant CLEARED — and Shopify does not always flag that as outdated,
+ *  2. **The primary value is gone.** A key that has a translation but is
+ *     missing from `translatableContent` - or, MEASURED 2026-11-30, is listed
+ *     with an EMPTY value (the digest of the empty string) - is a field the
+ *     merchant CLEARED (an absent list as a whole is still no evidence: the
+ *     trap that produced the wrong "collection images are not translatable"
+ *     invariant) — and Shopify does not always flag that as outdated,
  *     which is exactly the case that used to leave orphan translations behind
  *     ("wird ein Eintrag in der Hauptsprache gelöscht, bleibt die Übersetzung
  *     stehen"). This rule is deliberately limited to the keys this app
@@ -155,8 +156,10 @@ export function digestBaselineKey(locale: string, key: string): string {
  * already PROVEN keeps its previous digest until something decides it:
  *
  * - Shopify flags the translation `outdated` (the first entrance's signal), or
- * - the primary key is gone from `translatableContent` and is one this app
- *   manages (the "cleared" signal).
+ * - the primary key is gone from `translatableContent` OR is listed with an
+ *   empty value (MEASURED 2026-11-30: a cleared field is listed as `value: ""`
+ *   with the digest of the empty string), and is one this app manages (the
+ *   "cleared" signal).
  *
  * Anything else advances as before, in particular a translation Shopify no
  * longer reports as outdated (re-translated by hand: it describes the new
@@ -165,6 +168,18 @@ export function digestBaselineKey(locale: string, key: string): string {
  * repair (the sweep, a webhook, an editor save) rewrites the row with the new
  * digest, or deletes it, which is what ends the hold.
  */
+/**
+ * A primary field counts as CLEARED when Shopify lists no entry for the key OR
+ * lists it with an empty value. MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md,
+ * "leerer Wert"): an emptied field is NOT omitted from `translatableContent` -
+ * it comes back as `{ value: "", digest: sha256("") }` (an image without alt,
+ * `product_type: ""`). The omitted key stays covered (older answer shapes, and
+ * the gate's second signal never depended on which of the two it was).
+ */
+export function isPrimaryCleared(entry: PrimaryContentEntry | undefined): boolean {
+  return !entry || !(entry.value ?? "").trim();
+}
+
 export function holdProvenMoveDigests<
   T extends { key: string; locale: string; marketId?: string; digest?: string | null; outdated?: boolean },
 >(
@@ -179,7 +194,7 @@ export function holdProvenMoveDigests<
     if (!previous) return row;
     const current = primaryContent[row.key]?.digest ?? row.digest ?? null;
     if (current === previous) return row;
-    const cleared = primaryKnown && !primaryContent[row.key] && MANAGED_TRANSLATION_KEYS.has(row.key);
+    const cleared = primaryKnown && isPrimaryCleared(primaryContent[row.key]) && MANAGED_TRANSLATION_KEYS.has(row.key);
     if (row.outdated === true || cleared) return { ...row, digest: previous };
     return row;
   });

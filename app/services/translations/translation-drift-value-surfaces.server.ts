@@ -52,11 +52,20 @@
  * - A failed read of anything is reported (`failedTypes`), never read as
  *   "nothing changed".
  *
- * NOT MEASURED: that `translatableResources` answers for METAOBJECT, LINK, the
- * theme types, FILTER and SHOP with the shape asked for here (LINK is measured
- * for the flat sweep, see CLAUDE.md on menus; the others are the shape the
- * theme and flat-domain syncs already read, but not through this query), and
- * what a theme update does to a resource's digests.
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B4): all nine types answer
+ * with the asked shape and EVERY entry carries a `digest` (METAOBJECT `label`,
+ * LINK `title`, the five theme types, FILTER `label`, SHOP). Cost per page
+ * (`first: 10`): requested 14 with one locale alias and 26 with four, and the
+ * actual cost follows the number of NODES, not of `translatableContent` entries
+ * (LOCALE_CONTENT with 4711 entries: actual 4 / 6). The estimate below
+ * (`2 + nodes * (2 + locales)`) is therefore a pessimistic bound and is kept
+ * on purpose: it was measured only at 10 nodes, never at the 100-node page.
+ * SHOP lists only `meta_title` (SINGLE_LINE) and `meta_description`
+ * (MULTI_LINE) - NO shop-name key, so the shop-name rule below never fires on
+ * API 2026-07 (kept as a guard for a later version). Theme resources: only the
+ * MAIN theme's are listed (`?theme_id=<main>`), so a translation of an
+ * UNPUBLISHED theme is never seen by this sweep. NOT measured: what a theme
+ * update does to a resource's digests.
  */
 
 import { createHash } from "node:crypto";
@@ -446,7 +455,9 @@ export const THEME_SURFACE: ValueSurface = {
             (row) => !wantedTheme || row.themeId === wantedTheme || row.themeId === "",
           );
           if (rows.length === 0) continue;
-          // ASSUMPTION, NOT MEASURED: a key belongs to exactly ONE theme group
+          // MEASURED on one shop 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B4:
+          // 4889 theme keys, none in more than one resource; keys carry a hash
+          // suffix): a key belongs to exactly ONE theme group
           // (the group `getGroupIdForKey` derives from the key pattern, which is
           // how the sync fills ThemeContent). If two cached rows of one resource
           // listed the same key, the later one would win here and the mirror
@@ -671,8 +682,10 @@ export async function scanValueSurfaces(params: {
           }
           primaryContent[entry.key] = { value, digest: entry.digest };
         }
-        // An empty `translatableContent` is indistinguishable from "every field
-        // cleared" (CLAUDE.md): skipped, and no baseline is written from it.
+        // An EMPTY `translatableContent` LIST is still no evidence (a node that
+        // came back unread): skipped, and no baseline is written from it. A
+        // field cleared on Shopify is NOT an empty list but an entry with
+        // `value: ""` (MEASURED 2026-11-30) and is handled per entry below.
         if (Object.keys(primaryContent).length === 0) continue;
 
         const translations = collectTranslations(node).filter((row) => !ignored.has(row.key));

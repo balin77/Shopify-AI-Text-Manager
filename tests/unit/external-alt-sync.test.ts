@@ -46,7 +46,7 @@ const { db, policy, repairs, states, gate } = vi.hoisted(() => {
     repairs: [] as Array<{ target: any; entries: any[] }>,
     // locale -> mediaId -> state; `null` answers = unreadable
     states: { byLocale: {} as Record<string, Record<string, { value: string; outdated: boolean | null }> | null> },
-    gate: { refusal: null as string | null },
+    gate: { refusal: null as string | null, removeUnconfirmed: false },
   };
 });
 
@@ -69,6 +69,9 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
     ...actual,
     repairStaleTranslations: vi.fn(async (target: any, entries: any[]) => {
       repairs.push({ target, entries });
+      if (entries.length > 0 && entries.every((e: any) => e.reason === "primary-empty")) {
+        return { removed: gate.removeUnconfirmed ? 0 : entries.length, retranslating: 0 };
+      }
       return { removed: 0, retranslating: entries.length, taskId: `task-${repairs.length}` };
     }),
     localeStatesOnShopify: vi.fn(async (_gw: unknown, ids: string[], locale: string) => {
@@ -119,6 +122,8 @@ beforeEach(() => {
   repairs.length = 0;
   states.byLocale = {};
   gate.refusal = null;
+  gate.removeUnconfirmed = false;
+  policy.purgeUnreconciledSurfaces = false;
   policyRead.failed = false;
   policy.autoTranslateExternalChanges = true;
   policy.autoTranslateDailyLimit = null;
@@ -165,6 +170,91 @@ describe("rule one - no stored digest, no evidence", () => {
     await reconcileExternalAltChanges(params({ content: new Map([[M1, { value: "", digest: null }]]) }));
     expect(repairs).toEqual([]);
     expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("a text CLEARED outside (MEASURED 2026-11-30: listed with value \"\" and the digest of the empty string)", () => {
+  const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const cleared = () => params({ content: new Map([[M1, { value: "", digest: EMPTY_SHA }]]) });
+  const held = [
+    { mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: true },
+    { mediaId: M1, locale: "fr", altText: "Ancien alt", marketId: "", outdated: false },
+  ];
+  const removalRuns = () => repairs.filter((r) => r.entries.every((e: any) => e.reason === "primary-empty"));
+
+  it("auto-translate on: the translations are removed, claimed first, with no AI, no limit unit, no neverPurge", async () => {
+    policy.autoTranslateDailyLimit = 100;
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    expect(removalRuns()).toHaveLength(1);
+    const run = removalRuns()[0];
+    expect(run.entries.map((e: any) => [e.locale, e.primaryValue, e.resourceId])).toEqual([
+      ["en", "", M1],
+      ["fr", "", M1],
+    ]);
+    expect(run.target.neverPurge).toBe(false);
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+    expect(db.autoTranslateFillBudget.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("auto-translate off + delete-on-change on: removed", async () => {
+    policy.autoTranslateExternalChanges = false;
+    policy.purgeUnreconciledSurfaces = true;
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    expect(removalRuns()).toHaveLength(1);
+    // the repair's own permission question: the merchant's stored answer
+    const { clearedRemovalPolicy } = await import("../../app/services/translations/cleared-text-removal.server");
+    expect(clearedRemovalPolicy(policy as never).purgeOnPrimaryChange).toBe(true);
+  });
+
+  it("both off: the translations stay and only the baseline moves", async () => {
+    policy.autoTranslateExternalChanges = false;
+    policy.purgeUnreconciledSurfaces = false;
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("no stored baseline: nothing is removed and no baseline is written for the empty text", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([]);
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a MISSING key or an empty list is no evidence: nothing is removed", async () => {
+    await reconcileExternalAltChanges({ ...params({ content: new Map([[M1, { value: "", digest: null }]]) }), translations: held });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a locale whose read failed loses nothing and its baseline is held", async () => {
+    await reconcileExternalAltChanges({ ...cleared(), translations: held, unreadLocales: ["fr"] });
+    expect(removalRuns()[0].entries.map((e: any) => e.locale)).toEqual(["en"]);
+    // held: no claim at all
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an UNCONFIRMED removal hands the claim back", async () => {
+    gate.removeUnconfirmed = true;
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].data.digests).toEqual({ alt: EMPTY_SHA });
+    expect(calls[1][0]).toMatchObject({ where: { digests: { equals: { alt: EMPTY_SHA } } }, data: { digests: { alt: "D-old" } } });
+  });
+
+  it("the empty text never reaches the AI: no run carries a fill or a translate entry", async () => {
+    await reconcileExternalAltChanges({ ...cleared(), translations: [] });
+    expect(repairs.filter((r) => r.entries.some((e: any) => e.filled || e.reason !== "primary-empty"))).toEqual([]);
+  });
+
+  it("a save of ours in flight stands the entrance down", async () => {
+    markTranslationSaved(altTextSyncShieldId(PRODUCT));
+    await reconcileExternalAltChanges({ ...cleared(), translations: held });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
   });
 });
 

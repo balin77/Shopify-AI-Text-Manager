@@ -46,7 +46,7 @@ const { db, policy, repairs, states, gate } = vi.hoisted(() => {
     repairs: [] as Array<{ target: any; entries: any[]; scope: any }>,
     // key -> locale -> id -> state; `null` answers = unreadable
     states: { byLocale: {} as Record<string, Record<string, { value: string; outdated: boolean | null }> | null> },
-    gate: { refusal: null as string | null },
+    gate: { refusal: null as string | null, removeUnconfirmed: false },
   };
 });
 
@@ -67,6 +67,9 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
     ...actual,
     repairStaleTranslations: vi.fn(async (target: any, entries: any[], _policy: unknown, scope: any) => {
       repairs.push({ target, entries: [...entries], scope });
+      if (entries.length > 0 && entries.every((e: any) => e.reason === "primary-empty")) {
+        return { removed: gate.removeUnconfirmed ? 0 : entries.length, retranslating: 0 };
+      }
       return { removed: 0, retranslating: entries.length, taskId: `task-${repairs.length}` };
     }),
     localeStatesOnShopify: vi.fn(async (_gw: unknown, ids: string[], locale: string) => {
@@ -121,6 +124,8 @@ beforeEach(() => {
   repairs.length = 0;
   states.byLocale = {};
   gate.refusal = null;
+  gate.removeUnconfirmed = false;
+  policy.purgeUnreconciledSurfaces = false;
   policy.autoTranslateExternalChanges = true;
   policy.autoTranslateDailyLimit = null;
   db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(OPT, "name", "D-old")]);
@@ -173,6 +178,84 @@ describe("rule one - no stored digest, no evidence", () => {
 
   it("an EMPTY value is never evidence", async () => {
     await reconcileExternalSubResourceChanges(params({ content: new Map([[OPT, { value: "", digest: null }]]) }));
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("a text CLEARED outside (MEASURED 2026-11-30: listed with value \"\" and the digest of the empty string)", () => {
+  const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const cleared = () => params({ content: new Map([[OPT, { value: "", digest: EMPTY_SHA }]]) });
+  const held = () => [
+    { resourceId: OPT, key: "name", locale: "en", value: "Size", marketId: "", outdated: true },
+    { resourceId: OPT, key: "name", locale: "fr", value: "Taille", marketId: "", outdated: false },
+  ];
+  const removalRuns = () => repairs.filter((r) => r.entries.every((e: any) => e.reason === "primary-empty"));
+
+  it("auto-translate on: removed, claimed first, no AI, no limit unit, no neverPurge", async () => {
+    policy.autoTranslateDailyLimit = 100;
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
+    expect(removalRuns()).toHaveLength(1);
+    expect(removalRuns()[0].entries.map((e: any) => [e.locale, e.primaryValue, e.resourceId, e.resourceType, e.key])).toEqual([
+      ["en", "", OPT, "ProductOption", "name"],
+      ["fr", "", OPT, "ProductOption", "name"],
+    ]);
+    expect(removalRuns()[0].target.neverPurge).toBe(false);
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+    expect(db.autoTranslateFillBudget.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("auto-translate off + delete-on-change on: removed", async () => {
+    policy.autoTranslateExternalChanges = false;
+    policy.purgeUnreconciledSurfaces = true;
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
+    expect(removalRuns()).toHaveLength(1);
+  });
+
+  it("both off: the translations stay and only the baseline moves", async () => {
+    policy.autoTranslateExternalChanges = false;
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("no stored baseline: nothing is removed, nothing is seeded from the empty text", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([]);
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).not.toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a MISSING key (no digest) is no evidence", async () => {
+    await reconcileExternalSubResourceChanges({ ...params({ content: new Map([[OPT, { value: "", digest: null }]]) }), translations: held() });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("a locale whose read failed loses nothing and the baseline is held", async () => {
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held(), unreadLocales: ["fr"] });
+    expect(removalRuns()[0].entries.map((e: any) => e.locale)).toEqual(["en"]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("an UNCONFIRMED removal hands the claim back", async () => {
+    gate.removeUnconfirmed = true;
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0]).toMatchObject({ where: { digests: { equals: { name: EMPTY_SHA } } }, data: { digests: { name: "D-old" } } });
+  });
+
+  it("the empty text never reaches the AI", async () => {
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: [] });
+    expect(repairs.filter((r) => r.entries.some((e: any) => e.filled || e.reason !== "primary-empty"))).toEqual([]);
+  });
+
+  it("a save of ours in flight stands the entrance down", async () => {
+    markTranslationSaved(subResourceLockId(PRODUCT));
+    await reconcileExternalSubResourceChanges({ ...cleared(), translations: held() });
     expect(repairs).toEqual([]);
     expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
   });

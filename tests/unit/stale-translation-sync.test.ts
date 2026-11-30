@@ -1334,6 +1334,24 @@ describe("in-app primary save (reconcileAfterPrimarySave)", () => {
     ]);
   });
 
+  it("removes a translation whose primary value is LISTED empty (MEASURED 2026-11-30) and never sends the empty text to the AI", async () => {
+    shopifyHas = { de: ["body_html"] };
+    primaryContent = {
+      [PAGE]: {
+        title: { value: "About us", digest: NEW },
+        body_html: { value: "", digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+      },
+    };
+    db.contentTranslation.findMany.mockResolvedValue([{ resourceId: PAGE, key: "body_html", locale: "de" }]);
+    const result = await reconcileAfterPrimarySave(saveParams());
+    await awaitDetachedRetranslations();
+
+    expect(result.removed).toBe(1);
+    expect(shopify.removeCalls).toEqual([{ keys: ["body_html"], locale: "de" }]);
+    // Only the key that HAS a text is translated.
+    expect(shopify.registerCalls.every((c) => c.key === "title")).toBe(true);
+  });
+
   it("does nothing when auto-translate is off — the caller's own purge is the repair", async () => {
     // Both paths must be mutually exclusive at BOTH ends: a second
     // translationsRemove for rows that are already gone echoes nothing back and
@@ -4291,6 +4309,63 @@ describe("featured-image alt of a collection / article reconciled from outside (
 
     expect(shopify.registerCalls.map((c) => `${c.locale}:${c.key}`)).toEqual(["de:alt"]);
     expect(shopify.removeCalls).toEqual([]);
+  });
+
+  describe("an alt CLEARED outside (MEASURED 2026-11-30: listed with value \"\" and the digest of the empty string)", () => {
+    const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const clearedRun = (over: Record<string, unknown> = {}) =>
+      run({
+        client: imageHolding({ de: ["alt"], fr: ["alt"] }),
+        primaryContent: { alt: { value: "", digest: EMPTY_SHA } },
+        rows: [
+          { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: false },
+          { key: "alt", value: "Vieille image", locale: "fr", marketId: "", outdated: false },
+        ],
+        ...over,
+      });
+
+    it("auto-translate on: removed on the IMAGE, never sent to the AI", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await clearedRun();
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls.map((c) => `${c.locale}:${c.keys.join(",")}`).sort()).toEqual(["de:alt", "fr:alt"]);
+      expect(shopify.registerCalls).toEqual([]);
+      expect(ai.translateValues).not.toHaveBeenCalled();
+    });
+
+    it("auto-translate off + delete-on-change for unreconciled surfaces on: removed", async () => {
+      policy.autoTranslateExternalChanges = false;
+      (policy as any).purgeUnreconciledSurfaces = true;
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await clearedRun();
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls.length).toBeGreaterThan(0);
+      expect(shopify.registerCalls).toEqual([]);
+      (policy as any).purgeUnreconciledSurfaces = false;
+    });
+
+    it("both off: the translations stay", async () => {
+      policy.autoTranslateExternalChanges = false;
+      (policy as any).purgeUnreconciledSurfaces = false;
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await clearedRun();
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("no stored baseline: nothing is removed (rule one)", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
+      await clearedRun();
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("a MISSING key is no evidence: nothing is removed", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await clearedRun({ primaryContent: {} });
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+    });
   });
 
   it("an unchanged alt costs nothing and writes nothing", async () => {

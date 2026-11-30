@@ -410,9 +410,10 @@ export async function scanTranslationDrift(params: {
           primaryContent[entry.key] = { value: entry.value ?? "", digest: entry.digest };
         }
         // Nothing readable came back for this resource. An empty
-        // `translatableContent` is indistinguishable from "every field was
-        // cleared" (CLAUDE.md), so it is skipped rather than acted on — and no
-        // baseline is written from it either.
+        // `translatableContent` LIST is indistinguishable from an unread node, so
+        // it is skipped rather than acted on - and no baseline is written from it
+        // either. (A field cleared on Shopify is NOT an empty list but an entry
+        // with `value: ""`, MEASURED 2026-11-30; that is handled per key.)
         if (Object.keys(primaryContent).length === 0) continue;
 
         const translations = collectTranslations(node);

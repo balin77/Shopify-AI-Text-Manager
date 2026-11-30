@@ -55,13 +55,17 @@
  *  - A save of ours in flight (the repair lock, the sync shield, a sub-resource
  *    GID's own mark) stands the entrance down WITHOUT touching a baseline.
  *
- * NOT MEASURED: that a change of ONLY a metafield (or only an option) fires
- * `products/update` - an option edit is a product edit and is relied on to, a
- * metafield write is not known to. Where it does not, nothing is lost: the
- * change is simply not seen by this entrance, and the next product event (or a
- * reload of the product) is what first sees it. A negative answer costs
- * nothing. Also not measured: whether `translatableContent` of a Metafield /
- * ProductOptionValue carries the digest the way the content surfaces' does.
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B2/B5): a write of ONLY a
+ * metafield (`metafieldsSet`, 2/2) fires `products/update` (3.3 and 3.7 s
+ * later), and an option edit is a product edit, so this entrance sees both.
+ * Option, option value and a single-line text metafield carry a `digest` in
+ * `translatableContent` (6/6 samples, test product and real product), and the
+ * digest is the SHA-256 of the UTF-8 value. `translationsRegister` /
+ * `translationsRemove` fire no `products/update` of their own (weak evidence:
+ * one time window). Also MEASURED: a cleared text is listed with `value: ""`
+ * and the digest of the empty string, so it is distinguishable from an unread
+ * node; this entrance still never deletes (`neverPurge`) and never sends an
+ * empty text to the AI (KNOWN_ISSUES, "Zu entscheiden").
  *
  * Never throws: the sync that calls it has already written its cache.
  */
@@ -85,6 +89,7 @@ import {
   subResourceSyncShieldId,
 } from "./translation-locks.shared";
 import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import { clearedEntry, clearedRemovalPolicy, isClearedSource, mayRemoveClearedText } from "./cleared-text-removal.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
 import { isBatchTranslatableValueType } from "../metaobject-fields.shared";
 
@@ -171,11 +176,20 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
   const standDown = (id: string) => isTranslationRecentlySaved(id) || isTranslationRecentlySaved(marketLayerLockId(id));
 
   const candidates: Candidate[] = [];
+  // MEASURED 2026-11-30: a text cleared outside is listed with `value: ""` and
+  // the digest of the empty string - provable against a stored baseline (see
+  // cleared-text-removal.server.ts). Never a candidate for the AI, never seeded.
+  const emptied: Candidate[] = [];
   for (const [id, source] of params.content) {
     const type = subResourceTypeOfGid(id);
     if (!type || standDown(id)) continue;
-    // An empty value has no `translatableContent` entry at all: indistinguishable
-    // from a node that came back unread, so it is never evidence of anything.
+    if (isClearedSource(source)) {
+      emptied.push({ id, type, key: SUB_RESOURCE_KEY[type], value: "", digest: source.digest as string, translatable: false });
+      continue;
+    }
+    // MEASURED 2026-11-30: an empty value IS listed (`value: ""`, digest of the
+    // empty string). It is still never translated and never a baseline here:
+    // this entrance only fills / refreshes and never deletes (see the header).
     if (!source.digest || !source.value.trim()) continue;
     candidates.push({
       id,
@@ -188,10 +202,10 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
       translatable: type === "Metafield" ? isBatchTranslatableValueType(params.metafieldTypes.get(id) ?? "") : true,
     });
   }
-  if (candidates.length === 0) return NONE;
+  if (candidates.length === 0 && emptied.length === 0) return NONE;
 
   const { db } = await import("../../db.server");
-  const baselines = await loadSubResourceBaselines(shop, candidates.map((c) => c.id), db);
+  const baselines = await loadSubResourceBaselines(shop, [...candidates, ...emptied].map((c) => c.id), db);
   // A failed read: neither act nor write - overwriting an unknown baseline
   // would erase the evidence of a move this look never compared against.
   if (baselines === null) return NONE;
@@ -221,13 +235,14 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
     }
   };
   if (toSeed.length > 0) await seedFirst(toSeed);
-  if (moved.length === 0) return NONE;
+  const clearedMoved = emptied.filter((c) => storedDigest(c) !== undefined && storedDigest(c) !== c.digest);
+  if (moved.length === 0 && clearedMoved.length === 0) return NONE;
 
   const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
   const policy = await loadTranslationChangePolicy(shop);
   // A failed policy read answers DEFAULT_POLICY ("switch off"): advancing the
   // baselines on it would swallow moves the next look could still prove.
-  if (policy === DEFAULT_POLICY) return { ...NONE, moved: moved.length };
+  if (policy === DEFAULT_POLICY) return { ...NONE, moved: moved.length + clearedMoved.length };
 
   /** Record what was SEEN for these (the move is handed over or owed nothing). */
   const advance = async (list: readonly Candidate[]) => {
@@ -240,6 +255,86 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
       }
     }
   };
+
+  /** A text cleared outside: remove its translations where the policy allows it, advance the baseline. */
+  async function removeClearedTexts(): Promise<void> {
+    if (!mayRemoveClearedText(policy) || foreignLocales.length === 0) {
+      // Nothing may be removed: the translations stay, the baseline records the move.
+      await advance(clearedMoved);
+      return;
+    }
+    const unread = new Set(params.unreadLocales);
+    // (resource, locale) pairs that HOLD a translation, in any layer: removal is sent only there.
+    const holding = new Map<string, Set<string>>();
+    for (const row of params.translations) {
+      if (!row.value?.trim()) continue;
+      const set = holding.get(row.resourceId) ?? new Set<string>();
+      set.add(row.locale);
+      holding.set(row.resourceId, set);
+    }
+    const heldHere = new Set<string>();
+    const removals: StaleTranslation[] = [];
+    for (const c of clearedMoved) {
+      for (const locale of foreignLocales) {
+        // A locale nobody could read loses nothing, and its resource keeps its baseline (proven again later).
+        if (unread.has(locale)) {
+          heldHere.add(c.id);
+          continue;
+        }
+        if (holding.get(c.id)?.has(locale)) {
+          removals.push(clearedEntry({ resourceId: c.id, resourceType: c.type, key: c.key, locale, digest: c.digest }));
+        }
+      }
+    }
+    const claimedHere = new Map<string, { previous: Record<string, string>; next: Record<string, string> }>();
+    for (const c of clearedMoved.filter((x) => !heldHere.has(x.id))) {
+      const { previous, next } = mapFor(c, c.digest);
+      const result = await claimBaselineDigests(shop, c.id, previous, next, db);
+      if (result === "won") claimedHere.set(c.id, { previous, next });
+      else for (let i = removals.length - 1; i >= 0; i--) if (removals[i].resourceId === c.id) removals.splice(i, 1);
+    }
+    // A held resource (a locale unread) is still cleaned in the locales that WERE read; it keeps its baseline.
+    const mine = removals.filter((e) => claimedHere.has(e.resourceId as string) || heldHere.has(e.resourceId as string));
+    if (mine.length === 0) return;
+    const giveBack = async (ids: Iterable<string>) => {
+      for (const id of ids) {
+        const claim = claimedHere.get(id);
+        if (claim) await rollbackBaselineClaim(shop, id, claim.next, claim.previous, db);
+      }
+    };
+    try {
+      const { repairStaleTranslations } = await import("./stale-translation-sync.server");
+      const keysByResource = new Map<string, Set<string>>();
+      for (const entry of mine) {
+        const id = entry.resourceId as string;
+        keysByResource.set(id, new Set([...(keysByResource.get(id) ?? []), entry.key]));
+      }
+      const target = { ...repairTarget(), neverPurge: false };
+      markTranslationSaved(target.lockId);
+      const outcome = await repairStaleTranslations(target as never, mine, clearedRemovalPolicy(policy), {
+        keys: [...new Set(mine.map((e) => e.key))],
+        locales: [...new Set(mine.map((e) => e.locale))],
+        keysByResource,
+      });
+      // Only CONFIRMED removals count (echo or re-read): anything short of that hands the claim back.
+      if (outcome.removed < mine.length) await giveBack(new Set(mine.map((e) => e.resourceId as string)));
+    } catch (error: unknown) {
+      logger.warn("[ExternalSubResource] The removal of a cleared text's translations failed - claims handed back", {
+        context: "ExternalSubResource",
+        shop,
+        productId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await giveBack(claimedHere.keys());
+    }
+  }
+
+  // A text CLEARED outside: removal only (no AI, no limit, no managed gate),
+  // under the policy's permission (see cleared-text-removal.server.ts).
+  if (clearedMoved.length > 0) {
+    await removeClearedTexts();
+    if (moved.length === 0) return { ...NONE, moved: clearedMoved.length };
+  }
 
   // The switch is OFF: a change seen now must not be replayed as fresh evidence
   // the day it is switched on, so the baseline records it and nothing happens.
@@ -332,7 +427,8 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
   const gateway =
     params.client instanceof ShopifyApiGateway ? params.client : new ShopifyApiGateway(params.client, params.shop);
 
-  const repairTarget = () => ({
+  function repairTarget() {
+    return {
     client: params.client,
     shop,
     resourceId: productId,
@@ -354,7 +450,8 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
     // This entrance sees a digest move, not the merchant's intent: it never
     // deletes - not for an AI failure, not for a re-check that cannot answer.
     neverPurge: true,
-  });
+  };
+  }
 
   // THE BRAKE, in the content surfaces' order. No claim, no unit and no
   // baseline write happens before every check that can refuse has run.

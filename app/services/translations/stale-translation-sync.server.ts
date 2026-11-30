@@ -2012,7 +2012,18 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       : [];
     if (stale.length === 0 && movedByBaseline.length === 0) return NOTHING;
 
-    const policy = await loadTranslationChangePolicy(shop);
+    let policy = await loadTranslationChangePolicy(shop);
+    // A featured alt CLEARED outside (MEASURED 2026-11-30: listed with
+    // `value: ""` and the digest of the empty string; owner decision
+    // 2026-11-30) is removed exactly as the same clearing saved in the app: with
+    // auto-translate on, or with auto-translate off where the merchant switched
+    // the UNRECONCILED deletion on - never otherwise. The alt is an unreconciled
+    // surface, so the stored purge answer for those decides, not the one of
+    // Product/Collection. Only the cleared case: a changed, non-empty text keeps
+    // the policy as it was.
+    if (surface && primaryContent.alt && !primaryContent.alt.value.trim() && !policy.autoTranslateExternalChanges) {
+      policy = { ...policy, purgeOnPrimaryChange: policy.purgeUnreconciledSurfaces };
+    }
     if (!policy.purgeOnPrimaryChange && !policy.autoTranslateExternalChanges) return NOTHING;
     const handlesMayFill = policy.autoTranslateHandles && resourceType !== "Blog";
 
@@ -2489,7 +2500,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * The digest is the load-bearing half: `translationsRegister` refuses without
  * one, and it must be the digest of the text that is there NOW — the caller's
  * own write invalidated whatever was cached. `translatableContent` omits a key
- * with no value at all, which is exactly how a CLEARED field announces itself.
+ * with no value at all - older assumption; MEASURED 2026-11-30: a cleared
+ * field is usually LISTED with `value: ""` and the digest of the empty string.
+ * Both shapes read as cleared below (value-based: `?.value ?? ""`).
  *
  * A resource this could not read is ABSENT from the result, and the caller
  * skips it entirely rather than treating it as "everything cleared". The
@@ -2500,8 +2513,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * change event repairs what is genuinely stale, and a translation that survived
  * one blink is visible and recoverable while a deleted one is not.
  *
- * A resource that IS in the result but has no entry for a key is the real
- * cleared field: Shopify omits a key with no value at all.
+ * A resource that IS in the result but has no entry for a key, or lists it with
+ * an empty value, is the real cleared field.
  */
 async function currentPrimaryContent(
   gateway: ShopifyApiGateway,
@@ -2883,7 +2896,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // The read-back can lag the write the caller just made — Shopify indexes
     // translatable content asynchronously for some surfaces, and an alt text
     // that was EMPTY before is the sharp case: an empty value has no
-    // `translatableContent` entry at all, so a lagging read-back says "cleared"
+    // `translatableContent` value (MEASURED: listed as ""), so a lagging read-back says "cleared"
     // and the new alt was classified as a removal of nothing — no translation,
     // no trace. Where the caller named what it wrote, a mismatch is re-read a
     // few times, briefly, before it is treated as the decline below. Bounded,

@@ -342,14 +342,14 @@ describe("estimateCalls — Phase-5 rows", () => {
         [entry("blog", BLOG_ID, "field.title", "T"), entry("blog", BLOG_ID, "field.seoTitle", "S")],
         byType.blog,
       ),
-      // +1: two field cells carry two keys in one removal (a possible second call).
-    ).toBe(3);
+      // Still 2: two keys travel in ONE removal (MEASURED 2026-11-30: no second call ever follows).
+    ).toBe(2);
     expect(
       estimateCalls(
         [entry("blog", BLOG_ID, "field.title", "T"), entry("blog", BLOG_ID, "field.seoTitle", "")],
         byType.blog,
       ),
-    ).toBe(4);
+    ).toBe(3);
   });
 
   it("counts policy and metaobject rows as one call each", () => {
@@ -364,8 +364,8 @@ describe("estimateCalls — Phase-5 rows", () => {
         ],
         byType.metaobject,
       ),
-      // +1: two metaobject field keys in one removal (a possible second call).
-    ).toBe(3);
+      // Two keys in ONE removal: still 2 (no second call, MEASURED 2026-11-30).
+    ).toBe(2);
   });
 });
 

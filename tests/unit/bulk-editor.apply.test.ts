@@ -859,7 +859,7 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
     expect(del).toEqual(["de"]); // only the echoed locale loses its local row
   });
 
-  it("M6: a userError that NAMES a key sends exactly ONE second call with the other keys", async () => {
+  it("M6 (MEASURED 2026-11-30): a userError that NAMES a key is logged only - Shopify never answers one, so no second call is sent", async () => {
     const { admin, calls } = mockAdmin({
       respond: (query, variables) => {
         if (!query.includes("translationsRemove(")) return undefined;
@@ -869,7 +869,7 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
             data: { translationsRemove: { translations: [], userErrors: [{ field: ["translationKeys", "0"], message: "bad key" }] } },
           };
         }
-        return undefined; // the second call: the default echo
+        return undefined;
       },
     });
     const db = mockDb();
@@ -881,11 +881,9 @@ describe("applyBulkDiff — stale-foreign-translation invalidation (Phase 4b)", 
 
     expect(result.failures).toEqual([]);
     const removes = calls.filter((c) => c.query.includes("translationsRemove("));
-    expect(removes.map((c) => c.variables?.translationKeys)).toEqual([["title", "body_html"], ["body_html"]]);
-    const deleted = db.contentTranslation.deleteMany.mock.calls.flatMap(
-      (c) => (c[0] as unknown as { where: { key: { in: string[] } } }).where.key.in,
-    );
-    expect(deleted).toEqual(["body_html"]); // the named key stays: nothing confirmed it
+    expect(removes.map((c) => c.variables?.translationKeys)).toEqual([["title", "body_html"]]);
+    // nothing was confirmed, so no local row goes
+    expect(db.contentTranslation.deleteMany).not.toHaveBeenCalled();
   });
 
   it("M6: a userError that names no key (a locale, say) is only logged, nothing is re-sent", async () => {

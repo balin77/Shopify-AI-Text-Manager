@@ -58,14 +58,19 @@
  *    an AI request every night; process-local memory, a restart forgets it).
  *
  * COST of one page: `translatableResources(first: 250)` reading
- * `translatableContent { key value digest }`: the connection (2) plus per node
- * the node, its `translatableContent` list and the list's one entry (a
- * MediaImage translates exactly one key) = 2 + 250 * 3 = 752 points, under the
- * 1000-point ceiling of a single query (`mediaSweepPageCost`, pinned by a
- * test). The second step is `translatableResourcesByIds(first: 250)` with ONE
- * locale and `translations(locale)` (one entry): the same 752, one query per
- * (locale, chunk of 250 moved images) - the shape the product sync already
- * measures. NOT measured: the real point charge of either query.
+ * `translatableContent { key value digest }` (measured without `value`, which
+ * is a plain string of the same entry). MEASURED 2026-11-30
+ * (CP_MESSBERICHT_2026-11-30.md, B3): requested 24 and actual 24 points per
+ * 250-node page (the last, shorter page actual 12), and
+ * `translatableResourcesByIds` with 250 ids and ONE locale 24 too - Shopify
+ * charges per NODE (about a tenth of a point each), not per list entry. The
+ * first estimate here, 2 + 250 * 3 = 752 per page, was roughly 30 times too
+ * high. It limited nothing (the page size is the connection's own maximum of
+ * 250 and the smaller slices are a failure ladder, not a budget), so only the
+ * pin changed: `mediaSweepPageCost` is now a conservative bound over the
+ * measurement (`ceil(nodes / 10)`), still far below the 1000-point ceiling.
+ * The measured shop (3856 nodes = 16 pages) walks in ONE night under
+ * `MEDIA_SWEEP_MAX_PAGES` (20 pages = 5000 images); the budget is not pushed.
  *
  * CURSOR. A night walks at most `MEDIA_SWEEP_MAX_PAGES` pages (5000 images).
  * Where the shop has more, the end cursor is kept in a `PrimaryDigestBaseline`
@@ -90,12 +95,17 @@
  * with no market rows in hand the allowlist is empty - nothing is purged. The
  * webhook path (which reads every layer) covers overrides.
  *
- * NOT MEASURED: that `translatableResources(resourceType: MEDIA_IMAGE)` pages
- * the shop's whole file library (the type is a valid enum value in 2026-07),
- * whether it includes images the Files API reports in states other than READY,
- * and its point charge. A permanent silent no-op is the one outcome a sweep may
- * never have: a pass that sees images and places none of them in either cache
- * says so in the log.
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B3): `MEDIA_IMAGE` pages
+ * the shop's WHOLE image library - 3854 of 3854 image files, the 535 without a
+ * product included (4 of them with an alt) - and the walk is complete
+ * (`hasNextPage: false` on the 16th page). Two of the 3856 ids are NOT images
+ * (one `MediaImage` gid resolves to an `ExternalVideo` with an empty
+ * `translatableContent`, one answers `node: null`): such a node carries no
+ * `alt` entry and is skipped as no evidence, with no baseline written. NOT
+ * measured: whether it includes images the Files API reports in states other
+ * than READY. A permanent silent no-op is the one outcome a sweep may never
+ * have: a pass that sees images and places none of them in either cache says
+ * so in the log.
  */
 
 import { createHash } from "node:crypto";
@@ -133,7 +143,8 @@ const CURSOR_ROW_TYPE = "SweepCursor";
 export function mediaSweepPageCost(
   pageSize: number = MEDIA_SWEEP_PAGE_SIZE,
 ): number {
-  return 2 + pageSize * 3;
+  // MEASURED 24 points for 250 nodes (see the header); ceil(250 / 10) = 25 is the bound.
+  return Math.ceil(pageSize / 10);
 }
 
 /** The nightly cap: the merchant's remaining daily limit where set, else the fixed one. */
@@ -354,10 +365,18 @@ export async function scanMediaImages(params: {
             digest: alt?.digest ?? "",
           };
         })
-        // An empty alt has no `translatableContent` entry at all - the same
-        // answer as a node that came back unread - so it is never evidence and
-        // never a baseline.
-        .filter((c) => isMediaImageGid(c.id) && !!c.digest && !!c.value.trim());
+        // MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, "leerer Wert"):
+        // an image WITHOUT an alt does list the entry, `{ key: "alt", value:
+        // "", digest: sha256("") }` - an empty value is distinguishable from an
+        // unread node (no entry at all: an ExternalVideo behind a MediaImage
+        // gid, a null node: both have no digest and are filtered here). An
+        // empty text is never translated and never SEEDED as a baseline; where
+        // a baseline exists and differs it is a CLEARED alt (owner decision
+        // 2026-11-30), handed over like any moved image and removed there.
+        // An EMPTY text is kept as a candidate only when its digest can be
+        // compared with a stored baseline below (a cleared alt: removal-only
+        // hand-over, see cleared-text-removal.server.ts); it is never seeded.
+        .filter((c) => isMediaImageGid(c.id) && !!c.digest);
       seen += candidates.length;
 
       if (candidates.length > 0) {
@@ -370,7 +389,7 @@ export async function scanMediaImages(params: {
         );
         if (baselines === null)
           throw new Error("the media alt baselines could not be read");
-        const unseen = candidates.filter((c) => !baselines.has(c.id));
+        const unseen = candidates.filter((c) => !baselines.has(c.id) && !!c.value.trim());
         if (unseen.length > 0)
           await seedMediaAltBaselines(
             shop,

@@ -238,6 +238,17 @@ describe("holdProvenMoveDigests", () => {
     expect(out[0].digest).toBe(OLD);
     expect(out[1].digest).toBe(NEW);
   });
+  it("holds on a cleared key that Shopify still LISTS with an empty value (MEASURED 2026-11-30)", () => {
+    // CP_MESSBERICHT_2026-11-30.md: an emptied field is `{ value: "", digest: sha256("") }`, not absent.
+    const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const prev = { [`de\u0000body_html`]: OLD };
+    const rows = [{ key: "body_html", locale: "de", digest: undefined, outdated: false }];
+    const out = holdProvenMoveDigests(rows as any, prev, {
+      title: { value: "x", digest: NEW },
+      body_html: { value: "", digest: emptySha },
+    });
+    expect(out[0].digest).toBe(OLD);
+  });
   it("never holds on an empty primary map (failed fetch)", () => {
     const prev = { [`de\u0000title`]: OLD };
     const out = holdProvenMoveDigests([{ key: "title", locale: "de", digest: undefined }] as any, prev, {});

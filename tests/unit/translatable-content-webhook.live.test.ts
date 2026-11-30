@@ -68,7 +68,14 @@ describe.skipIf(!enabled)("webhook topics that would replace the drift sweep (li
           body: JSON.stringify({ query: getIntrospectionQuery({ descriptions: false }) }),
         });
         if (!response.ok) {
-          topicsByVersion.set(version, { unreachable: `HTTP ${response.status}` });
+          // MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, A4): the proxy answers HTTP 400
+          // {"error":"Invalid API version"} for a version Shopify no longer serves (2025-10 after
+          // 2026-10-01). That is a pinned VERSION that expired, not a missing topic.
+          const hint =
+            response.status === 400
+              ? " (probably 'Invalid API version': the version is no longer supported by Shopify - it comes from SHOPIFY_API_VERSION in the local .env or from api_version in a shopify.app.*.toml; set it to a supported one such as 2026-07)"
+              : "";
+          topicsByVersion.set(version, { unreachable: `HTTP ${response.status}${hint}` });
           continue;
         }
         const body = (await response.json()) as { data?: IntrospectionQuery };
