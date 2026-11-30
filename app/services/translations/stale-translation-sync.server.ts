@@ -4811,11 +4811,21 @@ async function recordUndelivered(
     const undeliveredByScope = new Map(
       retryScopesOf(target, undelivered).map((scope) => [scope.resourceId, scope] as const),
     );
+    const notDeliveredByScope = new Map(
+      retryScopesOf(
+        target,
+        undeliveredAll.filter((entry) => !entry.digestProof),
+      ).map((scope) => [scope.resourceId, scope] as const),
+    );
     for (const scope of retryScopesOf(target, handed)) {
       // What this run DID deliver is owed nothing any more — including on a row
       // an earlier failure left behind (an exhausted one included).
       const here = toPairs(undeliveredByScope.get(scope.resourceId)?.entries ?? []);
-      const undeliveredIds = new Set(here.map((pair) => `${pair.locale}\u0000${pair.key}`));
+      // What was NOT delivered is judged against EVERY undelivered entry of this
+      // resource, the held-back fills included (`here` is only what may be
+      // enqueued): a fill that failed beside a lost refresh stays on an older row.
+      const failedHere = toPairs(notDeliveredByScope.get(scope.resourceId)?.entries ?? []);
+      const undeliveredIds = new Set(failedHere.map((pair) => `${pair.locale}\u0000${pair.key}`));
       await removeDeliveredRetryPairs(
         target.shop,
         scope.resourceId,

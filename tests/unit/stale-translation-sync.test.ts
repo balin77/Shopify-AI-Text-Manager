@@ -2386,9 +2386,25 @@ describe("a group spanning several resources (sub-resources)", () => {
         it("review: a source that moved again plus a fill that FAILED for the same image: the fill is not put on the retry list", async () => {
           translated = { fr: [MEDIA] };
           db.autoTranslateRetry.upsert.mockClear();
-          await mixed(perLocale({ fr: { value: "Ancien alt", sourceDigest: "D-newer" }, de: null }));
+          shopify.registerConfirms = []; // the fill is registered but NOT echoed: it really fails
+          await mixed(perLocale({ fr: { value: "Ancien alt", sourceDigest: "D-newer" }, de: { value: "", sourceDigest: NEW } }));
           await awaitDetachedRetranslations();
+          expect(shopify.registerCalls.map((c) => c.locale)).toEqual(["de"]);
           expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+        });
+
+        it("review: that failed fill is NOT cleared from an older retry row either", async () => {
+          translated = { fr: [MEDIA] };
+          db.autoTranslateRetry.delete.mockClear();
+          db.autoTranslateRetry.update.mockClear();
+          db.autoTranslateRetry.findUnique.mockResolvedValue({ id: "row-1", pairs: [{ key: "alt", locale: "de" }], status: "pending" });
+          shopify.registerConfirms = [];
+          await mixed(perLocale({ fr: { value: "Ancien alt", sourceDigest: "D-newer" }, de: { value: "", sourceDigest: NEW } }));
+          await awaitDetachedRetranslations();
+          db.autoTranslateRetry.findUnique.mockResolvedValue(null);
+          expect(shopify.registerCalls.map((c) => c.locale)).toEqual(["de"]);
+          expect(db.autoTranslateRetry.delete).not.toHaveBeenCalled();
+          expect(db.autoTranslateRetry.update).not.toHaveBeenCalled();
         });
 
         it("review: a fill that WAS delivered still clears its pair from an older retry row, although the refresh of the image was lost", async () => {
