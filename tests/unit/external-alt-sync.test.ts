@@ -215,6 +215,14 @@ describe("a text CLEARED outside (MEASURED 2026-11-30: listed with value \"\" an
     expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledTimes(1);
   });
 
+  it("both off with an UNREAD language: the baseline is held (not advanced to empty), so a later switch-on can still clean that language", async () => {
+    policy.autoTranslateExternalChanges = false;
+    policy.purgeUnreconciledSurfaces = false;
+    await reconcileExternalAltChanges({ ...cleared(), translations: held, unreadLocales: ["fr"] });
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
   it("no stored baseline: nothing is removed and no baseline is written for the empty text", async () => {
     db.primaryDigestBaseline.findMany.mockResolvedValue([]);
     await reconcileExternalAltChanges({ ...cleared(), translations: held });

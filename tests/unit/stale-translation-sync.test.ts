@@ -4445,6 +4445,38 @@ describe("featured-image alt of a collection / article reconciled from outside (
       expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
     });
 
+    it("market overrides: only those READ with a text in a readable market and a readable language go - never an unread language, never a failed market", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      // What the mirror still holds (the sync deliberately keeps rows of failed reads).
+      const mirrorRows: any[] = [
+        { key: "image_alt_text", locale: "de", marketId: "gid://shopify/Market/1" },
+        { key: "image_alt_text", locale: "fr", marketId: "gid://shopify/Market/1" },
+        { key: "image_alt_text", locale: "de", marketId: "gid://shopify/Market/2" },
+      ];
+      db.contentTranslation.findMany.mockImplementation(async (args: any): Promise<any[]> =>
+        args?.where?.marketId?.not === ""
+          ? mirrorRows.filter((row) => (args.where.locale?.in ?? []).includes(row.locale))
+          : [],
+      );
+      await clearedRun({
+        unreadLocales: ["fr"],
+        failedMarketIds: ["gid://shopify/Market/2"],
+        rows: [
+          { key: "alt", value: "Altes Bild", locale: "de", marketId: "", outdated: false },
+          { key: "alt", value: "Altes Bild M1", locale: "de", marketId: "gid://shopify/Market/1", outdated: false },
+        ],
+      });
+      await awaitDetachedRetranslations();
+      const marketCalls = shopify.removeCalls
+        .map((c, i) => ({ ...c, market: shopify.removeMarkets[i - (shopify.removeCalls.length - shopify.removeMarkets.length)] }))
+        .filter((c) => c.market);
+      expect(shopify.removeMarkets).toEqual(["gid://shopify/Market/1"]);
+      expect(marketCalls.map((c) => c.locale)).toEqual(["de"]);
+      // no removal at all addressed the unread language
+      expect(shopify.removeCalls.some((c) => c.locale === "fr")).toBe(false);
+      db.contentTranslation.findMany.mockResolvedValue([]);
+    });
+
     it("no stored baseline: nothing is removed (rule one)", async () => {
       db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
       await clearedRun();

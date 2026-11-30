@@ -302,8 +302,10 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       }
     };
     if (!mayRemoveClearedText(policy) || foreignLocales.length === 0) {
-      // Nothing may be removed: the translations stay, the baseline records the move.
-      await record(clearedMoved);
+      // Nothing may be removed: the translations stay, the baseline records the move -
+      // unless a language was not read: that one is not cleaned yet, so a later
+      // switch-on must still be able to prove the clearing (same rule on every surface).
+      if (!params.unreadLocales.some((locale) => foreignLocales.includes(locale))) await record(clearedMoved);
       return;
     }
     const unread = new Set(params.unreadLocales);

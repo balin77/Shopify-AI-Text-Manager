@@ -269,8 +269,10 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
   /** A text cleared outside: remove its translations where the policy allows it, advance the baseline. */
   async function removeClearedTexts(): Promise<void> {
     if (!mayRemoveClearedText(policy) || foreignLocales.length === 0) {
-      // Nothing may be removed: the translations stay, the baseline records the move.
-      await advance(clearedMoved);
+      // Nothing may be removed: the translations stay, the baseline records the move -
+      // unless a language was not read: that one is not cleaned yet, so a later
+      // switch-on must still be able to prove the clearing (same rule on every surface).
+      if (!params.unreadLocales.some((locale) => foreignLocales.includes(locale))) await advance(clearedMoved);
       return;
     }
     const unread = new Set(params.unreadLocales);

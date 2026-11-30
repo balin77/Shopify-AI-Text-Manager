@@ -273,6 +273,7 @@ export class ContentSyncService {
           imagePrimary,
           locales,
           unreadLocales: [...imageAltFailedLocales],
+          failedMarketIds: [...failedMarketIds],
         });
       }
 
@@ -304,6 +305,7 @@ export class ContentSyncService {
     imagePrimary: PrimaryContentMap;
     locales: Array<{ locale: string; primary?: boolean; published?: boolean }>;
     unreadLocales: string[];
+    failedMarketIds?: string[];
   }): Promise<void> {
     if (!params.imageId || params.imageRows === null) return;
     try {
@@ -320,6 +322,7 @@ export class ContentSyncService {
         primaryContent: params.imagePrimary,
         foreignLocales: translationForeignLocales(params.locales),
         unreadLocales: [...new Set(params.unreadLocales)],
+        ...(params.failedMarketIds?.length ? { failedMarketIds: params.failedMarketIds } : {}),
         ...(sourceLocale ? { sourceLocale } : {}),
       });
     } catch (error) {
@@ -499,6 +502,7 @@ export class ContentSyncService {
           imagePrimary,
           locales,
           unreadLocales: [...imageAltFailedLocales],
+          failedMarketIds: [...failedMarketIds],
         });
       }
 

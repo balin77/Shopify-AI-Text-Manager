@@ -1056,6 +1056,8 @@ export interface ReconcileParams extends RepairTarget {
    * make the two passes of one webhook drop each other's fills.
    */
   featuredAlt?: { imageId: string };
+  /** Featured alt: markets whose image read failed - their rows prove nothing, their overrides are never purged. */
+  failedMarketIds?: readonly string[];
 
   /**
    * A VALUE surface (`translateAs`: a metaobject field, a menu link title, a
@@ -1430,6 +1432,10 @@ async function claimPrimaryBaseline(
   if (baseline.original === null) return false;
   const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS && !baseline.noClearAdvance);
   if (!claimed) return false;
+  // A cleared featured alt with an unread language moves nothing (the baseline is
+  // held): there is nothing to claim with a compare-and-swap, and a same-value
+  // swap could not tell two webhooks apart anyway (removal is idempotent).
+  if (baseline.noClearAdvance && sameDigestMap(claimed, baseline.original)) return true;
   const result = await claimBaselineDigests(shop, baseline.id, baseline.original, claimed, baseline.db);
   if (result === "won") {
     baseline.stored = claimed;
@@ -1991,6 +1997,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     }
 
     const featuredCleared = !!surface && !!primaryContent.alt && !primaryContent.alt.value.trim();
+    const featuredUnread = new Set(params.unreadLocales ?? []);
+    const featuredFailedMarkets = new Set(params.failedMarketIds ?? []);
     if (featuredCleared && params.unreadLocales?.length) baseline.noClearAdvance = true;
 
     // Detection runs FIRST and without the fill, because it is pure and the
@@ -2171,7 +2179,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // their attempt count left alone, and the stand-down is reported once per
     // day. The first entrance's work still reaches the repair, whose own gate
     // stands it down the same way.
-    if (stale.some((entry) => entry.baselineFill) || (claimsEveryMove && stale.length > 0)) {
+    // A cleared featured alt is a removal only: no AI, so no managed gate.
+    if (!featuredCleared && (stale.some((entry) => entry.baselineFill) || (claimsEveryMove && stale.length > 0))) {
       const refusal = await managedRepairRefusal(shop, resourceId);
       if (refusal) {
         baseline.skipWrite = true;
@@ -2296,14 +2305,36 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           ...translations.map((row) => row.locale),
           ...(params.foreignLocales ?? []),
         ]),
-      ],
+      ].filter((locale) => !(surface && featuredUnread.has(locale))),
+      // A featured alt: ONLY overrides this sync READ with a text, in a market
+      // whose read succeeded and a language that was read (a mirror row of a
+      // failed read proves nothing). A cleared alt takes every such override; a
+      // refresh keeps the ones Shopify says are current (`outdated: false`).
+      ...(surface
+        ? {
+            onlyOverrides: new Set(
+              translations
+                .filter(
+                  (row) =>
+                    (row.marketId ?? "") !== "" &&
+                    !!row.value?.trim() &&
+                    !featuredFailedMarkets.has(row.marketId ?? "") &&
+                    !featuredUnread.has(row.locale) &&
+                    (featuredCleared || row.outdated !== false),
+                )
+                .map((row) => marketOverrideKey(surface.imageId, row.marketId ?? "", row.locale, row.key)),
+            ),
+          }
+        : {}),
       // A market override Shopify reports as NOT outdated was re-translated
       // against the new source after the change: it is current, and the purge
       // must walk past it. This is the only path that HAS that evidence — the
       // sync fetches every market layer with its own `outdated` flag.
+      // A CLEARED featured alt has no current override: nothing was re-translated
+      // against an empty source, so nothing is walked past.
       currentOverrides: new Set(
         translations
-          .filter((row) => (row.marketId ?? "") !== "" && row.outdated === false)
+          .filter((row) => !featuredCleared && (row.marketId ?? "") !== "" && row.outdated === false)
           .map((row) => marketOverrideKey(surface ? surface.imageId : resourceId, row.marketId ?? "", row.locale, row.key)),
       ),
     });
@@ -2776,6 +2807,8 @@ export async function reconcileFeaturedAlt(params: {
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>;
   foreignLocales: readonly string[];
   unreadLocales?: readonly string[];
+  /** Markets whose image read failed (their override rows prove nothing). */
+  failedMarketIds?: readonly string[];
   /** Locale the alt is written in; without it nothing is translated. */
   sourceLocale?: string;
 }): Promise<ReconcileResult> {
@@ -2797,6 +2830,7 @@ export async function reconcileFeaturedAlt(params: {
       previousDigests: {},
       foreignLocales: params.foreignLocales,
       ...(params.unreadLocales?.length ? { unreadLocales: params.unreadLocales } : {}),
+      ...(params.failedMarketIds?.length ? { failedMarketIds: params.failedMarketIds } : {}),
     });
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Featured alt reconciliation failed — translations kept", {
