@@ -808,6 +808,8 @@ export function partitionStaleTranslations(
     // deliver (auto-translate off, a text the prompt would flatten) is LEFT
     // standing - never a purge, never `declined` (which a stored deletion
     // answer would remove).
+    // (A rejected digest-proven entry, e.g. a multi-line alt, uses up its proof without
+    // a hand-back: the automation could never deliver it. KNOWN_ISSUES.)
     if ((entry.filled || entry.digestProof) && verdict !== "retranslate") continue;
     if (verdict === "retranslate") retranslate.push(entry);
     else if (verdict === "declined") declined.push(entry);

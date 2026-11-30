@@ -1512,6 +1512,12 @@ async function translatedOnShopify(
  * `errors`, a missing node, a null list): the caller must act on nothing, never
  * on "empty". A resource Shopify returns no node for is absent from the map and
  * the caller reads that as inconclusive as well.
+ *
+ * Two doors: every id goes through the bundled query, EXCEPT a featured image
+ * (`CollectionImage` / `ArticleImage` GID), which is read one by one through
+ * `translatableResource(id)` because the bundled door is not measured for it
+ * (one query per image and locale; a collection has one featured image).
+ * Both also read the key's current SOURCE digest (`sourceDigest`).
  */
 export async function localeStatesOnShopify(
   gateway: ShopifyApiGateway,
@@ -1539,12 +1545,15 @@ export async function localeStatesOnShopify(
     return true;
   };
   try {
-    // `translatableResourcesByIds` is MEASURED for MediaImage ids. A featured image
-    // (CollectionImage / ArticleImage) is read the way `translatedOnShopify` reads it,
-    // through `translatableResource(id)`: the bundled door is NOT measured for those.
+    // `translatableResourcesByIds` stays the door for everything but a featured
+    // image (MediaImage MEASURED; options, option values and metafields keep their
+    // one bundled query per locale). Only a CollectionImage / ArticleImage is read
+    // the way `translatedOnShopify` reads it, through `translatableResource(id)`:
+    // the bundled door is NOT measured for those.
     const ids = [...new Set(resourceIds)];
-    const bundled = ids.filter((id) => id.includes("/MediaImage/"));
-    const single = ids.filter((id) => !id.includes("/MediaImage/"));
+    const isFeaturedImage = (id: string) => id.includes("/CollectionImage/") || id.includes("/ArticleImage/");
+    const bundled = ids.filter((id) => !isFeaturedImage(id));
+    const single = ids.filter(isFeaturedImage);
     for (const chunkIds of chunk(bundled, 250)) {
       const response = await gateway.graphql(
         `#graphql
@@ -2379,7 +2388,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
                     !!row.value?.trim() &&
                     !featuredFailedMarkets.has(row.marketId ?? "") &&
                     !featuredUnread.has(row.locale) &&
-                    (featuredCleared || row.outdated !== false),
+                    (featuredCleared || row.outdated === true),
                 )
                 .map((row) => marketOverrideKey(surface.imageId, row.marketId ?? "", row.locale, row.key)),
             ),
@@ -4728,8 +4737,17 @@ async function recordUndelivered(
   // empty languages and `retryAutoTranslation` advances the baseline, so the
   // stale text would stay for good. Its owner is the claim hand-back
   // (`onUndelivered`), which makes the next event prove the move again.
-  const handed = handedAll.filter((entry) => !entry.digestProof);
-  const undelivered = undeliveredAll.filter((entry) => !entry.digestProof);
+  //
+  // The fills of a resource whose REFRESH went undelivered stay off the list as
+  // well: the retry would advance that resource's baseline and use up the proof
+  // of the refresh. The handed-back claim proves both again at the next event.
+  const refreshLost = new Set(
+    undeliveredAll.filter((entry) => entry.digestProof).map((entry) => entry.resourceId ?? target.resourceId),
+  );
+  const keep = (entry: StaleTranslation) =>
+    !entry.digestProof && !refreshLost.has(entry.resourceId ?? target.resourceId);
+  const handed = handedAll.filter(keep);
+  const undelivered = undeliveredAll.filter(keep);
   try {
     const toPairs = (entries: readonly StaleTranslation[]): RetryPair[] =>
       entries.filter((entry) => entry.key !== "handle").map((entry) => ({ key: entry.key, locale: entry.locale }));

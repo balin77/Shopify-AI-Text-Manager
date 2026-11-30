@@ -284,6 +284,7 @@ import {
   reconcileAfterPrimarySave,
   recordOwnSubResourceBaselines,
   repairStaleTranslations,
+  localeStatesOnShopify,
   recordOwnMediaAltBaselines,
   reconcileFeaturedAlt,
   advanceFeaturedAltBaseline,
@@ -4591,6 +4592,68 @@ describe("featured-image alt of a collection / article reconciled from outside (
       await awaitDetachedRetranslations();
       expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
       expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("B1: only a CollectionImage / ArticleImage is read one by one; options, values and metafields stay in ONE bundled query per locale", async () => {
+      const seen: string[] = [];
+      const gateway = {
+        graphql: vi.fn(async (q: string, o?: any) => {
+          seen.push(q.includes("localeStatePresentOne") ? `one:${o.variables.resourceId}` : `bundled:${o.variables.resourceIds.join(",")}`);
+          if (q.includes("localeStatePresentOne")) {
+            return { json: async () => ({ data: { translatableResource: { resourceId: o.variables.resourceId, translatableContent: [], translations: [] } } }) };
+          }
+          return {
+            json: async () => ({
+              data: { translatableResourcesByIds: { edges: o.variables.resourceIds.map((id: string) => ({ node: { resourceId: id, translatableContent: [], translations: [] } })) } },
+            }),
+          };
+        }),
+      } as never;
+      const ids = [
+        "gid://shopify/MediaImage/1",
+        "gid://shopify/ProductOption/2",
+        "gid://shopify/ProductOptionValue/3",
+        "gid://shopify/Metafield/4",
+        "gid://shopify/CollectionImage/5",
+        "gid://shopify/ArticleImage/6",
+      ];
+      const states = await localeStatesOnShopify(gateway, ids, "fr", "alt");
+      expect(states && [...states.keys()].sort()).toEqual([...ids].sort());
+      expect(seen).toEqual([
+        "bundled:gid://shopify/MediaImage/1,gid://shopify/ProductOption/2,gid://shopify/ProductOptionValue/3,gid://shopify/Metafield/4",
+        "one:gid://shopify/CollectionImage/5",
+        "one:gid://shopify/ArticleImage/6",
+      ]);
+    });
+
+    it("B2: an undelivered REFRESH (de) and a fill (fr) of the same image: no retry row for that image", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      ai.translateValues = vi.fn(async () => {
+        throw new Error("provider down");
+      });
+      db.autoTranslateRetry.upsert.mockClear();
+      await run({
+        client: rereadOne("Image ancienne"),
+        foreignLocales: ["fr", "de"],
+        rows: [{ key: "alt", value: "Image ancienne", locale: "fr", marketId: "", outdated: false }],
+      });
+      await awaitDetachedRetranslations();
+      expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+    });
+
+    it("B3: a digest-proven refresh walks past every market override Shopify does not flag outdated (null included)", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      const MARKET = "gid://shopify/Market/1";
+      await run({
+        client: rereadOne("Image ancienne"),
+        foreignLocales: ["fr"],
+        rows: [
+          { key: "alt", value: "Image ancienne", locale: "fr", marketId: "", outdated: false },
+          { key: "alt", value: "Version marche", locale: "fr", marketId: MARKET },
+        ],
+      });
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls.filter((c: any) => c.marketId === MARKET)).toEqual([]);
     });
 
     it("M2: the featured image's state is read through translatableResource(id), not the unmeasured bundled door", async () => {
