@@ -552,8 +552,9 @@ export function nextPrimaryDigestBaseline(
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
   managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
+  advanceCleared = false,
 ): Record<string, string> | null {
-  const next = primaryDigestBaselineTarget(previous, primaryContent, held, managedKeys);
+  const next = primaryDigestBaselineTarget(previous, primaryContent, held, managedKeys, advanceCleared);
   if (!next) return null;
   const keys = Object.keys(next);
   const unchanged =
@@ -572,12 +573,24 @@ export function primaryDigestBaselineTarget(
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
   managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
+  /**
+   * A PROVEN cleared key (a stored baseline digest, the key listed with an empty
+   * value and a digest other than the stored one) advances to the digest of the
+   * empty text. Never a seed (no stored digest: nothing is written). Only the
+   * featured-alt surface asks for it: on the content surfaces the overlay keeps
+   * the last real digest on purpose (text A -> empty -> A is not a proven move).
+   */
+  advanceCleared = false,
 ): Record<string, string> | null {
   if (Object.keys(primaryContent).length === 0) return null;
   const next: Record<string, string> = { ...previous };
   for (const [key, entry] of Object.entries(primaryContent)) {
     if (!managedKeys.has(key) || held.has(key)) continue;
-    if (!entry.digest || !entry.value.trim()) continue;
+    if (!entry.digest) continue;
+    if (!entry.value.trim()) {
+      if (advanceCleared && previous[key] && previous[key] !== entry.digest) next[key] = entry.digest;
+      continue;
+    }
     next[key] = entry.digest;
   }
   return next;

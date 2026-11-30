@@ -36,12 +36,12 @@
  *    event. The re-check against Shopify keeps that second look from translating
  *    what has been delivered meanwhile. The cost, stated in KNOWN_ISSUES: with no
  *    further event on the product the work waits.
- *  - **This entrance NEVER deletes** (`neverPurge`), the same decision as for
- *    alt texts and for the same reason: it sees a digest move, not the merchant's
+ *  - **The AI run NEVER deletes** (`neverPurge`), the same decision as for alt
+ *    texts and for the same reason: it sees a digest move, not the merchant's
  *    intent. A removed option value or a deleted metafield takes its Shopify
- *    resource and translations with it; a cleared one has no `translatableContent`
- *    entry, which looks exactly like a node that came back unread. Only an
- *    override of a MARKET that Shopify itself flags `outdated` is purged.
+ *    resource and translations with it. Only an override of a MARKET that
+ *    Shopify itself flags `outdated` is purged by that run. A text CLEARED
+ *    outside is a separate removal-only run (see below).
  *
  * Rules that are easy to lose (all inherited from the alt entrance):
  *  - Rule one: no stored digest, no evidence - the first look only seeds.
@@ -62,10 +62,20 @@
  * `translatableContent` (6/6 samples, test product and real product), and the
  * digest is the SHA-256 of the UTF-8 value. `translationsRegister` /
  * `translationsRemove` fire no `products/update` of their own (weak evidence:
- * one time window). Also MEASURED: a cleared text is listed with `value: ""`
- * and the digest of the empty string, so it is distinguishable from an unread
- * node; this entrance still never deletes (`neverPurge`) and never sends an
- * empty text to the AI (KNOWN_ISSUES, "Zu entscheiden").
+ * one time window). A cleared text: MEASURED only for an image alt and
+ * `product_type` (listed as `value: ""` with the digest of the empty string);
+ * for options, option values and metafields it is NOT measured (assumed to
+ * behave the same) and the path is practically rare (`metafieldsSet` refuses
+ * "", an option name can hardly be emptied). Owner decision 2026-11-30: with a
+ * stored baseline, an empty value and a different digest, the translations are
+ * REMOVED under the same permission as the same clearing saved in the app
+ * (auto-translate on, or the unreconciled deletion answer; never otherwise) -
+ * a removal-only run with no AI, no limit unit, claim first, handed back when
+ * the removal is unconfirmed (cleared-text-removal.server.ts). An override in a
+ * language with no global translation stays (KNOWN_ISSUES). An empty text never
+ * reaches the AI. NOTE: this run marks `subResourceExternalRunLockId`, which
+ * supersedes a running AI run of the same product (its claim is handed back
+ * and proven again at the next event).
  *
  * Never throws: the sync that calls it has already written its cache.
  */
@@ -302,6 +312,12 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
         if (claim) await rollbackBaselineClaim(shop, id, claim.next, claim.previous, db);
       }
     };
+    const failedMarkets = new Set(params.failedMarketIds ?? []);
+    const treated = new Set(mine.map((e) => e.resourceId as string));
+    const overrideRows = params.translations.filter(
+      (row) => (row.marketId ?? "") !== "" && !!row.value?.trim() && !failedMarkets.has(row.marketId) && treated.has(row.resourceId),
+    );
+    const onlyOverrides = new Set(overrideRows.map((row) => marketOverrideKey(row.resourceId, row.marketId, row.locale, row.key)));
     try {
       const { repairStaleTranslations } = await import("./stale-translation-sync.server");
       const keysByResource = new Map<string, Set<string>>();
@@ -313,8 +329,12 @@ async function run(params: ExternalSubResourceParams): Promise<ExternalSubResour
       markTranslationSaved(target.lockId);
       const outcome = await repairStaleTranslations(target as never, mine, clearedRemovalPolicy(policy), {
         keys: [...new Set(mine.map((e) => e.key))],
-        locales: [...new Set(mine.map((e) => e.locale))],
+        locales: [...new Set([...mine.map((e) => e.locale), ...overrideRows.map((row) => row.locale)])],
         keysByResource,
+        // ALLOWLIST: only overrides this sync READ with a text, never in a market
+        // whose read failed. An override in a locale that holds no global
+        // translation is not reached (KNOWN_ISSUES).
+        onlyOverrides,
       });
       // Only CONFIRMED removals count (echo or re-read): anything short of that hands the claim back.
       if (outcome.removed < mine.length) await giveBack(new Set(mine.map((e) => e.resourceId as string)));

@@ -1840,6 +1840,24 @@ describe("a group spanning several resources (sub-resources)", () => {
     expect(ids).toEqual([METAFIELD, OPTION].sort());
   });
 
+  it("recordOwnSubResourceBaselines records an EMPTY text only where exactly the empty text was written, and only over an existing baseline", async () => {
+    primary = { [OPTION]: { name: { value: "", digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" } } };
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { name: OLD } });
+    db.primaryDigestBaseline.upsert.mockClear();
+    await recordOwnSubResourceBaselines(client() as never, SHOP, [{ id: OPTION, expected: "" }]);
+    const rows = (db.primaryDigestBaseline.upsert.mock.calls as any[][]).map((c) => c[0]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].update.digests).toEqual({ name: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
+    // Not written while the save wrote something else (a lagging read-back).
+    db.primaryDigestBaseline.upsert.mockClear();
+    await recordOwnSubResourceBaselines(client() as never, SHOP, [{ id: OPTION, expected: "Farbe" }]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+    // No stored baseline: never seeded from an empty text.
+    db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
+    await recordOwnSubResourceBaselines(client() as never, SHOP, [{ id: OPTION, expected: "" }]);
+    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+
   it("without valueBaseline no sub-resource baseline is written (unchanged behaviour)", async () => {
     db.primaryDigestBaseline.upsert.mockClear();
     await reconcileAfterPrimarySave(groupParams());
@@ -2300,6 +2318,17 @@ describe("a group spanning several resources (sub-resources)", () => {
         expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledTimes(1);
         db.primaryDigestBaseline.upsert.mockClear();
         await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "something else" }]);
+        expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+      });
+
+      it("recordOwnMediaAltBaselines records an EMPTY alt only where exactly the empty text was written (MEASURED 2026-11-30)", async () => {
+        primary = { [MEDIA]: { alt: { value: "", digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" } } };
+        db.primaryDigestBaseline.upsert.mockClear();
+        await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "" }]);
+        expect(db.primaryDigestBaseline.upsert).toHaveBeenCalledTimes(1);
+        db.primaryDigestBaseline.upsert.mockClear();
+        await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA }]);
+        await recordOwnMediaAltBaselines(groupParams().client, SHOP, [{ mediaId: MEDIA, expected: "Alt neu" }]);
         expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
       });
 
@@ -4313,7 +4342,7 @@ describe("featured-image alt of a collection / article reconciled from outside (
 
   describe("an alt CLEARED outside (MEASURED 2026-11-30: listed with value \"\" and the digest of the empty string)", () => {
     const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    const clearedRun = (over: Record<string, unknown> = {}) =>
+    const clearedRun = (over: Record<string, unknown> = {}, parent?: string) =>
       run({
         client: imageHolding({ de: ["alt"], fr: ["alt"] }),
         primaryContent: { alt: { value: "", digest: EMPTY_SHA } },
@@ -4322,7 +4351,7 @@ describe("featured-image alt of a collection / article reconciled from outside (
           { key: "alt", value: "Vieille image", locale: "fr", marketId: "", outdated: false },
         ],
         ...over,
-      });
+      }, parent);
 
     it("auto-translate on: removed on the IMAGE, never sent to the AI", async () => {
       db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
@@ -4344,13 +4373,35 @@ describe("featured-image alt of a collection / article reconciled from outside (
       (policy as any).purgeUnreconciledSurfaces = false;
     });
 
-    it("both off: the translations stay", async () => {
+    it("both off: the translations stay, the baseline moves to the digest of the empty text, and switching on later deletes nothing", async () => {
       policy.autoTranslateExternalChanges = false;
+      policy.purgeOnPrimaryChange = false;
       (policy as any).purgeUnreconciledSurfaces = false;
       db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
-      await clearedRun();
+      const parent = `gid://shopify/Collection/${++nextProductId}7`;
+      await clearedRun({}, parent);
       await awaitDetachedRetranslations();
       expect(shopify.removeCalls).toEqual([]);
+      const written = (db.primaryDigestBaseline.upsert.mock.calls as any[]).map((c) => c[0].update?.digests ?? c[0].create?.digests);
+      expect(written.some((d: any) => d?.alt === EMPTY_SHA)).toBe(true);
+      // The merchant switches auto-translate on; the next event finds the baseline already at the empty digest.
+      policy.autoTranslateExternalChanges = true;
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: EMPTY_SHA } });
+      await clearedRun({}, parent);
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("an UNCONFIRMED removal hands the claim back (the baseline does not advance past live translations)", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      shopify.removeConfirms = {};
+      shopify.rereadConfirms = {};
+      await clearedRun();
+      await awaitDetachedRetranslations();
+      const rollbacks = (db.primaryDigestBaseline.updateMany.mock.calls as any[]).filter(
+        (c) => c[0]?.data?.digests?.alt === OLD,
+      );
+      expect(rollbacks.length).toBeGreaterThan(0);
     });
 
     it("no stored baseline: nothing is removed (rule one)", async () => {
@@ -4465,6 +4516,24 @@ describe("featured-image alt of a collection / article reconciled from outside (
     const call = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0];
     expect(call.where.shop_resourceId.resourceId).toBe(BASELINE_ID);
     expect(call.update.digests).toEqual({ alt: NEW });
+  });
+
+  it("an own clearing of the featured alt records the digest of the EMPTY text (MEASURED 2026-11-30), so its webhook does not prove it again", async () => {
+    db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+    const client = {
+      graphql: vi.fn(async () => ({
+        json: async () => ({
+          data: {
+            translatableResourcesByIds: {
+              edges: [{ node: { resourceId: IMAGE, translatableContent: [{ key: "alt", value: "", digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }] } }],
+            },
+          },
+        }),
+      })),
+    } as never;
+    await advanceFeaturedAltBaseline({ client, shop: SHOP, parentId: PARENT, parentType: "Collection", imageId: IMAGE });
+    const call = (db.primaryDigestBaseline.upsert.mock.calls[0] as any[])[0];
+    expect(call.update.digests).toEqual({ alt: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
   });
 
   it("THE BRAKE: past the daily cap the fill is refused, held, and put on the alt's own retry row", async () => {

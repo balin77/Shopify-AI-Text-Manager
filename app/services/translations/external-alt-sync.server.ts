@@ -26,14 +26,13 @@
  *    each register - a script that writes its own translations after the alt
  *    must not be translated twice). An EXISTING translation is only refreshed
  *    when Shopify itself flags it `outdated` - never overwritten on the strength
- *    of the digest alone. This entrance NEVER deletes (`neverPurge` on the
- *    repair target): not for a cleared alt (no `translatableContent` entry looks
- *    exactly like a node that came back unread), not for an AI failure and not
- *    for a re-check that could not answer - what it could not deliver goes on
- *    the retry list, and a refresh that failed stays undone (the retry only
- *    fills empty languages). The only deletion near it is the MARKET override
- *    purge, limited to overrides Shopify reports outdated, in the languages
- *    this run treated.
+ *    of the digest alone. The AI run NEVER deletes (`neverPurge` on its repair
+ *    target): not for an AI failure and not for a re-check that could not
+ *    answer - what it could not deliver goes on the retry list, and a refresh
+ *    that failed stays undone (the retry only fills empty languages). The only
+ *    deletion near the AI run is the MARKET override purge, limited to overrides
+ *    Shopify reports outdated, in the languages this run treated. A text
+ *    CLEARED outside is a separate, removal-only run (see below).
  *  - **One run per product**, not per image: one AI request per language batch
  *    and one Task row, with a private run key and each image's own key watched
  *    per entry (`altRepairLocks`), so a save of another image never aborts it.
@@ -62,12 +61,16 @@
  *
  * MEASURED 2026-11-30 (B3 / "leerer Wert"): `translatableContent` of an image
  * WITHOUT an alt is NOT empty - it lists `{ key: "alt", value: "", digest:
- * sha256("") }`. A text cleared outside is therefore DISTINGUISHABLE from an
- * unread node (which has no entry at all). This entrance still never deletes
- * (`neverPurge`) and never hands an empty text to the AI: removing the
- * translations of an alt cleared outside is a visible behaviour change the
- * owner has to decide (KNOWN_ISSUES, "Zu entscheiden"), not something the
- * detection lacks.
+ * sha256("") }`, so a text cleared outside is DISTINGUISHABLE from an unread
+ * node (no entry at all). Owner decision 2026-11-30: with a stored baseline, an
+ * empty value and a different digest, the translations are REMOVED under the
+ * same permission as the same clearing saved in the app (auto-translate on, or
+ * the unreconciled deletion answer; never otherwise) - a removal-only run, no
+ * AI, no limit unit, claim first and handed back when the removal is not
+ * confirmed (cleared-text-removal.server.ts). Market overrides go only where
+ * this sync read them with a text in a market whose read succeeded; an override
+ * in a language with no global translation stays (KNOWN_ISSUES). An empty text
+ * is never handed to the AI.
  *
  * Never throws: the sync that calls it has already written its cache.
  */
@@ -347,6 +350,14 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
         }
       }
     };
+    const failedMarkets = new Set(params.failedMarketIds ?? []);
+    const treatedMedia = new Set(mine.map((e) => e.resourceId as string));
+    const overrideRows = params.translations.filter(
+      (row) =>
+        (row.marketId ?? "") !== "" && !!row.altText?.trim() && !failedMarkets.has(row.marketId) && treatedMedia.has(row.mediaId),
+    );
+    const onlyOverrides = new Set(overrideRows.map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)));
+    const overrideLocales = new Set(overrideRows.map((row) => row.locale));
     try {
       const { gateway: _g, mirror } = await targetParts(params);
       const { repairStaleTranslations } = await import("./stale-translation-sync.server");
@@ -355,7 +366,11 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       for (const id of target.alsoMark) markTranslationSaved(id);
       const outcome = await repairStaleTranslations(target as never, mine, clearedRemovalPolicy(policy), {
         keys: [MEDIA_ALT_KEY],
-        locales: [...new Set(mine.map((e) => e.locale))],
+        locales: [...new Set([...mine.map((e) => e.locale), ...overrideLocales])],
+        // ALLOWLIST: only overrides this sync READ with a text, never in a market
+        // whose read failed (such a row proves nothing). An override in a locale
+        // that holds no global translation is not reached (KNOWN_ISSUES).
+        onlyOverrides,
       });
       // Only CONFIRMED removals count (echo or re-read): anything short of that hands the claim back.
       if (outcome.removed < mine.length) await giveBack(new Set(mine.map((e) => e.resourceId as string)));

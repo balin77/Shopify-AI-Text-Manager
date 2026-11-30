@@ -1312,12 +1312,14 @@ async function advancePrimaryBaselineAfterSave(
   resourceType: string,
   content: Readonly<Record<string, PrimaryContentEntry>>,
   managedKeys?: ReadonlySet<string>,
+  /** Own save that wrote an EMPTY text: record the digest of the empty text (see `primaryDigestBaselineTarget`). */
+  advanceCleared = false,
 ): Promise<void> {
   const previous = await loadPrimaryDigestBaseline(shop, resourceId);
   // A failed read: writing over a row we could not see would discard held
   // keys — leave it, the next look costs at most one repeated proof.
   if (previous === null) return;
-  const next = nextPrimaryDigestBaseline(previous, content, undefined, managedKeys);
+  const next = nextPrimaryDigestBaseline(previous, content, undefined, managedKeys, advanceCleared);
   if (!next) return;
   try {
     const { db } = await import("../../db.server");
@@ -1365,7 +1367,7 @@ async function persistPrimaryDigestBaseline(
   // The target is built from the ORIGINAL (so a held key reverts to the digest
   // it had before a claim advanced it) and compared with what the row holds
   // NOW — only a difference costs a write.
-  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys);
+  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS);
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
@@ -1426,7 +1428,7 @@ async function claimPrimaryBaseline(
   baseline: BaselineState,
 ): Promise<boolean> {
   if (baseline.original === null) return false;
-  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys);
+  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS);
   if (!claimed) return false;
   const result = await claimBaselineDigests(shop, baseline.id, baseline.original, claimed, baseline.db);
   if (result === "won") {
@@ -2014,13 +2016,13 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
 
     let policy = await loadTranslationChangePolicy(shop);
     // A featured alt CLEARED outside (MEASURED 2026-11-30: listed with
-    // `value: ""` and the digest of the empty string; owner decision
-    // 2026-11-30) is removed exactly as the same clearing saved in the app: with
-    // auto-translate on, or with auto-translate off where the merchant switched
-    // the UNRECONCILED deletion on - never otherwise. The alt is an unreconciled
-    // surface, so the stored purge answer for those decides, not the one of
-    // Product/Collection. Only the cleared case: a changed, non-empty text keeps
-    // the policy as it was.
+    // `value: ""` and the digest of the empty string; owner decision 2026-11-30)
+    // is removed exactly as the same clearing saved in the app: with
+    // auto-translate on, or with it off where the merchant's stored deletion
+    // answer is on - never otherwise. With auto-translate off the two stored
+    // answers (`purgeOnPrimaryChange`, `purgeUnreconciledSurfaces`) are the same
+    // column, so the line below only makes that explicit. Only the cleared case:
+    // a changed, non-empty text keeps the policy as it was.
     if (surface && primaryContent.alt && !primaryContent.alt.value.trim() && !policy.autoTranslateExternalChanges) {
       policy = { ...policy, purgeOnPrimaryChange: policy.purgeUnreconciledSurfaces };
     }
@@ -2598,7 +2600,11 @@ export async function recordOwnMediaAltBaselines(
     const rows: Array<{ mediaId: string; digest: string }> = [];
     for (const item of items) {
       const entry = content.get(item.mediaId)?.[MEDIA_ALT_KEY];
-      if (!entry?.digest || !entry.value.trim()) continue;
+      if (!entry?.digest) continue;
+      // An EMPTY read-back counts only where exactly the empty text was written
+      // (MEASURED 2026-11-30: a cleared alt is listed as "" with a digest): the
+      // webhook of our own clearing must not prove it again.
+      if (!entry.value.trim() && !(item.expected !== undefined && !item.expected.trim())) continue;
       if (item.expected !== undefined && !sameWrittenValue(entry.value, item.expected)) continue;
       rows.push({ mediaId: item.mediaId, digest: entry.digest });
     }
@@ -2632,12 +2638,14 @@ export async function recordOwnSubResourceBaselines(
     for (const id of wanted) {
       const type = subResourceTypeOfGid(id)!;
       const entry = content.get(id)?.[SUB_RESOURCE_KEY[type]];
-      if (!entry?.digest || !entry.value.trim()) continue;
+      if (!entry?.digest) continue;
       // Only a read-back that shows what this save wrote counts (a lagging read
-      // would record the OLD digest as seen).
+      // would record the OLD digest as seen). An empty text counts only where
+      // exactly the empty text was written.
       const want = items.find((item) => item.id === id)?.expected;
       if (want === undefined || !sameWrittenValue(entry.value, want)) continue;
-      await advancePrimaryBaselineAfterSave(shop, id, type, { [SUB_RESOURCE_KEY[type]]: entry }, EVERY_TRANSLATION_KEY);
+      if (!entry.value.trim() && want.trim()) continue;
+      await advancePrimaryBaselineAfterSave(shop, id, type, { [SUB_RESOURCE_KEY[type]]: entry }, EVERY_TRANSLATION_KEY, true);
     }
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not record the baseline of a written option or metafield", {
@@ -2689,6 +2697,7 @@ export async function advanceFeaturedAltBaseline(params: {
       featuredAltBaselineType(params.parentType),
       { alt: content.alt },
       FEATURED_ALT_KEYS,
+      true,
     );
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not record the featured alt baseline", {
@@ -3133,6 +3142,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
           featuredAltBaselineType(resourceType),
           { alt: written.alt },
           FEATURED_ALT_KEYS,
+          true,
         );
       }
     } else if (params.translateAs && params.valueBaseline) {
@@ -3144,7 +3154,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
         if (!content) continue;
         const written = Object.fromEntries(Object.entries(content).filter(([key]) => keys.has(key)));
         if (Object.keys(written).length > 0) {
-          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY);
+          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY, subResourceTypeOfGid(id) !== null);
         }
       }
     } else if (!params.translateAs) {
@@ -3174,8 +3184,10 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
         const id = item.resourceId ?? resourceId;
         if (item.key !== MEDIA_ALT_KEY || !isMediaImageGid(id)) continue;
         const entry = primaryByResource.get(id)?.[MEDIA_ALT_KEY];
-        if (!entry?.digest || !entry.value.trim()) continue;
+        if (!entry?.digest) continue;
         const want = expected.get(`${id}${PAIR_SEP}${MEDIA_ALT_KEY}`);
+        // An EMPTY read-back counts only where exactly the empty text was written.
+        if (!entry.value.trim() && !(want !== undefined && !want.trim())) continue;
         if (want !== undefined && !sameWrittenValue(entry.value, want)) continue;
         altRows.push({ mediaId: id, digest: entry.digest });
       }
@@ -4187,6 +4199,11 @@ export async function repairStaleTranslations(
   let removed = 0;
   if (mayPurge && !target.neverPurge && toPurge.length > 0) {
     removed = await purgeStaleEntries(gateway, target, mirror, toPurge);
+    // A removal Shopify did not confirm hands a won baseline claim back (only
+    // surfaces that claim set the hook): otherwise a cleared featured alt would
+    // advance past translations that are still live.
+    const owedRemovals = toPurge.filter((entry) => !entry.filled);
+    if (removed < owedRemovals.length) await notifyUndelivered(target, owedRemovals, "purgeUnconfirmed");
     // Protect what we just changed from a racing webhook sync that re-fetches
     // Shopify before it is consistent again — under the SAME key as every other
     // claim in this module. Marking the bare `resourceId` here made a
