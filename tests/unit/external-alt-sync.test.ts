@@ -669,24 +669,77 @@ describe("review round 2", () => {
     expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
   });
 
-  it("the market purge is an ALLOWLIST: only overrides Shopify reports outdated, never a failed market", async () => {
+  it("the market purge is an ALLOWLIST: overrides read with a text in a treated language of a market whose read succeeded", async () => {
     await reconcileExternalAltChanges(
       params({
+        foreignLocales: ["en"],
         failedMarketIds: ["gid://shopify/Market/2"],
         translations: [
           { mediaId: M1, locale: "en", altText: "A", marketId: "gid://shopify/Market/1", outdated: true },
           { mediaId: M1, locale: "en", altText: "B", marketId: "gid://shopify/Market/2", outdated: true },
+          // Owner decision 2026-11-30: outdated is never set on an alt, so a proven move
+          // takes the override of a treated language whatever the flag says.
           { mediaId: M1, locale: "en", altText: "C", marketId: "gid://shopify/Market/3", outdated: false },
           { mediaId: M1, locale: "en", altText: "D", marketId: "gid://shopify/Market/4" },
+          // empty text: never read as an override; a language this run does not treat: kept
+          { mediaId: M1, locale: "en", altText: " ", marketId: "gid://shopify/Market/5" },
+          { mediaId: M1, locale: "fr", altText: "F", marketId: "gid://shopify/Market/1" },
         ],
       }),
     );
-    const only = (repairs[0] as any) && (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
+    const only = (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
     const scope = ((only as any).mock.calls.at(-1) as any[])[3];
-    expect([...scope.onlyOverrides]).toEqual([
-      ["gid://shopify/MediaImage/11", "gid://shopify/Market/1", "en", "alt"].join("\u0000"),
-    ]);
+    const key = (market: string, locale = "en") => ["gid://shopify/MediaImage/11", `gid://shopify/Market/${market}`, locale, "alt"].join("\u0000");
+    expect([...scope.onlyOverrides].sort()).toEqual([key("1"), key("3"), key("4")].sort());
     expect(scope.currentOverrides).toBeUndefined();
+  });
+
+  it("an override in a language that was not read (unreadLocales) is never purged", async () => {
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en", "fr"],
+        unreadLocales: ["fr"],
+        translations: [
+          { mediaId: M1, locale: "en", altText: "A", marketId: "gid://shopify/Market/1" },
+          { mediaId: M1, locale: "fr", altText: "F", marketId: "gid://shopify/Market/1" },
+        ],
+      }),
+    );
+    const only = (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
+    const scope = ((only as any).mock.calls.at(-1) as any[])[3];
+    expect([...scope.onlyOverrides].map((k: string) => k.split("\u0000")[2])).toEqual(["en"]);
+  });
+
+  it("a library file: the same allowlist (override with a text, treated language, readable market)", async () => {
+    const FILE = "gid://shopify/MediaImage/9992";
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(FILE, "old")]);
+    await reconcileExternalAltChanges(
+      params({
+        library: true,
+        productId: FILE,
+        productTitle: "f.png",
+        foreignLocales: ["en"],
+        failedMarketIds: ["gid://shopify/Market/2"],
+        content: new Map([[FILE, { value: "x", digest: "n" }]]),
+        translations: [
+          { mediaId: FILE, locale: "en", altText: "A", marketId: "gid://shopify/Market/1" },
+          { mediaId: FILE, locale: "en", altText: "B", marketId: "gid://shopify/Market/2" },
+        ],
+      }),
+    );
+    const only = (await import("../../app/services/translations/stale-translation-sync.server")).repairStaleTranslations;
+    const calls = (only as any).mock.calls as any[][];
+    expect(repairs.at(-1)?.target.resourceId).toBe(FILE);
+    const scope = calls.at(-1)![3];
+    expect([...scope.onlyOverrides].map((k: string) => k.split("\u0000")[1])).toEqual(["gid://shopify/Market/1"]);
+  });
+
+  it("auto-translate OFF: no repair runs, so no override is purged", async () => {
+    policy.autoTranslateExternalChanges = false;
+    await reconcileExternalAltChanges(
+      params({ translations: [{ mediaId: M1, locale: "en", altText: "A", marketId: "gid://shopify/Market/1" }] }),
+    );
+    expect(repairs).toEqual([]);
   });
 });
 

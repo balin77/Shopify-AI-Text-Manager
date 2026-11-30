@@ -2401,6 +2401,11 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           }
         : params;
 
+    const provenLocales = new Set<string>(
+      surface && policy.autoTranslateExternalChanges && !featuredCleared
+        ? stale.filter((entry) => entry.digestProof || entry.filled).map((entry) => entry.locale)
+        : [],
+    );
     return await repairStaleTranslations(await withHandleResolver(repairParams, policy), stale, policy, {
       keys: [...new Set(stale.map((entry) => entry.key))],
       // Every locale this shop could hold an override in: the rows the sync
@@ -2416,6 +2421,10 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // whose read succeeded and a language that was read (a mirror row of a
       // failed read proves nothing). A cleared alt takes every such override; a
       // refresh keeps the ones Shopify says are current (`outdated: false`).
+      // A PROVEN digest move (owner decision 2026-11-30) also takes the
+      // overrides of the languages this run treats (`provenLocales`): Shopify
+      // never flags an alt `outdated`, so waiting for the flag left the override
+      // of the old text live for good. Only with auto-translate on.
       ...(surface
         ? {
             onlyOverrides: new Set(
@@ -2426,7 +2435,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
                     !!row.value?.trim() &&
                     !featuredFailedMarkets.has(row.marketId ?? "") &&
                     !featuredUnread.has(row.locale) &&
-                    (featuredCleared || row.outdated === true),
+                    (featuredCleared || row.outdated === true || provenLocales.has(row.locale)),
                 )
                 .map((row) => marketOverrideKey(surface.imageId, row.marketId ?? "", row.locale, row.key)),
             ),
@@ -2438,9 +2447,17 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // sync fetches every market layer with its own `outdated` flag.
       // A CLEARED featured alt has no current override: nothing was re-translated
       // against an empty source, so nothing is walked past.
+      // `outdated: false` is no evidence on an ALT (never set there, MEASURED), so
+      // in a language with a proven move it does not shield the override.
       currentOverrides: new Set(
         translations
-          .filter((row) => !featuredCleared && (row.marketId ?? "") !== "" && row.outdated === false)
+          .filter(
+            (row) =>
+              !featuredCleared &&
+              (row.marketId ?? "") !== "" &&
+              row.outdated === false &&
+              !(surface && provenLocales.has(row.locale)),
+          )
           .map((row) => marketOverrideKey(surface ? surface.imageId : resourceId, row.marketId ?? "", row.locale, row.key)),
       ),
     });

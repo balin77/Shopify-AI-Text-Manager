@@ -673,15 +673,18 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   // batch for all of them, one Task row. Per-image locks keep it from being
   // aborted by a save of another image (see `repairTarget`).
   if (!lib) markTranslationSaved(altTextSyncShieldId(productId));
-  // ALLOWLIST: an override is purged only where Shopify itself reports it
-  // `outdated: true` (positive proof), and never in a market whose read failed
-  // (a row of that layer is a stale mirror row, not evidence).
+  // ALLOWLIST. An override is purged where (a) Shopify itself reports it
+  // `outdated: true`, or (b) - owner decision 2026-11-30 - this run treats its
+  // (image, language) after a digest-PROVEN move: Shopify never flags an alt
+  // `outdated` (MEASURED), so waiting for (a) left the override of the old text
+  // live for good, while a title's override goes exactly when its global row is
+  // refreshed or filled. Never from a market whose read failed (a row of that
+  // layer is a stale mirror row, not evidence), never a row read without a text,
+  // never in a language that was not read (no entry exists for one). The repair
+  // purges before the AI runs and not at all on a managed stand-down (it stands
+  // the whole run down first), exactly like the title surfaces.
   const failedMarkets = new Set(params.failedMarketIds ?? []);
-  const onlyOverrides = new Set(
-    params.translations
-      .filter((row) => (row.marketId ?? "") !== "" && row.outdated === true && !failedMarkets.has(row.marketId))
-      .map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)),
-  );
+  const onlyOverrides = provenAltOverrides(params.translations, entries, failedMarkets);
   const result: ExternalAltResult = { moved: moved.length, started: 0, taskIds: [] };
   const target = {
     ...repairTarget(mediaOfEntries()),
@@ -774,4 +777,28 @@ async function targetParts(params: ExternalAltParams) {
       ? contentTranslationMirror(params.shop)
       : productImageAltMirror(params.shop, params.productId),
   };
+}
+
+/**
+ * The override rows of the (image, language) pairs a digest-proven run treats,
+ * as the purge's allowlist (`marketOverrideKey`). Rows Shopify flags
+ * `outdated: true` are included as before. Exported for tests.
+ */
+export function provenAltOverrides(
+  translations: ExternalAltParams["translations"],
+  entries: readonly StaleTranslation[],
+  failedMarkets: ReadonlySet<string>,
+): Set<string> {
+  const treated = new Set(entries.map((entry) => `${entry.resourceId as string}\u0000${entry.locale}`));
+  return new Set(
+    translations
+      .filter(
+        (row) =>
+          (row.marketId ?? "") !== "" &&
+          !failedMarkets.has(row.marketId) &&
+          !!row.altText?.trim() &&
+          (row.outdated === true || treated.has(`${row.mediaId}\u0000${row.locale}`)),
+      )
+      .map((row) => marketOverrideKey(row.mediaId, row.marketId, row.locale, MEDIA_ALT_KEY)),
+  );
 }

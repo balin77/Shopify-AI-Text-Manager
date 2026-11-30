@@ -91,8 +91,9 @@
  * clears the row, so the next night starts a new cycle.
  *
  * The MARKET layer is deliberately not read (like the content sweep): the
- * override purge is an allowlist of overrides Shopify reports `outdated`, and
- * with no market rows in hand the allowlist is empty - nothing is purged. The
+ * override purge is an allowlist of overrides this look READ (owner decision
+ * 2026-11-30: those of the languages a proven move treats), and with no market
+ * rows in hand the allowlist is empty - nothing is purged, never blindly. The
  * webhook path (which reads every layer) covers overrides.
  *
  * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B3): `MEDIA_IMAGE` pages

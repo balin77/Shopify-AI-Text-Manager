@@ -4899,6 +4899,54 @@ describe("featured-image alt of a collection / article reconciled from outside (
       db.contentTranslation.findMany.mockResolvedValue([]);
     });
 
+    describe("a PROVEN digest move takes the market overrides of the treated languages (owner 2026-11-30)", () => {
+      const mirrorRows: any[] = [
+        { key: "image_alt_text", locale: "de", marketId: "gid://shopify/Market/1" },
+        { key: "image_alt_text", locale: "fr", marketId: "gid://shopify/Market/1" },
+        { key: "image_alt_text", locale: "de", marketId: "gid://shopify/Market/2" },
+      ];
+      const arm = () => {
+        db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+        db.contentTranslation.findMany.mockImplementation(async (args: any): Promise<any[]> =>
+          args?.where?.marketId?.not === ""
+            ? mirrorRows.filter((row) => (args.where.locale?.in ?? []).includes(row.locale))
+            : [],
+        );
+      };
+      const rows = [
+        { key: "alt", value: "Altes Bild M1", locale: "de", marketId: "gid://shopify/Market/1", outdated: false },
+        { key: "alt", value: "Altes Bild M2", locale: "de", marketId: "gid://shopify/Market/2", outdated: false },
+        { key: "alt", value: "Image M1", locale: "fr", marketId: "gid://shopify/Market/1", outdated: false },
+      ];
+
+      it("removes the override (outdated:false does not shield it) - not in an unread language, not in a failed market", async () => {
+        arm();
+        await run({ rows, unreadLocales: ["fr"], failedMarketIds: ["gid://shopify/Market/2"] });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual(["gid://shopify/Market/1"]);
+        expect(shopify.removeCalls.some((c) => c.locale === "fr")).toBe(false);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("auto-translate OFF: nothing is purged on a changed, non-empty text", async () => {
+        arm();
+        policy.autoTranslateExternalChanges = false;
+        policy.purgeOnPrimaryChange = true;
+        await run({ rows });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual([]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("an override read WITHOUT a text is never purged", async () => {
+        arm();
+        await run({ rows: rows.map((row) => ({ ...row, value: " " })) });
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual([]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+    });
+
     it("no stored baseline: nothing is removed (rule one)", async () => {
       db.primaryDigestBaseline.findUnique.mockResolvedValue(null);
       await clearedRun();
