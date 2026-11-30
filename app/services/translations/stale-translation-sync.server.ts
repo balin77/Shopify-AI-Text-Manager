@@ -1942,6 +1942,25 @@ async function notifyUndelivered(
   }
 }
 
+/**
+ * THE ONE RULE for every path that puts FILLS on the retry list: a resource with a
+ * digest-proven REFRESH still open (`digestProof`) must not have its fills
+ * enqueued. Its proof lives only in a baseline that is HELD or handed back, and
+ * `retryAutoTranslation` advances the alt baseline - which would use the refresh's
+ * proof up. The held / handed-back baseline proves both again at the next event
+ * (or sweep), and the freshly filled languages then hold the new text.
+ */
+function openRefreshIds(entries: readonly StaleTranslation[], defaultId: string): Set<string> {
+  return new Set(entries.filter((entry) => entry.digestProof).map((entry) => entry.resourceId ?? defaultId));
+}
+function withoutOpenRefresh(
+  entries: readonly StaleTranslation[],
+  open: ReadonlySet<string>,
+  defaultId: string,
+): StaleTranslation[] {
+  return entries.filter((entry) => !entry.digestProof && !open.has(entry.resourceId ?? defaultId));
+}
+
 /** Plan the delayed re-check of the object a repair target belongs to (a product, a collection or an article; nothing else has a sync path to re-run). */
 function scheduleRecheckForTarget(target: RepairTarget): void {
   const kind = recheckKindOfResourceType(target.resourceType);
@@ -2230,6 +2249,13 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // and revert it — that one then being proven again. Untouched, the move
       // stays provable all the same.
       baseline.skipWrite = true;
+      if (surface && stale.some((entry) => entry.digestProof)) {
+        // A refresh is open next to the refused fills: the untouched baseline
+        // proves BOTH again later; a retry row would advance it past the refresh.
+        stale = [];
+        await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
+        return NOTHING;
+      }
       await deferToRetryList(stale.filter((entry) => entry.baselineFill));
       stale = stale.filter((entry) => !entry.baselineFill);
       await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
@@ -2254,7 +2280,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         baseline.skipWrite = true;
         await deferManagedRefusal(
           params,
-          stale.filter((entry) => entry.baselineFill),
+          // An open digest-proven refresh keeps the (untouched) baseline as its
+          // proof: no fill of this surface goes on the retry list then.
+          surface && stale.some((entry) => entry.digestProof) ? [] : stale.filter((entry) => entry.baselineFill),
           refusal,
           "limit",
           baseline.db,
@@ -2312,6 +2340,16 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       } else if (stale.some((entry) => entry.baselineFill)) {
         const granted =
           dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, retryId, baseline.db, dailyLimit);
+        if (granted !== "granted" && surface && stale.some((entry) => entry.digestProof)) {
+          // The claim advanced the row past an OPEN refresh: take it back whole
+          // and enqueue nothing - the restored baseline proves refresh and fills
+          // again at the next event (a retry row would use the proof up).
+          if (granted === "spent" && dailyLimit !== null) {
+            await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
+          }
+          await settleLostClaim(params, baseline, primaryContent);
+          return NOTHING;
+        }
         if (granted !== "granted") {
           // The claim already advanced the row; the final write puts the held
           // keys back to their ORIGINAL digests.
@@ -4221,7 +4259,11 @@ export async function repairStaleTranslations(
       if (!target.retryId) {
         await deferManagedRefusal(
           target,
-          retranslate.filter((entry) => entry.filled),
+          withoutOpenRefresh(
+            retranslate.filter((entry) => entry.filled),
+            openRefreshIds(retranslate, resourceId),
+            resourceId,
+          ),
           refusal,
         );
       }
@@ -4501,7 +4543,11 @@ export async function repairStaleTranslations(
               error: managedRefusalRetryError(outcome.managedRefusal),
             });
           } else if (!superseded) {
-            await deferManagedRefusal(target, retranslate, outcome.managedRefusal);
+            await deferManagedRefusal(
+              target,
+              withoutOpenRefresh(retranslate, openRefreshIds(retranslate, resourceId), resourceId),
+              outcome.managedRefusal,
+            );
           }
           await notifyUndelivered(target, retranslate, "managedRefusal");
           return;
@@ -4551,6 +4597,7 @@ export async function repairStaleTranslations(
           retranslate,
           superseded ? [] : outcome.startFailed ? retranslate : failedLive,
           outcome.startFailed ? "could_not_start" : failedLive.length > 0 ? "not_delivered" : undefined,
+          new Set((outcome.sourceMoved ?? []).map((entry) => entry.resourceId ?? resourceId)),
         );
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
@@ -4732,6 +4779,8 @@ async function recordUndelivered(
   handedAll: readonly StaleTranslation[],
   undeliveredAll: readonly StaleTranslation[],
   error?: RetryErrorCode,
+  /** Resources whose refresh was skipped because the SOURCE moved again (their claim is handed back). */
+  movedAgain: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   // A digest-proven REFRESH never goes on the retry list: the list only FILLS
   // empty languages and `retryAutoTranslation` advances the baseline, so the
@@ -4741,13 +4790,11 @@ async function recordUndelivered(
   // The fills of a resource whose REFRESH went undelivered stay off the list as
   // well: the retry would advance that resource's baseline and use up the proof
   // of the refresh. The handed-back claim proves both again at the next event.
-  const refreshLost = new Set(
-    undeliveredAll.filter((entry) => entry.digestProof).map((entry) => entry.resourceId ?? target.resourceId),
-  );
-  const keep = (entry: StaleTranslation) =>
-    !entry.digestProof && !refreshLost.has(entry.resourceId ?? target.resourceId);
-  const handed = handedAll.filter(keep);
-  const undelivered = undeliveredAll.filter(keep);
+  const refreshLost = new Set([...openRefreshIds(undeliveredAll, target.resourceId), ...movedAgain]);
+  // `handed` only loses the digest-proven entries themselves: the fills it names
+  // that WERE delivered still have to clear an older row (`removeDeliveredRetryPairs`).
+  const handed = handedAll.filter((entry) => !entry.digestProof);
+  const undelivered = withoutOpenRefresh(undeliveredAll, refreshLost, target.resourceId);
   try {
     const toPairs = (entries: readonly StaleTranslation[]): RetryPair[] =>
       entries.filter((entry) => entry.key !== "handle").map((entry) => ({ key: entry.key, locale: entry.locale }));

@@ -440,6 +440,49 @@ describe("a moved digest", () => {
   });
 });
 
+describe("a lost REFRESH keeps its proof: the fills of that medium never reach the retry list (review)", () => {
+  // M1 holds an existing en translation (refresh, digest-proven) and no fr (fill); M2 holds nothing (fills only).
+  const setup = () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false } } };
+    return params({
+      foreignLocales: ["en", "fr"],
+      content: new Map([
+        [M1, { value: "a", digest: "n1" }],
+        [M2, { value: "b", digest: "n2" }],
+      ]),
+      translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+    });
+  };
+  const retriedMedia = () =>
+    (db.autoTranslateRetry.upsert.mock.calls as any[][]).map((c) => c[0].create.resourceId).sort();
+
+  it("a managed refusal before the run: only the medium WITHOUT an open refresh is deferred", async () => {
+    gate.refusal = "budgetExceeded";
+    await reconcileExternalAltChanges(setup());
+    expect(repairs).toEqual([]);
+    expect(retriedMedia()).toEqual([M2]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the daily limit already spent: same rule, baseline untouched", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 5 });
+    await reconcileExternalAltChanges(setup());
+    expect(retriedMedia()).toEqual([M2]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the unit refused AFTER the claim: claims go back, again only the plain-fill medium is deferred", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.updateMany.mockResolvedValue({ count: 0 });
+    await reconcileExternalAltChanges(setup());
+    expect(retriedMedia()).toEqual([M2]);
+    // two claims + two rollbacks
+    expect(db.primaryDigestBaseline.updateMany.mock.calls).toHaveLength(4);
+  });
+});
+
 describe("the brake", () => {
   it("a spent daily limit refuses BEFORE any Shopify call or claim, defers the fills and leaves the row alone", async () => {
     policy.autoTranslateDailyLimit = 5;

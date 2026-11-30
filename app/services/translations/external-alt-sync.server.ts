@@ -529,8 +529,15 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     repairStaleTranslations,
   } = await import("./stale-translation-sync.server");
 
+  // A medium with an open digest-proven refresh keeps its proof in the HELD or
+  // handed-back baseline: its fills never go on the retry list (the retry would
+  // advance the baseline past the refresh). The next event or sweep proves both.
+  const openRefresh = () =>
+    new Set(entries.filter((e) => e.digestProof).map((e) => e.resourceId as string));
   const deferFills = async (reason: "limit" | "failed") => {
+    const open = openRefresh();
     for (const media of new Set(fills.map((f) => f.resourceId as string))) {
+      if (open.has(media)) continue;
       await enqueueTranslationRetry(
         {
           shop,
@@ -560,7 +567,8 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   const standTarget = { ...repairTarget(moved.map((m) => m.mediaId)) };
   const refusal = await managedRepairRefusal(shop, productId);
   if (refusal) {
-    await deferManagedRefusal(standTarget, fills, refusal, "limit", db);
+    const open = openRefresh();
+    await deferManagedRefusal(standTarget, fills.filter((f) => !open.has(f.resourceId as string)), refusal, "limit", db);
     await recordManagedStandDown(standTarget, refusal);
     // A stand-down settles nothing: no baseline write at all.
     return { ...NONE, moved: moved.length, managedStandDown: true };
