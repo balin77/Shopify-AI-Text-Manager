@@ -1520,8 +1520,32 @@ export async function localeStatesOnShopify(
   key: string = MEDIA_ALT_KEY,
 ): Promise<Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }> | null> {
   const out = new Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }>();
+  type Node = {
+    resourceId?: string;
+    translatableContent?: Array<{ key: string; digest?: string | null }> | null;
+    translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
+  };
+  /** false = the node carries no translations list (no answer, never "nothing translated"). */
+  const take = (node: Node | null | undefined): boolean => {
+    if (!node?.resourceId) return true;
+    if (!Array.isArray(node.translations)) return false;
+    const row = node.translations.find((t) => t.key === key);
+    out.set(node.resourceId, {
+      value: row?.value && row.value.trim() ? row.value : "",
+      outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
+      // The CURRENT source digest of this key (null = not listed: unknown, never "moved").
+      sourceDigest: node.translatableContent?.find((c) => c.key === key)?.digest ?? null,
+    });
+    return true;
+  };
   try {
-    for (const ids of chunk([...new Set(resourceIds)], 250)) {
+    // `translatableResourcesByIds` is MEASURED for MediaImage ids. A featured image
+    // (CollectionImage / ArticleImage) is read the way `translatedOnShopify` reads it,
+    // through `translatableResource(id)`: the bundled door is NOT measured for those.
+    const ids = [...new Set(resourceIds)];
+    const bundled = ids.filter((id) => id.includes("/MediaImage/"));
+    const single = ids.filter((id) => !id.includes("/MediaImage/"));
+    for (const chunkIds of chunk(bundled, 250)) {
       const response = await gateway.graphql(
         `#graphql
           query localeStatesPresent($resourceIds: [ID!]!, $locale: String!, $first: Int!) {
@@ -1542,36 +1566,43 @@ export async function localeStatesOnShopify(
               }
             }
           }`,
-        { variables: { resourceIds: ids, locale, first: ids.length } },
+        { variables: { resourceIds: chunkIds, locale, first: chunkIds.length } },
       );
       const payload = (await response.json()) as {
-        data?: {
-          translatableResourcesByIds?: {
-            edges?: Array<{
-              node?: {
-                resourceId?: string;
-                translatableContent?: Array<{ key: string; digest?: string | null }> | null;
-                translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
-              } | null;
-            }> | null;
-          } | null;
-        };
+        data?: { translatableResourcesByIds?: { edges?: Array<{ node?: Node | null }> | null } | null };
         errors?: Array<{ message?: string }>;
       };
       if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
       for (const edge of payload.data?.translatableResourcesByIds?.edges ?? []) {
-        const node = edge?.node;
-        if (!node?.resourceId) continue;
-        // A null list is no answer, not "nothing translated".
-        if (!Array.isArray(node.translations)) return null;
-        const row = node.translations.find((t) => t.key === key);
-        out.set(node.resourceId, {
-          value: row?.value && row.value.trim() ? row.value : "",
-          outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
-          // The CURRENT source digest of this key (null = not listed: unknown, never "moved").
-          sourceDigest: node.translatableContent?.find((c) => c.key === key)?.digest ?? null,
-        });
+        if (!take(edge?.node)) return null;
       }
+    }
+    for (const id of single) {
+      const response = await gateway.graphql(
+        `#graphql
+          query localeStatePresentOne($resourceId: ID!, $locale: String!) {
+            translatableResource(resourceId: $resourceId) {
+              resourceId
+              translatableContent {
+                key
+                digest
+              }
+              translations(locale: $locale) {
+                key
+                value
+                outdated
+              }
+            }
+          }`,
+        { variables: { resourceId: id, locale } },
+      );
+      const payload = (await response.json()) as {
+        data?: { translatableResource?: Node | null };
+        errors?: Array<{ message?: string }>;
+      };
+      if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+      const node = payload.data?.translatableResource;
+      if (!node || !take({ ...node, resourceId: node.resourceId ?? id })) return null;
     }
     // A resource that came back with no node at all is unknown, not empty.
     for (const id of resourceIds) if (!out.has(id)) return null;
@@ -2031,13 +2062,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
     let stale = declineKeys(addressed(
-      findStaleTranslations(translations, primaryContent, previousDigests, {
-        ...(managedKeys ? { managedKeys } : {}),
-        // An image alt is never flagged `outdated` by Shopify (MEASURED 2026-11-30):
-        // the digest move is the proof (owner decision), guarded by the value
-        // re-check right before the write.
-        ...(surface ? { digestProof: true } : {}),
-      }),
+      findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
     ));
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
@@ -2095,6 +2120,10 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
+        // An image alt is never flagged `outdated` by Shopify (MEASURED 2026-11-30):
+        // the digest move is the proof (owner decision), guarded by the value
+        // re-check right before the write. Only here, under auto-translate: with
+        // it off the pass above stays as it was (only what Shopify flags).
         ...(surface ? { digestProof: true } : {}),
         // The SAME option the repair partitions with: without it a handle
         // fill is never emitted, and a changed primary handle made in the
@@ -2814,8 +2843,9 @@ export async function advanceFeaturedAltBaseline(params: {
  *  - the PROOF is a `PrimaryDigestBaseline` row of the alt's own
  *    (`featuredAltBaselineId`, `{ alt: digest }`), written on every look —
  *    rule one: no stored digest, no evidence, so the first look only records;
- *  - an existing translation is only REFRESHED when Shopify flags it
- *    `outdated` (digest moved AND outdated), and only locales that hold
+ *  - an existing translation is REFRESHED when the digest moved (Shopify never
+ *    flags an image alt `outdated`, MEASURED 2026-11-30; `digestProof`, guarded
+ *    by the value re-check right before the write), and locales that hold
  *    nothing are FILLED (second entrance, under the brake);
  *  - the lock is `featuredAltLockId`, shared with every save that writes this
  *    alt, and the mirror rewrites the parent's `image_alt_text` row.
@@ -4690,10 +4720,16 @@ async function readableAltTitle(shop: string, scope: RetryScope): Promise<string
 async function recordUndelivered(
   target: RepairTarget,
   /** Everything the run set out to translate. */
-  handed: readonly StaleTranslation[],
-  undelivered: readonly StaleTranslation[],
+  handedAll: readonly StaleTranslation[],
+  undeliveredAll: readonly StaleTranslation[],
   error?: RetryErrorCode,
 ): Promise<void> {
+  // A digest-proven REFRESH never goes on the retry list: the list only FILLS
+  // empty languages and `retryAutoTranslation` advances the baseline, so the
+  // stale text would stay for good. Its owner is the claim hand-back
+  // (`onUndelivered`), which makes the next event prove the move again.
+  const handed = handedAll.filter((entry) => !entry.digestProof);
+  const undelivered = undeliveredAll.filter((entry) => !entry.digestProof);
   try {
     const toPairs = (entries: readonly StaleTranslation[]): RetryPair[] =>
       entries.filter((entry) => entry.key !== "handle").map((entry) => ({ key: entry.key, locale: entry.locale }));

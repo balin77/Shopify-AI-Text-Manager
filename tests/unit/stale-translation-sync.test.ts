@@ -4474,20 +4474,14 @@ describe("featured-image alt of a collection / article reconciled from outside (
     const base = imageHolding({ de: ["alt"], fr: ["alt"] }) as any;
     const client = {
       graphql: vi.fn(async (q: string, o?: any) =>
-        q.includes("localeStatesPresent")
+        q.includes("localeStatePresentOne")
           ? {
               json: async () => ({
                 data: {
-                  translatableResourcesByIds: {
-                    edges: [
-                      {
-                        node: {
-                          resourceId: IMAGE,
-                          translatableContent: [{ key: "alt", digest: NEW }],
-                          translations: [{ key: "alt", value: held[o.variables.locale], outdated: false }],
-                        },
-                      },
-                    ],
+                  translatableResource: {
+                    resourceId: IMAGE,
+                    translatableContent: [{ key: "alt", digest: NEW }],
+                    translations: [{ key: "alt", value: held[o.variables.locale], outdated: false }],
                   },
                 },
               }),
@@ -4526,20 +4520,14 @@ describe("featured-image alt of a collection / article reconciled from outside (
     const base = imageHolding({ fr: ["alt"] }) as any;
     const client = {
       graphql: vi.fn(async (q: string, o?: any) => {
-        if (!q.includes("localeStatesPresent")) return base.graphql(q, o);
+        if (!q.includes("localeStatePresentOne")) return base.graphql(q, o);
         return {
           json: async () => ({
             data: {
-              translatableResourcesByIds: {
-                edges: [
-                  {
-                    node: {
-                      resourceId: IMAGE,
-                      translatableContent: [{ key: "alt", digest: NEW }],
-                      translations: [{ key: "alt", value: "Vom Skript", outdated: false }],
-                    },
-                  },
-                ],
+              translatableResource: {
+                resourceId: IMAGE,
+                translatableContent: [{ key: "alt", digest: NEW }],
+                translations: [{ key: "alt", value: "Vom Skript", outdated: false }],
               },
             },
           }),
@@ -4554,6 +4542,67 @@ describe("featured-image alt of a collection / article reconciled from outside (
     await awaitDetachedRetranslations();
     expect(shopify.registerCalls).toEqual([]);
     expect(shopify.removeCalls).toEqual([]);
+  });
+
+  describe("review K1 / M1 / M2 - a digest-proven refresh is never a removal, never a retry row", () => {
+    const rereadOne = (value: string) => {
+      const base = imageHolding({ fr: ["alt"] }) as any;
+      return {
+        graphql: vi.fn(async (q: string, o?: any) =>
+          q.includes("localeStatePresentOne")
+            ? { json: async () => ({ data: { translatableResource: { resourceId: IMAGE, translatableContent: [{ key: "alt", digest: NEW }], translations: [{ key: "alt", value, outdated: false }] } } }) }
+            : base.graphql(q, o),
+        ),
+      } as never;
+    };
+    const changed = { rows: [{ key: "alt", value: "Image ancienne", locale: "fr", marketId: "", outdated: false }], foreignLocales: ["fr"] };
+
+    it("K1: auto-translate OFF, deletion ON, changed alt: nothing is removed (only what Shopify flags is a purge)", async () => {
+      policy.autoTranslateExternalChanges = false;
+      policy.purgeOnPrimaryChange = true;
+      policy.purgeUnreconciledSurfaces = true;
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await run({ client: rereadOne("Image ancienne"), ...changed });
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+      expect(shopify.registerCalls).toEqual([]);
+    });
+
+    it("K1: auto-translate ON, deletion ON, an alt the value prompt would flatten (a line break): declined, never removed", async () => {
+      policy.purgeOnPrimaryChange = true;
+      policy.purgeUnreconciledSurfaces = true;
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      await run({
+        client: rereadOne("Image ancienne"),
+        primaryContent: { alt: { value: "Zeile eins\nZeile zwei", digest: NEW } },
+        ...changed,
+      });
+      await awaitDetachedRetranslations();
+      expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("M1: a digest-proven refresh the AI could not deliver is NOT on the retry list (the claim goes back instead)", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      ai.translateValues = vi.fn(async () => {
+        throw new Error("provider down");
+      });
+      db.autoTranslateRetry.upsert.mockClear();
+      await run({ client: rereadOne("Image ancienne"), ...changed });
+      await awaitDetachedRetranslations();
+      expect(db.autoTranslateRetry.upsert).not.toHaveBeenCalled();
+      expect(shopify.removeCalls).toEqual([]);
+    });
+
+    it("M2: the featured image's state is read through translatableResource(id), not the unmeasured bundled door", async () => {
+      db.primaryDigestBaseline.findUnique.mockResolvedValue({ digests: { alt: OLD } });
+      const client = rereadOne("Image ancienne") as any;
+      await run({ client, ...changed });
+      await awaitDetachedRetranslations();
+      const queries = (client.graphql.mock.calls as any[][]).map((c) => c[0] as string);
+      expect(queries.some((q) => q.includes("localeStatePresentOne"))).toBe(true);
+      expect(queries.some((q) => q.includes("translatableResourcesByIds"))).toBe(false);
+      expect(shopify.registerCalls.map((c) => c.locale)).toEqual(["fr"]);
+    });
   });
 
   describe("an alt CLEARED outside (MEASURED 2026-11-30: listed with value \"\" and the digest of the empty string)", () => {

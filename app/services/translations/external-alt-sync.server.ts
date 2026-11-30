@@ -590,6 +590,18 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       // translation is still the very one the move was proven against and the
       // source is still the proven text (see `digestProofRefreshOwed`).
       const stillOwed = entry.filled ? !state?.value : !!state && digestProofRefreshOwed(entry, state);
+      // The source moved AGAIN since this look read it: nothing is claimed, and
+      // the newer move (its own event may have lost to the stand-down) is looked
+      // at once more after the window.
+      if (
+        !entry.filled &&
+        !lib &&
+        state?.sourceDigest &&
+        entry.digest &&
+        state.sourceDigest !== entry.digest
+      ) {
+        scheduleExternalRecheck({ shop, kind: "product", id: productId });
+      }
       if (!stillOwed) entries.splice(entries.indexOf(entry), 1);
     }
   }

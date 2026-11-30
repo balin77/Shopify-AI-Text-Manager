@@ -536,18 +536,21 @@ export function findStaleTranslations(
  * owed, given what Shopify holds RIGHT NOW (the re-read right before the write)?
  * Replaces the `outdated` flag's protection on the image-alt surfaces: the
  * existing translation must still be exactly the one the move was proven against
- * (somebody who translated meanwhile wins) and the source must still be the
- * proven text (a source that moved again is the next event's work). An unknown
+ * (somebody who translated meanwhile wins; one removed meanwhile is a fill) and
+ * the source must still be the proven text (a source that moved again is the
+ * next event's work). An unknown
  * current digest (not listed) does not veto - the value check stands alone then.
  */
 export function digestProofRefreshOwed(
   entry: Pick<StaleTranslation, "existingValue" | "digest">,
   state: { value: string; sourceDigest?: string | null },
 ): boolean {
-  if (!state.value || !state.value.trim()) return false;
-  if ((entry.existingValue ?? "").trim() !== state.value.trim()) return false;
+  // A source that moved again is the next event's work, whatever the locale holds.
   if (state.sourceDigest && entry.digest && state.sourceDigest !== entry.digest) return false;
-  return true;
+  // The translation was removed meanwhile: the locale is EMPTY, so it is a fill
+  // of the still-proven text (nothing of anybody's is overwritten).
+  if (!state.value || !state.value.trim()) return true;
+  return (entry.existingValue ?? "").trim() === state.value.trim();
 }
 
 /**
@@ -800,7 +803,12 @@ export function partitionStaleTranslations(
     // caller that passed it under the wrong switch — or for a key the rules
     // refuse to fill, which is what `handle` now is — from turning a filled
     // entry into a removal of a translation that does not exist.
-    if (entry.filled && verdict !== "retranslate") continue;
+    // A digest-proven refresh (image alts) is the same: nothing but the source
+    // digest says the translation is stale, so what the automation cannot
+    // deliver (auto-translate off, a text the prompt would flatten) is LEFT
+    // standing - never a purge, never `declined` (which a stored deletion
+    // answer would remove).
+    if ((entry.filled || entry.digestProof) && verdict !== "retranslate") continue;
     if (verdict === "retranslate") retranslate.push(entry);
     else if (verdict === "declined") declined.push(entry);
     else purge.push(entry);

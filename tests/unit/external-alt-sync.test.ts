@@ -359,6 +359,28 @@ describe("a moved digest", () => {
     expect(repairs).toEqual([]);
   });
 
+  it("a source that moved AGAIN plans a re-check of the product (its own event may have lost to the stand-down)", async () => {
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false, sourceDigest: "D-newer" } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+      }),
+    );
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+  });
+
+  it("a translation removed between detection and write is a FILL of the proven text (empty locale), not 'delivered'", async () => {
+    states.byLocale = { en: { [M1]: { value: "", outdated: null, sourceDigest: "D-new" } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+  });
+
   it("RULE ONE for a refresh: an existing translation and a changed text but no stored baseline writes only the baseline", async () => {
     db.primaryDigestBaseline.findMany.mockResolvedValue([]);
     states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false } } };

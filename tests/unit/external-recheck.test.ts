@@ -64,6 +64,17 @@ describe("scheduleExternalRecheck", () => {
     expect(runner).toHaveBeenCalled();
   });
 
+  it("a later request never pulls a pending re-check FORWARD", async () => {
+    const runner = vi.fn(async () => {});
+    __setRecheckRunnerForTests(runner);
+    scheduleExternalRecheck({ shop: SHOP, kind: "product", id: PRODUCT, delayMs: 5 * 60_000 });
+    scheduleExternalRecheck({ shop: SHOP, kind: "product", id: PRODUCT });
+    await vi.advanceTimersByTimeAsync(RECHECK_DEFAULT_DELAY_MS + 1_000);
+    expect(runner).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(runner).toHaveBeenCalledTimes(1);
+  });
+
   it("is bounded per shop: the request past the cap is dropped, another shop is not affected", () => {
     __setRecheckRunnerForTests(async () => {});
     for (let i = 0; i < MAX_PENDING_PER_SHOP; i++) {

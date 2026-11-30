@@ -76,6 +76,8 @@ interface Entry {
   /** A request that arrived while the re-check ran (its delay). */
   again: number | null;
   firstRequestedAt: number;
+  /** When the pending timer fires. */
+  dueAt: number;
 }
 
 const entries = new Map<string, Entry>();
@@ -106,6 +108,7 @@ function pendingCount(shop: string): number {
 
 function arm(entry: Entry, delayMs: number): void {
   if (entry.timer) clearTimeout(entry.timer);
+  entry.dueAt = Date.now() + delayMs;
   const timer = setTimeout(() => {
     void fire(entry);
   }, delayMs);
@@ -165,7 +168,9 @@ export function scheduleExternalRecheck(request: RecheckRequest): ScheduleOutcom
       }
       // Pending: a later stand-down moves it back, but never past the bound.
       const latest = existing.firstRequestedAt + MAX_TOTAL_DEFER_MS;
-      arm(existing, Math.max(1_000, Math.min(delay, latest - Date.now())));
+      // The LATER time wins: a request never pulls a pending re-check forward.
+      const wanted = Math.max(1_000, Math.min(delay, latest - Date.now()));
+      if (Date.now() + wanted > existing.dueAt) arm(existing, wanted);
       return "postponed";
     }
     if (pendingCount(request.shop) >= MAX_PENDING_PER_SHOP) {
@@ -186,6 +191,7 @@ export function scheduleExternalRecheck(request: RecheckRequest): ScheduleOutcom
       running: false,
       again: null,
       firstRequestedAt: Date.now(),
+      dueAt: 0,
     };
     entries.set(key, entry);
     arm(entry, delay);
