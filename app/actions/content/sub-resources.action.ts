@@ -2143,12 +2143,16 @@ async function handleSavePrimarySubResourcesUnlocked(
     // gone through, so nothing here may fail the save.
     if (selfRetranslated && somethingChanged) {
       try {
+      // No `expectedValue` here on purpose: an own CLEARING never reaches this
+      // repair (an empty option name or value is refused by `applyOptionChange`, a
+      // cleared metafield lands in `removedMetafieldIds`, not in `savedMetafields`),
+      // and for a non-empty save a verbatim read-back is not guaranteed (Shopify
+      // normalises) - a mismatch would decline the entry with no retry.
       const changed: Array<{
         resourceId: string;
         resourceType: string;
         key: string;
         retranslatable?: boolean;
-        expectedValue?: string;
       }> = [];
       for (const optionId of changedOptionIds) {
         if (!isValidShopifyGID(optionId)) continue;
@@ -2156,9 +2160,7 @@ async function handleSavePrimarySubResourcesUnlocked(
         // Same rule as the purge above: only what the merchant actually moved.
         // An option whose VALUES changed did not necessarily get a new name.
         if (changes?.name !== undefined) {
-          // `expectedValue`: what this save WROTE, so a lagging read-back is never
-          // taken for the text and an own clearing is recognised as "" written.
-          changed.push({ resourceId: optionId, resourceType: "ProductOption", key: "name", expectedValue: changes.name });
+          changed.push({ resourceId: optionId, resourceType: "ProductOption", key: "name" });
         }
         for (const valueUpdate of changes?.valueUpdates ?? []) {
           if (!valueUpdate.id || !isValidShopifyGID(valueUpdate.id)) continue;
@@ -2166,7 +2168,6 @@ async function handleSavePrimarySubResourcesUnlocked(
             resourceId: valueUpdate.id,
             resourceType: "ProductOptionValue",
             key: "name",
-            expectedValue: valueUpdate.name,
           });
         }
       }
@@ -2200,14 +2201,6 @@ async function handleSavePrimarySubResourcesUnlocked(
             metafieldTypes.get(metafieldId) ?? savedMetafieldTypes.get(metafieldId) ?? "",
           ),
         });
-        // Only a single-line text metafield (the one type the repair re-translates):
-        // other types are normalised by Shopify and would never read back verbatim.
-        if (
-          isBatchTranslatableValueType(metafieldTypes.get(metafieldId) ?? savedMetafieldTypes.get(metafieldId) ?? "") &&
-          typeof metafieldChanges[metafieldId] === "string"
-        ) {
-          changed[changed.length - 1].expectedValue = metafieldChanges[metafieldId];
-        }
       }
 
       if (changed.length > 0) {

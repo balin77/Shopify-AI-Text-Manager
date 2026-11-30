@@ -1265,7 +1265,7 @@ describe('handleSavePrimarySubResources — the primary metafield write', () => 
 
       const changed = vi.mocked(reconcileAfterPrimarySave).mock.calls[0][0].changed;
       expect(changed).toEqual([
-        { resourceId: NEW, resourceType: 'Metafield', key: 'value', retranslatable: true, expectedValue: 'Baumwolle' },
+        { resourceId: NEW, resourceType: 'Metafield', key: 'value', retranslatable: true },
       ]);
     });
 
