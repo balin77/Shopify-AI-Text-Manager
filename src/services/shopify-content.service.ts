@@ -2199,6 +2199,7 @@ export class ShopifyContentService {
               parentId: resourceId,
               parentType: resourceType,
               imageId,
+              writtenAlt: updates.imageAltText,
             });
           }
         } catch (baselineError: unknown) {

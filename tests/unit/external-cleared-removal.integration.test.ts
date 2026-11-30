@@ -190,6 +190,9 @@ describe("7.1 - an option name cleared outside, REAL repair", () => {
     // Only the confirmed pair (en) is dropped locally.
     const deleted = (db.contentTranslation.deleteMany.mock.calls as any[]).map((c) => c[0].where.locale);
     expect(deleted).toEqual(["en"]);
+    // A partial confirmation hands the baseline claim back.
+    const calls = db.primaryDigestBaseline.updateMany.mock.calls as any[];
+    expect(calls.some((c) => c[0]?.data?.digests?.name === "D-old")).toBe(true);
   });
 
   it("auto-translate off + delete-on-change off: no translationsRemove", async () => {

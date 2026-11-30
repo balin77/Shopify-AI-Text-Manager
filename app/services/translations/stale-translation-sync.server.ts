@@ -1367,7 +1367,7 @@ async function persistPrimaryDigestBaseline(
   // The target is built from the ORIGINAL (so a held key reverts to the digest
   // it had before a claim advanced it) and compared with what the row holds
   // NOW — only a difference costs a write.
-  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS);
+  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS && !baseline.noClearAdvance);
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
@@ -1428,7 +1428,7 @@ async function claimPrimaryBaseline(
   baseline: BaselineState,
 ): Promise<boolean> {
   if (baseline.original === null) return false;
-  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS);
+  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS && !baseline.noClearAdvance);
   if (!claimed) return false;
   const result = await claimBaselineDigests(shop, baseline.id, baseline.original, claimed, baseline.db);
   if (result === "won") {
@@ -1931,6 +1931,8 @@ interface BaselineState {
   id: string;
   /** The keys the row records; absent = the content-field vocabulary. */
   managedKeys?: ReadonlySet<string>;
+  /** A cleared featured alt with a language nobody could read: the baseline must NOT advance to the empty digest (that language is not cleaned yet). */
+  noClearAdvance?: boolean;
 }
 
 async function reconcileDetected(params: ReconcileParams, baseline: BaselineState): Promise<ReconcileResult> {
@@ -1988,6 +1990,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       return NOTHING;
     }
 
+    const featuredCleared = !!surface && !!primaryContent.alt && !primaryContent.alt.value.trim();
+    if (featuredCleared && params.unreadLocales?.length) baseline.noClearAdvance = true;
+
     // Detection runs FIRST and without the fill, because it is pure and the
     // policy read is a database round trip: a resource where nothing moved —
     // which is nearly every webhook, a price edit included (a price moves no
@@ -2023,6 +2028,20 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // answers (`purgeOnPrimaryChange`, `purgeUnreconciledSurfaces`) are the same
     // column, so the line below only makes that explicit. Only the cleared case:
     // a changed, non-empty text keeps the policy as it was.
+    if (featuredCleared) {
+      // A failed policy read must not decide a removal: nothing is claimed,
+      // removed or recorded (the move stays provable).
+      const { DEFAULT_POLICY } = await import("./translation-change-policy.server");
+      if (policy === DEFAULT_POLICY) {
+        baseline.skipWrite = true;
+        return NOTHING;
+      }
+      // A language nobody could read loses nothing now (and keeps the baseline, see above).
+      if (params.unreadLocales?.length) {
+        const unreadSet = new Set(params.unreadLocales);
+        stale = stale.filter((entry) => !unreadSet.has(entry.locale));
+      }
+    }
     if (surface && primaryContent.alt && !primaryContent.alt.value.trim() && !policy.autoTranslateExternalChanges) {
       policy = { ...policy, purgeOnPrimaryChange: policy.purgeUnreconciledSurfaces };
     }
@@ -2172,6 +2191,12 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           return { removed: 0, retranslating: 0, startFailed: true, managedStandDown: refusal };
         }
       }
+    }
+    // A cleared featured alt: a language nobody could read loses nothing (the
+    // recomputed fill above may have re-added its entry).
+    if (featuredCleared && params.unreadLocales?.length) {
+      const unreadNow = new Set(params.unreadLocales);
+      stale = stale.filter((entry) => !unreadNow.has(entry.locale));
     }
     const refreshesKey = (key: string) => stale.some((entry) => !entry.baselineFill && entry.key === key);
     if (stale.some((entry) => entry.baselineFill)) {
@@ -2686,18 +2711,25 @@ export async function advanceFeaturedAltBaseline(params: {
   parentId: string;
   parentType: string;
   imageId: string;
+  /**
+   * The alt this save WROTE. An empty read-back advances the baseline to the
+   * digest of the empty text ONLY where exactly "" was written (a lagging read
+   * showing "" after a save of X must not); without it never to empty.
+   */
+  writtenAlt?: string;
 }): Promise<void> {
   try {
     const gateway = gatewayFor(params.client, params.shop);
     const content = (await currentPrimaryContent(gateway, [params.imageId])).get(params.imageId);
     if (!content?.alt) return;
+    const advanceCleared = params.writtenAlt !== undefined && !params.writtenAlt.trim() && !content.alt.value.trim();
     await advancePrimaryBaselineAfterSave(
       params.shop,
       featuredAltBaselineId(params.parentId),
       featuredAltBaselineType(params.parentType),
       { alt: content.alt },
       FEATURED_ALT_KEYS,
-      true,
+      advanceCleared,
     );
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not record the featured alt baseline", {
@@ -3136,13 +3168,15 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       // on the claim below and writes nothing).
       const written = primaryByResource.get(featuredImageId);
       if (written?.alt) {
+        const wantAlt = expected.get(`${featuredImageId}${PAIR_SEP}alt`);
+        const clearedOk = wantAlt !== undefined && !wantAlt.trim() && !written.alt.value.trim();
         await advancePrimaryBaselineAfterSave(
           shop,
           featuredAltBaselineId(resourceId),
           featuredAltBaselineType(resourceType),
           { alt: written.alt },
           FEATURED_ALT_KEYS,
-          true,
+          clearedOk,
         );
       }
     } else if (params.translateAs && params.valueBaseline) {
@@ -3154,7 +3188,16 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
         if (!content) continue;
         const written = Object.fromEntries(Object.entries(content).filter(([key]) => keys.has(key)));
         if (Object.keys(written).length > 0) {
-          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY, subResourceTypeOfGid(id) !== null);
+          // An empty read-back moves a sub-resource baseline to the empty digest
+          // only where EXACTLY "" was written for every empty key.
+          const clearedOk =
+            subResourceTypeOfGid(id) !== null &&
+            Object.entries(written).every(([key, entry]) => {
+              if (entry.value.trim()) return true;
+              const want = expected.get(`${id}${PAIR_SEP}${key}`);
+              return want !== undefined && !want.trim();
+            });
+          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY, clearedOk);
         }
       }
     } else if (!params.translateAs) {
@@ -4203,7 +4246,11 @@ export async function repairStaleTranslations(
     // surfaces that claim set the hook): otherwise a cleared featured alt would
     // advance past translations that are still live.
     const owedRemovals = toPurge.filter((entry) => !entry.filled);
-    if (removed < owedRemovals.length) await notifyUndelivered(target, owedRemovals, "purgeUnconfirmed");
+    // Only the featured alt (its own claimed baseline row): the value surfaces
+    // keep their behaviour.
+    if (removed < owedRemovals.length && target.lockId === featuredAltLockId(target.resourceId)) {
+      await notifyUndelivered(target, owedRemovals, "purgeUnconfirmed");
+    }
     // Protect what we just changed from a racing webhook sync that re-fetches
     // Shopify before it is consistent again — under the SAME key as every other
     // claim in this module. Marking the bare `resourceId` here made a
