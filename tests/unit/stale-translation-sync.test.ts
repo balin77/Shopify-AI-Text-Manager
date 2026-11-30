@@ -4992,6 +4992,29 @@ describe("featured-image alt of a collection / article reconciled from outside (
         db.contentTranslation.findMany.mockResolvedValue([]);
       });
 
+      it("no candidate override: the pre-purge check costs no extra Shopify read", async () => {
+        arm();
+        const client = refreshClient({ value: "Altes Bild" }) as any;
+        await run({ client, foreignLocales: ["de"], rows: [globalDe] }, `gid://shopify/Collection/${++nextProductId}6`);
+        await awaitDetachedRetranslations();
+        const stateReads = client.graphql.mock.calls.filter((c: any[]) => String(c[0]).includes("localeStatePresentOne"));
+        // The run's own re-check before the write is the only read of that kind.
+        expect(stateReads.length).toBeLessThanOrEqual(1);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      });
+
+      it("a rejected Shopify read keeps the overrides and the reconciliation does not fail", async () => {
+        arm();
+        const base = refreshClient({ value: "Altes Bild" }) as any;
+        base.graphql.mockRejectedValue(new Error("boom"));
+        await expect(
+          run({ client: base, foreignLocales: ["de"], rows: [globalDe, deOverride] }, `gid://shopify/Collection/${++nextProductId}5`),
+        ).resolves.toBeDefined();
+        await awaitDetachedRetranslations();
+        expect(shopify.removeMarkets).toEqual([]);
+        db.contentTranslation.findMany.mockResolvedValue([]);
+      }, 40000);
+
       it("a managed stand-down purges nothing", async () => {
         arm();
         gate.refusal = "consentMissing";

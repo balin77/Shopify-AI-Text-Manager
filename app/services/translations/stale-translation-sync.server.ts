@@ -2411,7 +2411,20 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       for (const entry of stale) if (entry.filled) provenLocales.add(entry.locale);
       const proofEntries = stale.filter((entry) => entry.digestProof && !entry.filled);
       const gateway = gatewayFor(params.client, shop);
+      // Only a language that really holds a candidate override costs a Shopify read.
+      const candidateLocales = new Set(
+        translations
+          .filter(
+            (row) =>
+              (row.marketId ?? "") !== "" &&
+              !!row.value?.trim() &&
+              !featuredFailedMarkets.has(row.marketId ?? "") &&
+              !featuredUnread.has(row.locale),
+          )
+          .map((row) => row.locale),
+      );
       for (const locale of new Set(proofEntries.map((entry) => entry.locale))) {
+        if (!candidateLocales.has(locale)) continue;
         const states = await localeStatesOnShopify(gateway, [surface.imageId], locale, "alt");
         const state = states?.get(surface.imageId);
         if (!state) continue;
