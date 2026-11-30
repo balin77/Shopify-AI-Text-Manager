@@ -242,6 +242,21 @@ export interface StaleTranslation {
    * baseline back when it refuses.
    */
   baselineFill?: boolean;
+  /**
+   * This REFRESH is proven by the source DIGEST alone (a stored baseline, a
+   * digest that moved, a non-empty text), not by Shopify's `outdated` flag -
+   * MEASURED 2026-11-30 (cp-testbericht 3.1): Shopify never flags a translation
+   * of an IMAGE alt (`MediaImage`, `CollectionImage`) as outdated, so waiting for
+   * the flag meant an already translated alt was never refreshed. Owner decision
+   * 2026-11-30 ("the proof is enough") - for the image-alt surfaces only. The
+   * flag's protection is replaced by a value check right before the write: the
+   * repair re-reads the locale, and a translation whose VALUE differs from
+   * `existingValue` (somebody translated meanwhile) or a source whose digest no
+   * longer equals `digest` (the text moved again) is not written.
+   */
+  digestProof?: boolean;
+  /** With `digestProof`: the value of the existing translation when the move was proven. */
+  existingValue?: string;
   reason: StaleReason;
   /** The CURRENT primary value ("" when the field was cleared). */
   primaryValue: string;
@@ -353,6 +368,12 @@ export function findStaleTranslations(
      * article's featured image) passes its own.
      */
     managedKeys?: ReadonlySet<string>;
+    /**
+     * The first entrance is satisfied by the digest alone for a translation that
+     * HOLDS a value (see `StaleTranslation.digestProof`). Only for the image-alt
+     * surfaces, where Shopify never sets `outdated`.
+     */
+    digestProof?: boolean;
   } = {},
 ): StaleTranslation[] {
   const managedKeys = opts.managedKeys ?? MANAGED_TRANSLATION_KEYS;
@@ -398,10 +419,14 @@ export function findStaleTranslations(
     if (!primaryKnown) continue;
 
     let reason: StaleReason | null = null;
+    let digestProof = false;
     if (row.outdated === true) {
       reason = "outdated";
     } else if (primaryEmpty && managedKeys.has(row.key)) {
       reason = "primary-empty";
+    } else if (opts.digestProof && !primaryEmpty && !!row.value && !!row.value.trim() && !!entry?.digest) {
+      reason = "outdated";
+      digestProof = true;
     }
     if (!reason) continue;
 
@@ -421,6 +446,7 @@ export function findStaleTranslations(
       reason,
       primaryValue,
       digest: entry?.digest ?? null,
+      ...(digestProof ? { digestProof: true, existingValue: row.value ?? "" } : {}),
     });
   }
 
@@ -503,6 +529,28 @@ export function findStaleTranslations(
   }
 
   return stale;
+}
+
+/**
+ * Is a REFRESH proven by the digest alone (`StaleTranslation.digestProof`) still
+ * owed, given what Shopify holds RIGHT NOW (the re-read right before the write)?
+ * Replaces the `outdated` flag's protection on the image-alt surfaces: the
+ * existing translation must still be exactly the one the move was proven against
+ * (somebody who translated meanwhile wins; one removed meanwhile is a fill) and
+ * the source must still be the proven text (a source that moved again is the
+ * next event's work). An unknown
+ * current digest (not listed) does not veto - the value check stands alone then.
+ */
+export function digestProofRefreshOwed(
+  entry: Pick<StaleTranslation, "existingValue" | "digest">,
+  state: { value: string; sourceDigest?: string | null },
+): boolean {
+  // A source that moved again is the next event's work, whatever the locale holds.
+  if (state.sourceDigest && entry.digest && state.sourceDigest !== entry.digest) return false;
+  // The translation was removed meanwhile: the locale is EMPTY, so it is a fill
+  // of the still-proven text (nothing of anybody's is overwritten).
+  if (!state.value || !state.value.trim()) return true;
+  return (entry.existingValue ?? "").trim() === state.value.trim();
 }
 
 /**
@@ -755,7 +803,14 @@ export function partitionStaleTranslations(
     // caller that passed it under the wrong switch — or for a key the rules
     // refuse to fill, which is what `handle` now is — from turning a filled
     // entry into a removal of a translation that does not exist.
-    if (entry.filled && verdict !== "retranslate") continue;
+    // A digest-proven refresh (image alts) is the same: nothing but the source
+    // digest says the translation is stale, so what the automation cannot
+    // deliver (auto-translate off, a text the prompt would flatten) is LEFT
+    // standing - never a purge, never `declined` (which a stored deletion
+    // answer would remove).
+    // (A rejected digest-proven entry, e.g. a multi-line alt, uses up its proof without
+    // a hand-back: the automation could never deliver it. KNOWN_ISSUES.)
+    if ((entry.filled || entry.digestProof) && verdict !== "retranslate") continue;
     if (verdict === "retranslate") retranslate.push(entry);
     else if (verdict === "declined") declined.push(entry);
     else purge.push(entry);

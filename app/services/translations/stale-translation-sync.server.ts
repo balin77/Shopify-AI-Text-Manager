@@ -96,6 +96,7 @@ import {
   isMediaImageGid,
   MEDIA_ALT_KEY,
 } from "./media-alt-baseline.server";
+import { recheckKindOfResourceType, scheduleExternalRecheck } from "./external-recheck.server";
 import { SUB_RESOURCE_KEY, subResourceTypeOfGid } from "./sub-resource-baseline.server";
 import {
   classifyStaleTranslation,
@@ -106,6 +107,7 @@ import {
   nextPrimaryDigestBaseline,
   primaryDigestBaselineTarget,
   partitionStaleTranslations,
+  digestProofRefreshOwed,
   primaryBaselineMovedKeys,
   type PrimaryContentEntry,
   type StaleTranslation,
@@ -1510,16 +1512,49 @@ async function translatedOnShopify(
  * `errors`, a missing node, a null list): the caller must act on nothing, never
  * on "empty". A resource Shopify returns no node for is absent from the map and
  * the caller reads that as inconclusive as well.
+ *
+ * Two doors: every id goes through the bundled query, EXCEPT a featured image
+ * (`CollectionImage` / `ArticleImage` GID), which is read one by one through
+ * `translatableResource(id)` because the bundled door is not measured for it
+ * (one query per image and locale; a collection has one featured image).
+ * Both also read the key's current SOURCE digest (`sourceDigest`).
  */
 export async function localeStatesOnShopify(
   gateway: ShopifyApiGateway,
   resourceIds: readonly string[],
   locale: string,
   key: string = MEDIA_ALT_KEY,
-): Promise<Map<string, { value: string; outdated: boolean | null }> | null> {
-  const out = new Map<string, { value: string; outdated: boolean | null }>();
+): Promise<Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }> | null> {
+  const out = new Map<string, { value: string; outdated: boolean | null; sourceDigest: string | null }>();
+  type Node = {
+    resourceId?: string;
+    translatableContent?: Array<{ key: string; digest?: string | null }> | null;
+    translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
+  };
+  /** false = the node carries no translations list (no answer, never "nothing translated"). */
+  const take = (node: Node | null | undefined): boolean => {
+    if (!node?.resourceId) return true;
+    if (!Array.isArray(node.translations)) return false;
+    const row = node.translations.find((t) => t.key === key);
+    out.set(node.resourceId, {
+      value: row?.value && row.value.trim() ? row.value : "",
+      outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
+      // The CURRENT source digest of this key (null = not listed: unknown, never "moved").
+      sourceDigest: node.translatableContent?.find((c) => c.key === key)?.digest ?? null,
+    });
+    return true;
+  };
   try {
-    for (const ids of chunk([...new Set(resourceIds)], 250)) {
+    // `translatableResourcesByIds` stays the door for everything but a featured
+    // image (MediaImage MEASURED; options, option values and metafields keep their
+    // one bundled query per locale). Only a CollectionImage / ArticleImage is read
+    // the way `translatedOnShopify` reads it, through `translatableResource(id)`:
+    // the bundled door is NOT measured for those.
+    const ids = [...new Set(resourceIds)];
+    const isFeaturedImage = (id: string) => id.includes("/CollectionImage/") || id.includes("/ArticleImage/");
+    const bundled = ids.filter((id) => !isFeaturedImage(id));
+    const single = ids.filter(isFeaturedImage);
+    for (const chunkIds of chunk(bundled, 250)) {
       const response = await gateway.graphql(
         `#graphql
           query localeStatesPresent($resourceIds: [ID!]!, $locale: String!, $first: Int!) {
@@ -1527,6 +1562,10 @@ export async function localeStatesOnShopify(
               edges {
                 node {
                   resourceId
+                  translatableContent {
+                    key
+                    digest
+                  }
                   translations(locale: $locale) {
                     key
                     value
@@ -1536,33 +1575,43 @@ export async function localeStatesOnShopify(
               }
             }
           }`,
-        { variables: { resourceIds: ids, locale, first: ids.length } },
+        { variables: { resourceIds: chunkIds, locale, first: chunkIds.length } },
       );
       const payload = (await response.json()) as {
-        data?: {
-          translatableResourcesByIds?: {
-            edges?: Array<{
-              node?: {
-                resourceId?: string;
-                translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
-              } | null;
-            }> | null;
-          } | null;
-        };
+        data?: { translatableResourcesByIds?: { edges?: Array<{ node?: Node | null }> | null } | null };
         errors?: Array<{ message?: string }>;
       };
       if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
       for (const edge of payload.data?.translatableResourcesByIds?.edges ?? []) {
-        const node = edge?.node;
-        if (!node?.resourceId) continue;
-        // A null list is no answer, not "nothing translated".
-        if (!Array.isArray(node.translations)) return null;
-        const row = node.translations.find((t) => t.key === key);
-        out.set(node.resourceId, {
-          value: row?.value && row.value.trim() ? row.value : "",
-          outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
-        });
+        if (!take(edge?.node)) return null;
       }
+    }
+    for (const id of single) {
+      const response = await gateway.graphql(
+        `#graphql
+          query localeStatePresentOne($resourceId: ID!, $locale: String!) {
+            translatableResource(resourceId: $resourceId) {
+              resourceId
+              translatableContent {
+                key
+                digest
+              }
+              translations(locale: $locale) {
+                key
+                value
+                outdated
+              }
+            }
+          }`,
+        { variables: { resourceId: id, locale } },
+      );
+      const payload = (await response.json()) as {
+        data?: { translatableResource?: Node | null };
+        errors?: Array<{ message?: string }>;
+      };
+      if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+      const node = payload.data?.translatableResource;
+      if (!node || !take({ ...node, resourceId: node.resourceId ?? id })) return null;
     }
     // A resource that came back with no node at all is unknown, not empty.
     for (const id of resourceIds) if (!out.has(id)) return null;
@@ -1893,6 +1942,31 @@ async function notifyUndelivered(
   }
 }
 
+/**
+ * THE ONE RULE for every path that puts FILLS on the retry list: a resource with a
+ * digest-proven REFRESH still open (`digestProof`) must not have its fills
+ * enqueued. Its proof lives only in a baseline that is HELD or handed back, and
+ * `retryAutoTranslation` advances the alt baseline - which would use the refresh's
+ * proof up. The held / handed-back baseline proves both again at the next event
+ * (or sweep), and the freshly filled languages then hold the new text.
+ */
+function openRefreshIds(entries: readonly StaleTranslation[], defaultId: string): Set<string> {
+  return new Set(entries.filter((entry) => entry.digestProof).map((entry) => entry.resourceId ?? defaultId));
+}
+function withoutOpenRefresh(
+  entries: readonly StaleTranslation[],
+  open: ReadonlySet<string>,
+  defaultId: string,
+): StaleTranslation[] {
+  return entries.filter((entry) => !entry.digestProof && !open.has(entry.resourceId ?? defaultId));
+}
+
+/** Plan the delayed re-check of the object a repair target belongs to (a product, a collection or an article; nothing else has a sync path to re-run). */
+function scheduleRecheckForTarget(target: RepairTarget): void {
+  const kind = recheckKindOfResourceType(target.resourceType);
+  if (kind) scheduleExternalRecheck({ shop: target.shop, kind, id: target.resourceId });
+}
+
 /** Take a claim this run won back (every key held, conditional on what the
  *  claim wrote). Best-effort, never throws. */
 async function settleLostClaim(
@@ -1993,6 +2067,14 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // admin edit made in the same window for good, while leaving it costs at
       // most one look that finds the locales already filled by that save.
       baseline.skipWrite = true;
+      // Stood down: an outside edit made inside this window is not proven and
+      // no further event comes, so the object is looked at once more after it
+      // (external-recheck.server.ts). Only objects a sync path can re-run; the
+      // webhook-less types and the value surfaces have the nightly sweep.
+      if (!params.valueBaseline && (!params.translateAs || surface)) {
+        const kind = recheckKindOfResourceType(resourceType);
+        if (kind) scheduleExternalRecheck({ shop, kind, id: resourceId });
+      }
       return NOTHING;
     }
 
@@ -2066,6 +2148,11 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
+        // An image alt is never flagged `outdated` by Shopify (MEASURED 2026-11-30):
+        // the digest move is the proof (owner decision), guarded by the value
+        // re-check right before the write. Only here, under auto-translate: with
+        // it off the pass above stays as it was (only what Shopify flags).
+        ...(surface ? { digestProof: true } : {}),
         // The SAME option the repair partitions with: without it a handle
         // fill is never emitted, and a changed primary handle made in the
         // Shopify admin left every untranslated language on the primary slug.
@@ -2162,6 +2249,13 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       // and revert it — that one then being proven again. Untouched, the move
       // stays provable all the same.
       baseline.skipWrite = true;
+      if (surface && stale.some((entry) => entry.digestProof)) {
+        // A refresh is open next to the refused fills: the untouched baseline
+        // proves BOTH again later; a retry row would advance it past the refresh.
+        stale = [];
+        await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
+        return NOTHING;
+      }
       await deferToRetryList(stale.filter((entry) => entry.baselineFill));
       stale = stale.filter((entry) => !entry.baselineFill);
       await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
@@ -2186,7 +2280,9 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         baseline.skipWrite = true;
         await deferManagedRefusal(
           params,
-          stale.filter((entry) => entry.baselineFill),
+          // An open digest-proven refresh keeps the (untouched) baseline as its
+          // proof: no fill of this surface goes on the retry list then.
+          surface && stale.some((entry) => entry.digestProof) ? [] : stale.filter((entry) => entry.baselineFill),
           refusal,
           "limit",
           baseline.db,
@@ -2244,6 +2340,16 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       } else if (stale.some((entry) => entry.baselineFill)) {
         const granted =
           dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, retryId, baseline.db, dailyLimit);
+        if (granted !== "granted" && surface && stale.some((entry) => entry.digestProof)) {
+          // The claim advanced the row past an OPEN refresh: take it back whole
+          // and enqueue nothing - the restored baseline proves refresh and fills
+          // again at the next event (a retry row would use the proof up).
+          if (granted === "spent" && dailyLimit !== null) {
+            await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
+          }
+          await settleLostClaim(params, baseline, primaryContent);
+          return NOTHING;
+        }
         if (granted !== "granted") {
           // The claim already advanced the row; the final write puts the held
           // keys back to their ORIGINAL digests.
@@ -2320,7 +2426,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
                     !!row.value?.trim() &&
                     !featuredFailedMarkets.has(row.marketId ?? "") &&
                     !featuredUnread.has(row.locale) &&
-                    (featuredCleared || row.outdated !== false),
+                    (featuredCleared || row.outdated === true),
                 )
                 .map((row) => marketOverrideKey(surface.imageId, row.marketId ?? "", row.locale, row.key)),
             ),
@@ -2784,8 +2890,9 @@ export async function advanceFeaturedAltBaseline(params: {
  *  - the PROOF is a `PrimaryDigestBaseline` row of the alt's own
  *    (`featuredAltBaselineId`, `{ alt: digest }`), written on every look —
  *    rule one: no stored digest, no evidence, so the first look only records;
- *  - an existing translation is only REFRESHED when Shopify flags it
- *    `outdated` (digest moved AND outdated), and only locales that hold
+ *  - an existing translation is REFRESHED when the digest moved (Shopify never
+ *    flags an image alt `outdated`, MEASURED 2026-11-30; `digestProof`, guarded
+ *    by the value re-check right before the write), and locales that hold
  *    nothing are FILLED (second entrance, under the brake);
  *  - the lock is `featuredAltLockId`, shared with every save that writes this
  *    alt, and the mirror rewrites the parent's `image_alt_text` row.
@@ -4152,7 +4259,11 @@ export async function repairStaleTranslations(
       if (!target.retryId) {
         await deferManagedRefusal(
           target,
-          retranslate.filter((entry) => entry.filled),
+          withoutOpenRefresh(
+            retranslate.filter((entry) => entry.filled),
+            openRefreshIds(retranslate, resourceId),
+            resourceId,
+          ),
           refusal,
         );
       }
@@ -4394,20 +4505,26 @@ export async function repairStaleTranslations(
         // hand-written value is newer than everything decided here, and
         // deleting it would be the one unrecoverable outcome. The next change
         // event repairs whatever is genuinely still stale.
+        // A refresh proven by the DIGEST alone (`digestProof`: image alts) is never
+        // purged here either: nothing but the source digest says the translation
+        // is stale (Shopify never flags it), so a failed AI call or a re-read that
+        // could not answer must leave it standing - the claim is handed back and
+        // the next event proves the move again.
+        const purgeable = failedLive.filter((entry) => !entry.digestProof);
         if (
           mayPurge &&
           !target.neverPurge &&
           !outcome.startFailed &&
-          failedLive.length > 0 &&
+          purgeable.length > 0 &&
           !superseded
         ) {
-          const removed = await purgeStaleEntries(runGateway, target, mirror, failedLive);
+          const removed = await purgeStaleEntries(runGateway, target, mirror, purgeable);
           const expected = new Set(
-            failedLive
+            purgeable
               .filter((entry) => !entry.filled)
               .map((entry) => `${entry.resourceId ?? resourceId}${IN_FLIGHT_SEP}${entry.locale}${IN_FLIGHT_SEP}${entry.key}`),
           ).size;
-          if (removed < expected) await notifyUndelivered(target, failedLive, "purgeUnconfirmed");
+          if (removed < expected) await notifyUndelivered(target, purgeable, "purgeUnconfirmed");
         }
         if (outcome.registered.length > 0) claim();
         // A MANAGED refusal is not "could not deliver": nothing was tried.
@@ -4426,7 +4543,11 @@ export async function repairStaleTranslations(
               error: managedRefusalRetryError(outcome.managedRefusal),
             });
           } else if (!superseded) {
-            await deferManagedRefusal(target, retranslate, outcome.managedRefusal);
+            await deferManagedRefusal(
+              target,
+              withoutOpenRefresh(retranslate, openRefreshIds(retranslate, resourceId), resourceId),
+              outcome.managedRefusal,
+            );
           }
           await notifyUndelivered(target, retranslate, "managedRefusal");
           return;
@@ -4461,6 +4582,13 @@ export async function repairStaleTranslations(
             "superseded",
           );
         }
+        // A digest-proven refresh whose SOURCE moved again before the write: the
+        // newer move may have lost its own claim to ours, so the claim goes back
+        // and the object is looked at again once the window is over.
+        if (outcome.sourceMoved?.length) {
+          await notifyUndelivered(target, outcome.sourceMoved, "superseded");
+          scheduleRecheckForTarget(target);
+        }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
         // their value is newer than anything decided here.
@@ -4469,6 +4597,7 @@ export async function repairStaleTranslations(
           retranslate,
           superseded ? [] : outcome.startFailed ? retranslate : failedLive,
           outcome.startFailed ? "could_not_start" : failedLive.length > 0 ? "not_delivered" : undefined,
+          new Set((outcome.sourceMoved ?? []).map((entry) => entry.resourceId ?? resourceId)),
         );
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
@@ -4647,10 +4776,25 @@ async function readableAltTitle(shop: string, scope: RetryScope): Promise<string
 async function recordUndelivered(
   target: RepairTarget,
   /** Everything the run set out to translate. */
-  handed: readonly StaleTranslation[],
-  undelivered: readonly StaleTranslation[],
+  handedAll: readonly StaleTranslation[],
+  undeliveredAll: readonly StaleTranslation[],
   error?: RetryErrorCode,
+  /** Resources whose refresh was skipped because the SOURCE moved again (their claim is handed back). */
+  movedAgain: ReadonlySet<string> = new Set(),
 ): Promise<void> {
+  // A digest-proven REFRESH never goes on the retry list: the list only FILLS
+  // empty languages and `retryAutoTranslation` advances the baseline, so the
+  // stale text would stay for good. Its owner is the claim hand-back
+  // (`onUndelivered`), which makes the next event prove the move again.
+  //
+  // The fills of a resource whose REFRESH went undelivered stay off the list as
+  // well: the retry would advance that resource's baseline and use up the proof
+  // of the refresh. The handed-back claim proves both again at the next event.
+  const refreshLost = new Set([...openRefreshIds(undeliveredAll, target.resourceId), ...movedAgain]);
+  // `handed` only loses the digest-proven entries themselves: the fills it names
+  // that WERE delivered still have to clear an older row (`removeDeliveredRetryPairs`).
+  const handed = handedAll.filter((entry) => !entry.digestProof);
+  const undelivered = withoutOpenRefresh(undeliveredAll, refreshLost, target.resourceId);
   try {
     const toPairs = (entries: readonly StaleTranslation[]): RetryPair[] =>
       entries.filter((entry) => entry.key !== "handle").map((entry) => ({ key: entry.key, locale: entry.locale }));
@@ -4667,11 +4811,21 @@ async function recordUndelivered(
     const undeliveredByScope = new Map(
       retryScopesOf(target, undelivered).map((scope) => [scope.resourceId, scope] as const),
     );
+    const notDeliveredByScope = new Map(
+      retryScopesOf(
+        target,
+        undeliveredAll.filter((entry) => !entry.digestProof),
+      ).map((scope) => [scope.resourceId, scope] as const),
+    );
     for (const scope of retryScopesOf(target, handed)) {
       // What this run DID deliver is owed nothing any more — including on a row
       // an earlier failure left behind (an exhausted one included).
       const here = toPairs(undeliveredByScope.get(scope.resourceId)?.entries ?? []);
-      const undeliveredIds = new Set(here.map((pair) => `${pair.locale}\u0000${pair.key}`));
+      // What was NOT delivered is judged against EVERY undelivered entry of this
+      // resource, the held-back fills included (`here` is only what may be
+      // enqueued): a fill that failed beside a lost refresh stays on an older row.
+      const failedHere = toPairs(notDeliveredByScope.get(scope.resourceId)?.entries ?? []);
+      const undeliveredIds = new Set(failedHere.map((pair) => `${pair.locale}\u0000${pair.key}`));
       await removeDeliveredRetryPairs(
         target.shop,
         scope.resourceId,
@@ -5263,6 +5417,10 @@ interface RetranslateOutcome {
   /** Entries the pre-register re-check found delivered by somebody else: owed
    *  nothing, and NOT undelivered (never reported to `onUndelivered`). */
   alreadyDelivered?: StaleTranslation[];
+  /** Digest-proven refreshes (also in `alreadyDelivered`) skipped because the
+   *  SOURCE moved again before the write: the claim is handed back and a
+   *  re-check is planned, because the newer move may have lost its own claim. */
+  sourceMoved?: StaleTranslation[];
   /**
    * The run could not START (a DB error on the settings read or the Task row).
    * NOT the same as "the AI failed": the entries are untouched and the fallback
@@ -5358,6 +5516,7 @@ async function runRetranslation(
   const failed: StaleTranslation[] = [];
   /** Entries the pre-register re-check found delivered by somebody else. */
   const alreadyDelivered: StaleTranslation[] = [];
+  const sourceMoved: StaleTranslation[] = [];
   /** Entries left alone because the merchant (or a later save) wrote them since. */
   let supersededEntries = 0;
   /**
@@ -5807,8 +5966,11 @@ async function runRetranslation(
         // PER KEY: a sub-resource translates `name` or `value`, an alt `alt`;
         // asking the default key for them read "empty" and let a translation
         // delivered meanwhile be overwritten.
-        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null }> | null>();
-        if (params.recheckBeforeWrite) {
+        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null; sourceDigest?: string | null }> | null>();
+        // An entry proven by the digest alone (image alts) is re-checked on every
+        // target: its value check replaces the `outdated` flag Shopify never sets.
+        const anyDigestProof = writes.some((w) => w.entry.digestProof);
+        if (params.recheckBeforeWrite || anyDigestProof) {
           const idsByKey = new Map<string, Set<string>>();
           for (const group of byResource.values()) {
             for (const write of group.writes) {
@@ -5823,17 +5985,35 @@ async function runRetranslation(
         }
 
         for (const { ref, writes: resourceWrites } of byResource.values()) {
-          if (params.recheckBeforeWrite) {
+          if (params.recheckBeforeWrite || anyDigestProof) {
             const keep: typeof resourceWrites = [];
             for (const write of resourceWrites) {
+              if (!params.recheckBeforeWrite && !write.entry.digestProof) {
+                keep.push(write);
+                continue;
+              }
               const state = recheckByKey.get(write.entry.key)?.get(ref.resourceId);
               if (!state) {
                 // Unknown: register nothing over a state we could not see. A
                 // fill goes back on the retry list, a refresh to the fallback.
                 undelivered(write.entry);
-              } else if (write.entry.filled ? !!state.value : !!state.value && state.outdated === false) {
+              } else if (
+                write.entry.digestProof
+                  ? !digestProofRefreshOwed(write.entry, state)
+                  : write.entry.filled
+                  ? !!state.value
+                  : !!state.value && state.outdated === false
+              ) {
                 // Somebody delivered it meanwhile: owed nothing.
                 alreadyDelivered.push(write.entry);
+                if (
+                  write.entry.digestProof &&
+                  state.sourceDigest &&
+                  write.entry.digest &&
+                  state.sourceDigest !== write.entry.digest
+                ) {
+                  sourceMoved.push(write.entry);
+                }
               } else {
                 keep.push(write);
               }
@@ -6084,7 +6264,7 @@ async function runRetranslation(
     }
   }
 
-  return { registered, failed, kept: keptHandles, alreadyDelivered };
+  return { registered, failed, kept: keptHandles, alreadyDelivered, sourceMoved };
 }
 
 /**

@@ -24,9 +24,13 @@
  *  - **Moved digest**: every foreign language that holds NOTHING is filled
  *    (Shopify is asked again before any money is spent, and again right before
  *    each register - a script that writes its own translations after the alt
- *    must not be translated twice). An EXISTING translation is only refreshed
- *    when Shopify itself flags it `outdated` - never overwritten on the strength
- *    of the digest alone. The AI run NEVER deletes (`neverPurge` on its repair
+ *    must not be translated twice). An EXISTING translation is REFRESHED on the
+ *    digest move alone (owner decision 2026-11-30 after cp-testbericht 3.1:
+ *    Shopify never flags an image alt `outdated`): its value is held at
+ *    detection and re-read right before the write, and a translation changed
+ *    meanwhile or a source that moved again is not written (`digestProof`).
+ *    A stand-down because of a lock or window plans ONE delayed re-check of the
+ *    product (external-recheck.server.ts). The AI run NEVER deletes (`neverPurge` on its repair
  *    target): not for an AI failure and not for a re-check that could not
  *    answer - what it could not deliver goes on the retry list, and a refresh
  *    that failed stays undone (the retry only fills empty languages). The only
@@ -94,12 +98,13 @@ import {
   marketLayerLockId,
   mediaAltLockId,
 } from "./translation-locks.shared";
-import { classifyStaleTranslation, type StaleTranslation } from "./stale-translations.shared";
+import { classifyStaleTranslation, digestProofRefreshOwed, type StaleTranslation } from "./stale-translations.shared";
 import type { TranslationMirror } from "./stale-translation-sync.server";
 import { libraryAltRepairShape } from "./library-alt-repair.server";
 import { clearedEntry, clearedRemovalPolicy, isClearedSource, mayRemoveClearedText } from "./cleared-text-removal.server";
 import { enqueueTranslationRetry } from "./translation-retry.server";
 import { marketOverrideKey } from "./market-layer-purge.server";
+import { RECHECK_DEFAULT_DELAY_MS, scheduleExternalRecheck } from "./external-recheck.server";
 
 /** The product sync keeps an alt the app wrote itself for this long
  *  (`PRESERVE_WINDOW_MS` there); the same window is "our own save". */
@@ -182,6 +187,10 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     !lib &&
     (isTranslationRecentlySaved(altTextLockId(productId)) || isTranslationRecentlySaved(altTextSyncShieldId(productId)))
   ) {
+    // Stood down WITHOUT touching a baseline: a real outside edit inside this
+    // window would never be proven (no further event comes), so the product is
+    // looked at once more after the window (external-recheck.server.ts).
+    scheduleExternalRecheck({ shop, kind: "product", id: productId });
     return NONE;
   }
 
@@ -191,17 +200,19 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   // and the sync preserves such a row for five minutes) and media with a repair
   // lock on them: not ours to prove, and their baseline is not ours to write.
   let recentlyOwn = new Set<string>();
+  /** Per medium: when the 5-minute own-write window ends (for the re-check delay). */
+  const ownUntil = new Map<string, number>();
   if (!lib) try {
     const rows = (await db.productImage.findMany({
       where: { productId, mediaId: { in: [...params.content.keys()] } },
       select: { mediaId: true, altTextModifiedAt: true },
     })) as Array<{ mediaId: string | null; altTextModifiedAt: Date | null }>;
     const cutoff = Date.now() - OWN_ALT_WINDOW_MS;
-    recentlyOwn = new Set(
-      rows
-        .filter((row) => row.mediaId && row.altTextModifiedAt && row.altTextModifiedAt.getTime() > cutoff)
-        .map((row) => row.mediaId as string),
-    );
+    const own = rows.filter((row) => row.mediaId && row.altTextModifiedAt && row.altTextModifiedAt.getTime() > cutoff);
+    recentlyOwn = new Set(own.map((row) => row.mediaId as string));
+    for (const row of own) {
+      ownUntil.set(row.mediaId as string, Math.max(ownUntil.get(row.mediaId as string) ?? 0, (row.altTextModifiedAt as Date).getTime() + OWN_ALT_WINDOW_MS));
+    }
   } catch {
     // Cannot tell which alts are ours: act on NOTHING rather than guess.
     return NONE;
@@ -217,14 +228,29 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   // the digest of the empty string - provable against a stored baseline (see
   // cleared-text-removal.server.ts). Never a candidate for the AI, never seeded.
   const emptied: Array<{ mediaId: string; digest: string }> = [];
+  let recheckDelay: number | null = null;
   for (const [mediaId, source] of params.content) {
-    if (!isMediaImageGid(mediaId) || standDown(mediaId)) continue;
+    if (!isMediaImageGid(mediaId)) continue;
+    if (standDown(mediaId)) {
+      // The window ends after the longest of its marks: the lock windows (the
+      // default delay covers them) or the five-minute own-write stamp.
+      const until = ownUntil.get(mediaId);
+      const wait = until ? Math.max(RECHECK_DEFAULT_DELAY_MS, until - Date.now() + 15_000) : RECHECK_DEFAULT_DELAY_MS;
+      recheckDelay = Math.max(recheckDelay ?? 0, wait);
+      continue;
+    }
     if (isClearedSource(source)) {
       emptied.push({ mediaId, digest: source.digest as string });
       continue;
     }
     if (!source.digest || !source.value.trim()) continue;
     candidates.push({ mediaId, value: source.value, digest: source.digest });
+  }
+  // A medium stood down: its move (if any) was NOT proven and no further event
+  // will come - look at the product again once the window is over. Not for a
+  // library file (no product; the nightly MEDIA_IMAGE sweep is its net).
+  if (recheckDelay !== null && !lib) {
+    scheduleExternalRecheck({ shop, kind: "product", id: productId, delayMs: recheckDelay });
   }
   if (candidates.length === 0 && emptied.length === 0) return NONE;
 
@@ -404,11 +430,11 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   if (!params.primaryLocale) return { ...NONE, moved: moved.length };
 
   const unread = new Set(params.unreadLocales);
-  const globalRows = new Map<string, Map<string, { outdated: boolean | null }>>();
+  const globalRows = new Map<string, Map<string, { outdated: boolean | null; value: string }>>();
   for (const row of params.translations) {
     if ((row.marketId ?? "") !== "" || !row.altText?.trim()) continue;
-    const perLocale = globalRows.get(row.mediaId) ?? new Map<string, { outdated: boolean | null }>();
-    perLocale.set(row.locale, { outdated: typeof row.outdated === "boolean" ? row.outdated : null });
+    const perLocale = globalRows.get(row.mediaId) ?? new Map<string, { outdated: boolean | null; value: string }>();
+    perLocale.set(row.locale, { outdated: typeof row.outdated === "boolean" ? row.outdated : null, value: row.altText });
     globalRows.set(row.mediaId, perLocale);
   }
 
@@ -426,9 +452,17 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
         continue;
       }
       const row = globalRows.get(media.mediaId)?.get(locale);
-      // A translation that is NOT flagged outdated describes the new text (a
-      // script that wrote its own after the alt) and is never touched.
-      if (row && row.outdated !== true) continue;
+      // THE PROOF IS THE DIGEST (owner decision 2026-11-30, after cp-testbericht
+      // 3.1): Shopify NEVER flags a translation of an image alt as `outdated`
+      // (MEASURED for MediaImage via fileUpdate and productUpdateMedia), so
+      // waiting for the flag meant an already translated alt was never refreshed.
+      // An existing translation is therefore refreshed on the digest move alone
+      // (the baseline exists, the digest differs, the text is not empty). What
+      // replaces the flag's protection: the translation's VALUE is held in the
+      // entry and re-read right before the write - somebody who translated
+      // meanwhile (a script writing its own translation after the alt) wins - and
+      // so is the source digest (a text that moved again is the next event's).
+      // `outdated: true`, where Shopify does set it, stays a reason as well.
       const entry: StaleTranslation = {
         key: MEDIA_ALT_KEY,
         locale,
@@ -437,7 +471,7 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
         reason: "outdated",
         primaryValue: media.value,
         digest: media.digest,
-        ...(row ? {} : { filled: true, baselineFill: true }),
+        ...(row ? { digestProof: true, existingValue: row.value } : { filled: true, baselineFill: true }),
       };
       // Only what WILL be translated: this entrance never deletes.
       if (classifyStaleTranslation(entry, true, { anyKey: true }) === "retranslate") entries.push(entry);
@@ -495,8 +529,15 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
     repairStaleTranslations,
   } = await import("./stale-translation-sync.server");
 
+  // A medium with an open digest-proven refresh keeps its proof in the HELD or
+  // handed-back baseline: its fills never go on the retry list (the retry would
+  // advance the baseline past the refresh). The next event or sweep proves both.
+  const openRefresh = () =>
+    new Set(entries.filter((e) => e.digestProof).map((e) => e.resourceId as string));
   const deferFills = async (reason: "limit" | "failed") => {
+    const open = openRefresh();
     for (const media of new Set(fills.map((f) => f.resourceId as string))) {
+      if (open.has(media)) continue;
       await enqueueTranslationRetry(
         {
           shop,
@@ -526,7 +567,8 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
   const standTarget = { ...repairTarget(moved.map((m) => m.mediaId)) };
   const refusal = await managedRepairRefusal(shop, productId);
   if (refusal) {
-    await deferManagedRefusal(standTarget, fills, refusal, "limit", db);
+    const open = openRefresh();
+    await deferManagedRefusal(standTarget, fills.filter((f) => !open.has(f.resourceId as string)), refusal, "limit", db);
     await recordManagedStandDown(standTarget, refusal);
     // A stand-down settles nothing: no baseline write at all.
     return { ...NONE, moved: moved.length, managedStandDown: true };
@@ -553,8 +595,21 @@ async function run(params: ExternalAltParams): Promise<ExternalAltResult> {
       if (!entries.includes(entry)) continue;
       const state = states.get(entry.resourceId as string);
       // A fill is owed while the locale is still empty; a refresh while the
-      // translation is still there and Shopify has not said it is current.
-      const stillOwed = entry.filled ? !state?.value : !!state?.value && state.outdated !== false;
+      // translation is still the very one the move was proven against and the
+      // source is still the proven text (see `digestProofRefreshOwed`).
+      const stillOwed = entry.filled ? !state?.value : !!state && digestProofRefreshOwed(entry, state);
+      // The source moved AGAIN since this look read it: nothing is claimed, and
+      // the newer move (its own event may have lost to the stand-down) is looked
+      // at once more after the window.
+      if (
+        !entry.filled &&
+        !lib &&
+        state?.sourceDigest &&
+        entry.digest &&
+        state.sourceDigest !== entry.digest
+      ) {
+        scheduleExternalRecheck({ shop, kind: "product", id: productId });
+      }
       if (!stillOwed) entries.splice(entries.indexOf(entry), 1);
     }
   }

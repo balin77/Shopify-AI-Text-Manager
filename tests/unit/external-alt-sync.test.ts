@@ -4,7 +4,7 @@
  * what Shopify flags outdated, the brake, and the rule that our own saves are
  * never proven twice.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const { db, policy, repairs, states, gate } = vi.hoisted(() => {
   const db = {
@@ -45,7 +45,7 @@ const { db, policy, repairs, states, gate } = vi.hoisted(() => {
     policy,
     repairs: [] as Array<{ target: any; entries: any[] }>,
     // locale -> mediaId -> state; `null` answers = unreadable
-    states: { byLocale: {} as Record<string, Record<string, { value: string; outdated: boolean | null }> | null> },
+    states: { byLocale: {} as Record<string, Record<string, { value: string; outdated: boolean | null; sourceDigest?: string }> | null> },
     gate: { refusal: null as string | null, removeUnconfirmed: false },
   };
 });
@@ -77,7 +77,7 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
     localeStatesOnShopify: vi.fn(async (_gw: unknown, ids: string[], locale: string) => {
       const answer = states.byLocale[locale];
       if (answer === null) return null;
-      const out = new Map<string, { value: string; outdated: boolean | null }>();
+      const out = new Map<string, { value: string; outdated: boolean | null; sourceDigest?: string }>();
       for (const id of ids) out.set(id, answer?.[id] ?? { value: "", outdated: null });
       return out;
     }),
@@ -87,6 +87,12 @@ vi.mock("../../app/services/translations/stale-translation-sync.server", async (
 
 import { reconcileExternalAltChanges } from "../../app/services/translations/external-alt-sync.server";
 import { markTranslationSaved } from "../../app/utils/translation-save-lock.server";
+import {
+  __pendingExternalRechecksForTests,
+  __resetExternalRechecksForTests,
+  __setRecheckRunnerForTests,
+  RECHECK_DEFAULT_DELAY_MS,
+} from "../../app/services/translations/external-recheck.server";
 import {
   altTextSyncShieldId,
   mediaAltLockId,
@@ -116,7 +122,13 @@ function params(over: Record<string, unknown> = {}) {
 
 const baseline = (mediaId: string, digest: string) => ({ resourceId: mediaId, digests: { alt: digest } });
 
+afterEach(() => {
+  __resetExternalRechecksForTests();
+  vi.useRealTimers();
+});
+
 beforeEach(() => {
+  __resetExternalRechecksForTests();
   vi.clearAllMocks();
   PRODUCT = `gid://shopify/Product/${++productCounter}`;
   repairs.length = 0;
@@ -278,14 +290,18 @@ describe("a moved digest", () => {
       order.push("unit");
       return { count: 1 };
     });
-    // en already holds a CURRENT translation (a script wrote its own); fr is empty.
+    // en already holds a translation (outdated is false - Shopify never sets it for an alt); fr is empty.
+    states.byLocale = { en: { [M1]: { value: "Alt", outdated: false } } };
     const result = await reconcileExternalAltChanges(
       params({ translations: [{ mediaId: M1, locale: "en", altText: "Alt", marketId: "", outdated: false }] }),
     );
     expect(order).toEqual(["claim", "unit"]);
     expect(result.started).toBe(1);
     expect(repairs).toHaveLength(1);
-    expect(repairs[0].entries.map((e) => [e.locale, !!e.filled])).toEqual([["fr", true]]);
+    expect(repairs[0].entries.map((e) => [e.locale, !!e.filled])).toEqual([
+      ["en", false],
+      ["fr", true],
+    ]);
     expect(repairs[0].target).toMatchObject({
       resourceId: PRODUCT,
       resourceType: "Product",
@@ -294,39 +310,89 @@ describe("a moved digest", () => {
     });
   });
 
-  it("refreshes an EXISTING translation only when Shopify flags it outdated", async () => {
-    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: true } } };
-    await reconcileExternalAltChanges(
-      params({
-        foreignLocales: ["en"],
-        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: true }],
-      }),
-    );
-    expect(repairs).toHaveLength(1);
-    expect(repairs[0].entries).toHaveLength(1);
-    expect(repairs[0].entries[0]).toMatchObject({ locale: "en", key: "alt", resourceId: M1 });
-    expect(repairs[0].entries[0].filled).toBeUndefined();
+  it("REFRESHES an EXISTING translation on the digest move alone, outdated true or false (Shopify never sets it for an image alt)", async () => {
+    for (const outdated of [true, false]) {
+      repairs.length = 0;
+      PRODUCT = `gid://shopify/Product/${++productCounter}`;
+      states.byLocale = { en: { [M1]: { value: "Old alt", outdated } } };
+      await reconcileExternalAltChanges(
+        params({
+          foreignLocales: ["en"],
+          translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated }],
+        }),
+      );
+      expect(repairs).toHaveLength(1);
+      expect(repairs[0].entries).toHaveLength(1);
+      expect(repairs[0].entries[0]).toMatchObject({
+        locale: "en",
+        key: "alt",
+        resourceId: M1,
+        digestProof: true,
+        existingValue: "Old alt",
+      });
+      expect(repairs[0].entries[0].filled).toBeUndefined();
+    }
   });
 
-  it("leaves a translation that is NOT outdated alone - and still records the digest", async () => {
+  it("the value is held at detection: a translation written by somebody else since is NOT refreshed (and the digest is still recorded)", async () => {
+    states.byLocale = { en: { [M1]: { value: "Von Hand", outdated: false } }, fr: { [M1]: { value: "Ancien", outdated: false } } };
     await reconcileExternalAltChanges(
       params({
         translations: [
-          { mediaId: M1, locale: "en", altText: "A", marketId: "", outdated: false },
-          { mediaId: M1, locale: "fr", altText: "B", marketId: "", outdated: false },
+          { mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false },
+          { mediaId: M1, locale: "fr", altText: "Ancien", marketId: "", outdated: false },
         ],
       }),
     );
-    expect(repairs).toEqual([]);
-    // CAS from the digest this look READ, never a blind upsert.
-    expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
-    expect(db.primaryDigestBaseline.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ resourceId: M1, digests: { equals: { alt: "D-old" } } }),
-        data: { digests: { alt: "D-new" } },
+    expect(repairs).toHaveLength(1);
+    expect(repairs[0].entries.map((e) => e.locale)).toEqual(["fr"]);
+  });
+
+  it("a source that moved AGAIN (the re-read digest differs) is not refreshed - nothing is handed over, the claim is not made", async () => {
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false, sourceDigest: "D-newer" } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
       }),
     );
-    expect(db.autoTranslateFillBudget.updateMany).not.toHaveBeenCalled();
+    expect(repairs).toEqual([]);
+  });
+
+  it("a source that moved AGAIN plans a re-check of the product (its own event may have lost to the stand-down)", async () => {
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false, sourceDigest: "D-newer" } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+      }),
+    );
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+  });
+
+  it("a translation removed between detection and write is a FILL of the proven text (empty locale), not 'delivered'", async () => {
+    states.byLocale = { en: { [M1]: { value: "", outdated: null, sourceDigest: "D-new" } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+  });
+
+  it("RULE ONE for a refresh: an existing translation and a changed text but no stored baseline writes only the baseline", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([]);
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false } } };
+    await reconcileExternalAltChanges(
+      params({
+        foreignLocales: ["en"],
+        translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+      }),
+    );
+    expect(repairs).toEqual([]);
+    expect(db.primaryDigestBaseline.createMany).toHaveBeenCalled();
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
   });
 
   it("Shopify is asked AGAIN before the claim: a language delivered meanwhile is not filled", async () => {
@@ -371,6 +437,49 @@ describe("a moved digest", () => {
         data: { digests: { alt: "D-new" } },
       }),
     );
+  });
+});
+
+describe("a lost REFRESH keeps its proof: the fills of that medium never reach the retry list (review)", () => {
+  // M1 holds an existing en translation (refresh, digest-proven) and no fr (fill); M2 holds nothing (fills only).
+  const setup = () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    states.byLocale = { en: { [M1]: { value: "Old alt", outdated: false } } };
+    return params({
+      foreignLocales: ["en", "fr"],
+      content: new Map([
+        [M1, { value: "a", digest: "n1" }],
+        [M2, { value: "b", digest: "n2" }],
+      ]),
+      translations: [{ mediaId: M1, locale: "en", altText: "Old alt", marketId: "", outdated: false }],
+    });
+  };
+  const retriedMedia = () =>
+    (db.autoTranslateRetry.upsert.mock.calls as any[][]).map((c) => c[0].create.resourceId).sort();
+
+  it("a managed refusal before the run: only the medium WITHOUT an open refresh is deferred", async () => {
+    gate.refusal = "budgetExceeded";
+    await reconcileExternalAltChanges(setup());
+    expect(repairs).toEqual([]);
+    expect(retriedMedia()).toEqual([M2]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the daily limit already spent: same rule, baseline untouched", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.findUnique.mockResolvedValue({ used: 5 });
+    await reconcileExternalAltChanges(setup());
+    expect(retriedMedia()).toEqual([M2]);
+    expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("the unit refused AFTER the claim: claims go back, again only the plain-fill medium is deferred", async () => {
+    policy.autoTranslateDailyLimit = 5;
+    db.autoTranslateFillBudget.updateMany.mockResolvedValue({ count: 0 });
+    await reconcileExternalAltChanges(setup());
+    expect(retriedMedia()).toEqual([M2]);
+    // two claims + two rollbacks
+    expect(db.primaryDigestBaseline.updateMany.mock.calls).toHaveLength(4);
   });
 });
 
@@ -478,6 +587,66 @@ describe("our own saves are never proven twice", () => {
     expect(repairs).toEqual([]);
     expect(db.primaryDigestBaseline.updateMany).not.toHaveBeenCalled();
     expect(db.primaryDigestBaseline.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("a stand-down plans ONE delayed re-check of the product (cp-testbericht 3.2)", () => {
+  it("the product-wide shield: exactly one pending re-check, however often it stands down", async () => {
+    markTranslationSaved(altTextSyncShieldId(PRODUCT));
+    await reconcileExternalAltChanges(params());
+    await reconcileExternalAltChanges(params());
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+    expect(repairs).toEqual([]);
+  });
+
+  it("one image under its own lock: the re-check is planned, the other image is still handled now", async () => {
+    db.primaryDigestBaseline.findMany.mockResolvedValue([baseline(M1, "o1"), baseline(M2, "o2")]);
+    markTranslationSaved(mediaAltLockId(PRODUCT, M1));
+    await reconcileExternalAltChanges(
+      params({
+        content: new Map([
+          [M1, { value: "a", digest: "n1" }],
+          [M2, { value: "b", digest: "n2" }],
+        ]),
+      }),
+    );
+    expect(repairs).toHaveLength(1);
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(1);
+  });
+
+  it("the re-check runs the product's sync with the change-event semantics once the window is over, and nothing is planned when nothing stood down", async () => {
+    vi.useFakeTimers();
+    const runner = vi.fn(async () => {});
+    __setRecheckRunnerForTests(runner);
+    await reconcileExternalAltChanges(params());
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(0);
+    markTranslationSaved(altTextSyncShieldId(PRODUCT));
+    await reconcileExternalAltChanges(params());
+    await vi.advanceTimersByTimeAsync(RECHECK_DEFAULT_DELAY_MS - 1_000);
+    expect(runner).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(runner).toHaveBeenCalledWith({ shop: SHOP, kind: "product", id: PRODUCT });
+  });
+
+  it("the five-minute own-write window waits for its END, not for the 45 seconds of a lock", async () => {
+    vi.useFakeTimers();
+    const runner = vi.fn(async () => {});
+    __setRecheckRunnerForTests(runner);
+    db.productImage.findMany.mockResolvedValue([{ mediaId: M1, altTextModifiedAt: new Date() }]);
+    await reconcileExternalAltChanges(params());
+    await vi.advanceTimersByTimeAsync(RECHECK_DEFAULT_DELAY_MS + 1_000);
+    expect(runner).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    expect(runner).toHaveBeenCalledTimes(1);
+  });
+
+  it("a library file has no product to look at again: nothing is planned (the nightly sweep is its net)", async () => {
+    const FILE = "gid://shopify/MediaImage/9991";
+    markTranslationSaved(FILE);
+    await reconcileExternalAltChanges(
+      params({ library: true, productId: FILE, productTitle: "f.png", content: new Map([[FILE, { value: "x", digest: "d" }]]) }),
+    );
+    expect(__pendingExternalRechecksForTests(SHOP)).toBe(0);
   });
 });
 

@@ -1188,35 +1188,24 @@ describe("collision and claim rollback - the real repair, product and library", 
     expect(repairs[0].scope.onlyOverrides.size).toBe(0);
   });
 
-  it("a translation that is NOT outdated is never touched, an outdated one is refreshed (library)", async () => {
+  it("an existing translation is refreshed on the digest move alone, outdated or not; one changed since detection is left alone (library)", async () => {
     const id = media();
     arm(id);
     states.byLocale = {
       en: { [id]: { value: "current", outdated: false } },
-      fr: { [id]: { value: "vieux", outdated: true } },
+      fr: { [id]: { value: "de la main de quelqu'un", outdated: false } },
     };
     await reconcileExternalAltChanges(
       libParams(id, {
         translations: [
-          {
-            mediaId: id,
-            locale: "en",
-            altText: "current",
-            marketId: "",
-            outdated: false,
-          },
-          {
-            mediaId: id,
-            locale: "fr",
-            altText: "vieux",
-            marketId: "",
-            outdated: true,
-          },
+          { mediaId: id, locale: "en", altText: "current", marketId: "", outdated: false },
+          { mediaId: id, locale: "fr", altText: "vieux", marketId: "", outdated: true },
         ],
       }),
     );
-    expect(repairs[0].entries.map((e: any) => [e.locale, !!e.filled])).toEqual([
-      ["fr", false],
+    // fr was translated by somebody else between the read and the re-ask: not touched.
+    expect(repairs[0].entries.map((e: any) => [e.locale, !!e.filled, e.digestProof === true])).toEqual([
+      ["en", false, true],
     ]);
   });
 
