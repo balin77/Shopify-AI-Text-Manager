@@ -37,11 +37,12 @@
  *     against the new source in between, Shopify reports `false` and we leave
  *     it alone — which is why this is checked in addition to the digest.
  *
- *  2. **The primary value is gone.** `translatableContent` only lists keys
- *     that HAVE a primary value (CLAUDE.md: the trap that produced the wrong
- *     "collection images are not translatable" invariant). So a key that has a
- *     translation but no entry in `translatableContent` is a field the
- *     merchant CLEARED — and Shopify does not always flag that as outdated,
+ *  2. **The primary value is gone.** A key that has a translation but is
+ *     missing from `translatableContent` - or, MEASURED 2026-11-30, is listed
+ *     with an EMPTY value (the digest of the empty string) - is a field the
+ *     merchant CLEARED (an absent list as a whole is still no evidence: the
+ *     trap that produced the wrong "collection images are not translatable"
+ *     invariant) — and Shopify does not always flag that as outdated,
  *     which is exactly the case that used to leave orphan translations behind
  *     ("wird ein Eintrag in der Hauptsprache gelöscht, bleibt die Übersetzung
  *     stehen"). This rule is deliberately limited to the keys this app
@@ -143,6 +144,62 @@ export function digestBaselineKey(locale: string, key: string): string {
   return `${locale}\u0000${key}`;
 }
 
+/**
+ * The digest a mirror row is written with by a sync that does NOT reconcile
+ * (the minute-by-minute background sync, `syncAll*`).
+ *
+ * The row digest is the evidence the gate compares ("the source moved since
+ * OUR last sync"). A sync that simply overwrites it with the current primary
+ * digest consumes that evidence unread: an edit made in the Shopify admin
+ * followed by one background sync left the nightly drift sweep nothing to
+ * compare, so the stale translation stayed live. So a row whose move is
+ * already PROVEN keeps its previous digest until something decides it:
+ *
+ * - Shopify flags the translation `outdated` (the first entrance's signal), or
+ * - the primary key is gone from `translatableContent` OR is listed with an
+ *   empty value (MEASURED 2026-11-30: a cleared field is listed as `value: ""`
+ *   with the digest of the empty string), and is one this app manages (the
+ *   "cleared" signal).
+ *
+ * Anything else advances as before, in particular a translation Shopify no
+ * longer reports as outdated (re-translated by hand: it describes the new
+ * text), a row with no stored digest (no evidence, rule one), a row seen for
+ * the first time, and every market row (the gate is global-layer only). The
+ * repair (the sweep, a webhook, an editor save) rewrites the row with the new
+ * digest, or deletes it, which is what ends the hold.
+ */
+/**
+ * A primary field counts as CLEARED when Shopify lists no entry for the key OR
+ * lists it with an empty value. MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md,
+ * "leerer Wert"): an emptied field is NOT omitted from `translatableContent` -
+ * it comes back as `{ value: "", digest: sha256("") }` (an image without alt,
+ * `product_type: ""`). The omitted key stays covered (older answer shapes, and
+ * the gate's second signal never depended on which of the two it was).
+ */
+export function isPrimaryCleared(entry: PrimaryContentEntry | undefined): boolean {
+  return !entry || !(entry.value ?? "").trim();
+}
+
+export function holdProvenMoveDigests<
+  T extends { key: string; locale: string; marketId?: string; digest?: string | null; outdated?: boolean },
+>(
+  translations: readonly T[],
+  previousDigests: Readonly<Record<string, string | null | undefined>>,
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
+): T[] {
+  const primaryKnown = Object.keys(primaryContent).length > 0;
+  return translations.map((row) => {
+    if ((row.marketId ?? "") !== "") return row;
+    const previous = previousDigests[digestBaselineKey(row.locale, row.key)];
+    if (!previous) return row;
+    const current = primaryContent[row.key]?.digest ?? row.digest ?? null;
+    if (current === previous) return row;
+    const cleared = primaryKnown && isPrimaryCleared(primaryContent[row.key]) && MANAGED_TRANSLATION_KEYS.has(row.key);
+    if (row.outdated === true || cleared) return { ...row, digest: previous };
+    return row;
+  });
+}
+
 export interface StaleTranslation {
   key: string;
   locale: string;
@@ -206,6 +263,22 @@ export const MANAGED_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
   "product_type",
   "summary_html",
 ]);
+
+/**
+ * "Every key" for the surfaces whose keys are not a fixed vocabulary — a
+ * metaobject's field keys, a theme's setting keys, a menu link's `title`. Passed
+ * as `managedKeys` where `MANAGED_TRANSLATION_KEYS` would otherwise decide which
+ * keys the gate's "cleared" signal and the primary baseline may judge.
+ * It lifts nothing about WHAT may be translated (that stays `anyKey` /
+ * `survivesValuePrompt` / the caller's declined keys); it only says the baseline
+ * records, and the gate may compare, whatever keys the resource reports.
+ */
+class EveryKey extends Set<string> {
+  override has(): boolean {
+    return true;
+  }
+}
+export const EVERY_TRANSLATION_KEY: ReadonlySet<string> = new EveryKey();
 
 /**
  * Keys a stale translation may be RE-translated for automatically (Max plan)
@@ -273,8 +346,16 @@ export function findStaleTranslations(
      * a key absent from it, is no evidence (rule one).
      */
     previousPrimaryDigests?: Readonly<Record<string, string | null | undefined>>;
+    /**
+     * The keys the gate's "cleared" signal and the second entrance may judge.
+     * Defaults to `MANAGED_TRANSLATION_KEYS` (a resource's own content
+     * fields); a value surface whose only key is `alt` (a collection's or
+     * article's featured image) passes its own.
+     */
+    managedKeys?: ReadonlySet<string>;
   } = {},
 ): StaleTranslation[] {
+  const managedKeys = opts.managedKeys ?? MANAGED_TRANSLATION_KEYS;
   const primaryKnown = Object.keys(primaryContent).length > 0;
   const seen = new Set<string>();
   const stale: StaleTranslation[] = [];
@@ -319,7 +400,7 @@ export function findStaleTranslations(
     let reason: StaleReason | null = null;
     if (row.outdated === true) {
       reason = "outdated";
-    } else if (primaryEmpty && MANAGED_TRANSLATION_KEYS.has(row.key)) {
+    } else if (primaryEmpty && managedKeys.has(row.key)) {
       reason = "primary-empty";
     }
     if (!reason) continue;
@@ -392,7 +473,7 @@ export function findStaleTranslations(
   // decision and not a loosening).
   if (opts.fillLocales?.length && opts.previousPrimaryDigests && primaryKnown) {
     const provenKeys = new Set(stale.map((entry) => entry.key));
-    for (const key of primaryBaselineMovedKeys(primaryContent, opts.previousPrimaryDigests)) {
+    for (const key of primaryBaselineMovedKeys(primaryContent, opts.previousPrimaryDigests, managedKeys)) {
       if (provenKeys.has(key)) continue;
       const entry = primaryContent[key];
       for (const locale of opts.fillLocales) {
@@ -438,10 +519,11 @@ export function findStaleTranslations(
 export function primaryBaselineMovedKeys(
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   previousPrimaryDigests: Readonly<Record<string, string | null | undefined>>,
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
 ): string[] {
   const moved: string[] = [];
   for (const [key, entry] of Object.entries(primaryContent)) {
-    if (!MANAGED_TRANSLATION_KEYS.has(key)) continue;
+    if (!managedKeys.has(key)) continue;
     const previous = previousPrimaryDigests[key];
     if (!previous) continue;
     if (!entry.digest || !entry.value.trim()) continue;
@@ -469,8 +551,10 @@ export function nextPrimaryDigestBaseline(
   previous: Readonly<Record<string, string>>,
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
+  advanceCleared = false,
 ): Record<string, string> | null {
-  const next = primaryDigestBaselineTarget(previous, primaryContent, held);
+  const next = primaryDigestBaselineTarget(previous, primaryContent, held, managedKeys, advanceCleared);
   if (!next) return null;
   const keys = Object.keys(next);
   const unchanged =
@@ -488,15 +572,47 @@ export function primaryDigestBaselineTarget(
   previous: Readonly<Record<string, string>>,
   primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
   held: ReadonlySet<string> = new Set(),
+  managedKeys: ReadonlySet<string> = MANAGED_TRANSLATION_KEYS,
+  /**
+   * A PROVEN cleared key (a stored baseline digest, the key listed with an empty
+   * value and a digest other than the stored one) advances to the digest of the
+   * empty text. Never a seed (no stored digest: nothing is written). Only the
+   * featured-alt surface asks for it: on the content surfaces the overlay keeps
+   * the last real digest on purpose (text A -> empty -> A is not a proven move).
+   */
+  advanceCleared = false,
 ): Record<string, string> | null {
   if (Object.keys(primaryContent).length === 0) return null;
   const next: Record<string, string> = { ...previous };
   for (const [key, entry] of Object.entries(primaryContent)) {
-    if (!MANAGED_TRANSLATION_KEYS.has(key) || held.has(key)) continue;
-    if (!entry.digest || !entry.value.trim()) continue;
+    if (!managedKeys.has(key) || held.has(key)) continue;
+    if (!entry.digest) continue;
+    if (!entry.value.trim()) {
+      if (advanceCleared && previous[key] && previous[key] !== entry.digest) next[key] = entry.digest;
+      continue;
+    }
     next[key] = entry.digest;
   }
   return next;
+}
+
+/**
+ * The per-(locale, key) "digest before this look" map of a VALUE surface, built
+ * from the resource's primary baseline: a value surface's mirrors carry no row
+ * digest, so the one baseline digest of a key stands in for every locale. The
+ * gate still needs Shopify's `outdated` flag beside it, and rule one holds — a
+ * key with no baseline digest yields no entry, hence no evidence.
+ */
+export function valueSurfacePreviousDigests(
+  baseline: Readonly<Record<string, string>> | null | undefined,
+  locales: Iterable<string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!baseline) return out;
+  for (const locale of new Set(locales)) {
+    for (const [key, digest] of Object.entries(baseline)) out[digestBaselineKey(locale, key)] = digest;
+  }
+  return out;
 }
 
 /**

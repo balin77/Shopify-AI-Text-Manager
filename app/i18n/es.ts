@@ -651,6 +651,8 @@ export const es: Translation = {
     altTextSavePartialItem: "Cambios guardados, pero el texto alt de la imagen ({failedImages}) no pudo guardarse en Shopify. Por favor, inténtalo de nuevo.",
     altTextNeedsPrimary: "El texto alt de la imagen {failedImages} no se guardó: Shopify no ofrece un texto alt en el idioma principal para traducir en esa imagen; normalmente aún no tiene ninguno. Introdúcelo y guárdalo allí (si acabas de hacerlo, vuelve a intentarlo en un momento); después se podrá traducir.",
     altTextImageMissing: "El texto alt de la imagen {failedImages} no se guardó: la imagen ya no se encontró en Shopify. Vuelve a cargar el elemento y comprueba que la imagen sigue existiendo.",
+    altLocalesUnreadableQueued: "Los textos de las imágenes se guardaron, pero no se pudieron leer los idiomas de tu tienda, así que sus traducciones no se actualizaron. La traducción automática quedó en la lista de reintentos y se ejecuta de nuevo esta noche; hasta entonces pueden seguir visibles traducciones obsoletas.",
+    altLocalesUnreadableNotRemoved: "Los textos de las imágenes se guardaron, pero no se pudieron leer los idiomas de tu tienda, así que no se eliminaron las traducciones obsoletas. Pueden seguir visibles en Shopify: guarda de nuevo.",
     unconfirmedFieldsWarning: "Shopify no confirmó el guardado de: {fields}. Estos campos NO se guardaron: tu texto sigue en los campos, inténtalo de nuevo.",
     unconfirmedFieldsWarningLeft: "Shopify no confirmó el guardado de: {fields}. Estos campos NO se guardaron: abre el producto e inténtalo de nuevo.",
     skippedFieldsSamePrimary: "No guardado: {fields} es idéntico al del idioma principal. Una URL traducida necesita un valor distinto.",
@@ -1263,6 +1265,7 @@ export const es: Translation = {
     autoTranslateDailyLimitPlaceholder: "Sin límite",
     autoTranslateDailyLimitInvalid: "Un número entero a partir de 1, o vacío para no tener límite.",
     autoTranslateRetrySummary: "Lista de reintentos: {pending} en espera, {exhausted} fallidos definitivamente.",
+    autoTranslateRetryAltSuffix: "(texto alternativo)",
     autoTranslateRetryErrors: {
       not_delivered: "La traducción por IA no se completó.",
       could_not_start: "No se pudo iniciar la traducción.",
@@ -2441,6 +2444,8 @@ export const es: Translation = {
         "No se pudo leer la otra mitad del texto SEO (título o descripción) desde Shopify, por lo que no se guardó nada. Tu texto se conserva: inténtalo de nuevo.",
       translationsNotMirrored:
         "{count} traducción(es) se guardaron en Shopify pero no se pudieron escribir en la caché de esta app — vuelve a cargar el elemento para verlas aquí.",
+      translationRepairIncomplete:
+        "La traducción automática no se pudo realizar para {count} campo(s) porque el texto modificado no se pudo leer desde Shopify. Las traducciones existentes no se eliminaron, pero pueden estar desactualizadas — guarda el elemento de nuevo o vuelve a cargarlo.",
       autoTranslateDailyLimit:
         "Traducciones automáticas iniciales en pausa por hoy: se alcanzó tu límite diario de {cap} elementos y {count} elementos más están en la lista de reintentos. Se traducen en el reintento nocturno en cuanto el límite lo permita.",
       batchSubmitRefused:

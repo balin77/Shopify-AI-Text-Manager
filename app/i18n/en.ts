@@ -659,6 +659,8 @@ export const en: Translation = {
     altTextSavePartialItem: "Changes saved, but the alt text of the image ({failedImages}) could not be saved to Shopify. Please try again.",
     altTextNeedsPrimary: "The alt text of image {failedImages} was not saved: Shopify offers no main-language alt text to translate for that image — usually it has none yet. Enter and save one there (if you just did, try again in a moment) — then it can be translated.",
     altTextImageMissing: "The alt text of image {failedImages} was not saved: the image could no longer be found on Shopify. Reload the item and check that the image still exists.",
+    altLocalesUnreadableQueued: "The image texts were saved, but the shop's languages could not be read, so their translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then.",
+    altLocalesUnreadableNotRemoved: "The image texts were saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live on Shopify – please save again.",
     unconfirmedFieldsWarning: "Shopify did not confirm storing: {fields}. These fields were NOT saved - your text is still in the fields, please try again.",
     unconfirmedFieldsWarningLeft: "Shopify did not confirm storing: {fields}. These fields were NOT saved - please open the product and try again.",
     skippedFieldsSamePrimary: "Not saved: {fields} is identical to the main language. A translated URL needs a different value.",
@@ -1283,6 +1285,7 @@ export const en: Translation = {
     autoTranslateDailyLimitPlaceholder: "No limit",
     autoTranslateDailyLimitInvalid: "A whole number of at least 1 — or empty for no limit.",
     autoTranslateRetrySummary: "Retry list: {pending} waiting, {exhausted} failed for good.",
+    autoTranslateRetryAltSuffix: "(alt text)",
     autoTranslateRetryErrors: {
       not_delivered: "The AI translation did not come through.",
       could_not_start: "The translation run could not start.",
@@ -2460,6 +2463,8 @@ export const en: Translation = {
         "The other half of the SEO text (title or description) could not be read from Shopify, so nothing was saved. Your text is kept - please try again.",
       translationsNotMirrored:
         "{count} translation(s) were saved on Shopify but could not be written to this app's cache — reload the item to see them here.",
+      translationRepairIncomplete:
+        "The automatic translation could not be carried out for {count} field(s) because the changed text could not be read from Shopify. Existing translations were not deleted but may be out of date — save the item again or reload it.",
       autoTranslateDailyLimit:
         "Automatic first translations paused for today: your daily limit of {cap} items was reached, and {count} further items are on the retry list. They are translated in the nightly retry as soon as the limit allows.",
       batchSubmitRefused:

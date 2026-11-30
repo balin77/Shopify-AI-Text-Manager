@@ -113,6 +113,9 @@ describe("taskErrorText — the runners' counted codes", () => {
     // their own language rather than as a raw Prisma message.
     ["translations_not_mirrored:2", ["2"]],
     ["handle_redirects_missing:3", ["3"]],
+    // A repair that could not be carried out (the changed text could not be read
+    // back) on a surface no retry row can rebuild: reported, never silent.
+    ["translation_repair_incomplete:4", ["4"]],
     // The daily brake on first translations proven by the primary digest
     // baseline alone: written from a webhook with no locale, and a brake the
     // merchant cannot read is work silently swallowed.

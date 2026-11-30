@@ -501,6 +501,8 @@ export async function saveMenuTree(
           .filter((entry) => !!entry.resourceId),
         foreignLocales,
         policy: policy!,
+        // The drift sweep watches link titles on a primary baseline of their own.
+        valueBaseline: true,
         translateAs: {
           kind: "values",
           context: "navigation menu item titles",

@@ -107,7 +107,7 @@ describe('syncAllArticles — R3 stale-delete', () => {
     });
     // …and its primary digest baseline, FK-less like the translations.
     expect(dbm.pdbDeleteMany).toHaveBeenCalledWith({
-      where: { shop, resourceId: { in: ['gid://shopify/Article/STALE'] } },
+      where: { shop, resourceId: { in: ['gid://shopify/Article/STALE', 'gid://shopify/Article/STALE#featuredAlt'] } },
     });
     // What the run ACHIEVED, not what it attempted: a run in which every
     // article failed used to return the item count and read as a success.

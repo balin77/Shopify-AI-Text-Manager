@@ -31,7 +31,9 @@ import { logger } from "../../utils/logger.server";
 import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import type { TranslationChangePolicy } from "./translation-change-policy.server";
 import { markTranslationSaved } from "../../utils/translation-save-lock.server";
-import { altTextLockId, altTextSyncShieldId, mediaAltLockId } from "./translation-locks.shared";
+import { altRepairLocks, altTextSyncShieldId, mediaAltLockId } from "./translation-locks.shared";
+
+export { altRepairLocks };
 
 export interface ProductAltChange {
   /** The ProductImage CACHE row — only for the local delete of the purge. */
@@ -54,9 +56,10 @@ export interface ProductAltRepairParams {
   foreignLocales: readonly string[];
   primaryLocale: string;
   /**
-   * The repair's lock. Defaults to the product-wide `altTextLockId` (one save
-   * over several images — the product editor); a PER-IMAGE save passes
-   * `mediaAltLockId`, or each save's claim aborts the previous image's run.
+   * The repair's run-level claim. Defaults to a PRIVATE key per run
+   * (`altRepairLocks`): the old product-wide `altTextLockId` made every later
+   * alt save abort every earlier run (M1). A PER-IMAGE save passes
+   * `mediaAltLockId`.
    */
   lockId?: string;
   /**
@@ -85,7 +88,28 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
   const retranslate =
     params.allowRetranslate !== false && altRepairRetranslates(policy, foreignLocales, primaryLocale);
   const purge = retranslate ? policy.purgeOnPrimaryChange : policy.purgeUnreconciledSurfaces;
-  if (!retranslate && !purge) return {};
+  /** Auto-translate ON but nothing translates here: the digest we wrote must
+   *  still reach the baseline, or the webhook of this very write proves it. */
+  const recordOwnBaselines = async () => {
+    if (!policy.autoTranslateExternalChanges) return;
+    try {
+      const { recordOwnMediaAltBaselines } = await import("./stale-translation-sync.server");
+      await recordOwnMediaAltBaselines(
+        gateway,
+        shop,
+        changes.filter((c) => !!c.mediaId).map((c) => ({
+          mediaId: c.mediaId as string,
+          ...(typeof c.alt === "string" ? { expected: c.alt } : {}),
+        })),
+      );
+    } catch {
+      // Best-effort; logged inside.
+    }
+  };
+  if (!retranslate && !purge) {
+    await recordOwnBaselines();
+    return {};
+  }
   // The product sync's shield — watched by no repair, so marking it never
   // aborts a sibling run (translation-locks.shared.ts).
   markTranslationSaved(altTextSyncShieldId(productId));
@@ -94,8 +118,18 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
     await purgeAltTranslations(params);
   }
 
-  if (!retranslate) return {};
+  if (!retranslate) {
+    // Auto-translate is ON but this run translates nothing (the bulk budget is
+    // spent, or there is no foreign locale): the purge above is the answer, and
+    // the alt digest we just wrote still has to reach the baseline, or the
+    // `products/update` webhook of this very write proves our own change and
+    // starts the translation the budget refused.
+    await recordOwnBaselines();
+    return {};
+  }
 
+  /** Set once the repair has answered: after that the work is in ITS hands (a run, or its own deferral). */
+  let repairAnswered = false;
   try {
     // A cached image with no `mediaId` has no Shopify resource to address at
     // all, so it is a DECLINE, not a failure, and it follows the merchant's
@@ -131,7 +165,7 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       // product here would make the `products/update` webhook's field
       // reconciliation bail for 30 seconds, and with auto-translate on that
       // leaves the title's translations neither purged nor refreshed.
-      lockId: params.lockId ?? altTextLockId(productId),
+      ...altRepairLocks(productId, [...byMedia.keys()], params.lockId),
       contentKind: "product",
       resourceTitle: params.productTitle || productId,
       changed: [...byMedia.entries()].map(([mediaId, alt]) => ({
@@ -150,6 +184,7 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       mirror: productImageAltMirror(shop, productId),
       translateAs: { kind: "values", context: "product image alt texts", sourceLocale: primaryLocale },
     });
+    repairAnswered = true;
     // Only a MANAGED stand-down holds the local delete back — that is the
     // refusal-never-deletes rule. Any other start failure (a DB blink on a
     // shop using its own key) keeps the behaviour this had before: the
@@ -163,6 +198,20 @@ export async function repairChangedProductAlts(params: ProductAltRepairParams): 
       productId,
       error: error instanceof Error ? error.message : String(error),
     });
+    // The caller has stood its own purge down, so the work must not vanish
+    // here (M2): every changed medium goes on the retry list for ALL languages
+    // (the wildcard is resolved by the nightly pass). Best-effort, never throws.
+    try {
+      if (repairAnswered) return {};
+      const { deferAltsToRetryAllLocales } = await import("./shop-locales-resilient.server");
+      await deferAltsToRetryAllLocales(
+        shop,
+        changes.map((c) => c.mediaId ?? ""),
+        params.productTitle,
+      );
+    } catch {
+      // logged inside
+    }
     return {};
   }
 }
@@ -352,11 +401,25 @@ export async function repairAltsAfterWrite(params: {
     const policy = await loadTranslationChangePolicy(shop, db);
     if (!policy.autoTranslateExternalChanges && !policy.purgeUnreconciledSurfaces) return [];
 
-    const [{ fetchShopLocales }, { translationForeignLocales }] = await Promise.all([
-      import("../sync-utils"),
+    const [{ readShopLocalesResilient, deferAltsToRetryAllLocales }, { translationForeignLocales }] = await Promise.all([
+      import("./shop-locales-resilient.server"),
       import("./stale-translations.shared"),
     ]);
-    const locales = await fetchShopLocales(gateway.graphql.bind(gateway));
+    // Read twice (M4); still unreadable with auto-translate on: the changed
+    // media go on the retry list for every foreign locale instead of being
+    // dropped, and the warning says so.
+    const locales = await readShopLocalesResilient(gateway.graphql.bind(gateway));
+    if (!locales) {
+      if (policy.autoTranslateExternalChanges) {
+        await deferAltsToRetryAllLocales(shop, [...groups.values()].flatMap((g) => g.changes.map((c) => c.mediaId ?? "")));
+      }
+      logger.warn("[AltRepair] Shop languages unreadable - the alt translation repair was not run", {
+        context: "AltRepair",
+        shop,
+        deferredToRetryList: policy.autoTranslateExternalChanges,
+      });
+      return [];
+    }
     const foreignLocales = translationForeignLocales(locales);
     const primaryLocale = locales.find((l) => l.primary)?.locale ?? "";
 
@@ -393,5 +456,115 @@ export async function repairAltsAfterWrite(params: {
       error: error instanceof Error ? error.message : String(error),
     });
     return [];
+  }
+}
+
+/**
+ * "Accept and translate" of a PRIMARY alt text (the editor's gallery, M8 of
+ * docs/reviews/AUTO_TRANSLATION_GAPS.md): the primary alt is saved WITHOUT
+ * `changedAltTextIndices` (a purge in that save would delete the translations
+ * the translate-to-all step writes right after it), and the translate step
+ * only reaches the languages the merchant had SELECTED. Everything else kept
+ * its translation of the OLD alt: a language whose translation failed, a
+ * language outside the selection, and the MARKET overrides of every language
+ * (nothing else re-translates one, and the translate step writes global rows).
+ *
+ * Called by the translate-to-all handler once it knows which locales it really
+ * wrote (`savedLocales` — echo-confirmed, so a locale it only ATTEMPTED is
+ * still in the remaining set). It follows the merchant's policy through the
+ * one repair above, and never touches a locale in `savedLocales` globally:
+ *  - the MARKET layer of the saved locales goes when the global row beside it
+ *    was re-translated (auto-translate on, or the stored "delete" answer);
+ *  - every other foreign locale goes through `repairChangedProductAlts`: it is
+ *    re-translated (auto-translate on) or removed echo-verified (stored delete
+ *    answer for unreconciled surfaces), or left alone ("don't delete").
+ *
+ * Never throws: the primary write and the translations already succeeded.
+ */
+export async function repairAltRemainingLocales(params: {
+  gateway: ShopifyApiGateway;
+  db: PrismaClient;
+  shop: string;
+  productId: string;
+  productTitle: string;
+  imageId: string;
+  mediaId: string;
+  /** The new primary alt text. */
+  alt: string;
+  /** Locales whose new translation THIS request wrote and Shopify echoed. */
+  keepLocales: readonly string[];
+}): Promise<{ taskId?: string }> {
+  const { gateway, db, shop, productId, mediaId } = params;
+  try {
+    const { loadTranslationChangePolicy } = await import("./translation-change-policy.server");
+    const policy = await loadTranslationChangePolicy(shop, db);
+    if (!policy.autoTranslateExternalChanges && !policy.purgeUnreconciledSurfaces) return {};
+
+    const [{ readShopLocalesResilient, deferAltsToRetryAllLocales }, { translationForeignLocales }] = await Promise.all([
+      import("./shop-locales-resilient.server"),
+      import("./stale-translations.shared"),
+    ]);
+    const locales = await readShopLocalesResilient(gateway.graphql.bind(gateway));
+    if (!locales) {
+      if (policy.autoTranslateExternalChanges) await deferAltsToRetryAllLocales(shop, [mediaId], params.productTitle);
+      logger.warn("[AltRepair] Shop languages unreadable - the remaining-locale alt repair was not run", {
+        context: "AltRepair",
+        shop,
+        mediaId,
+        deferredToRetryList: policy.autoTranslateExternalChanges,
+      });
+      return {};
+    }
+    const foreignLocales = translationForeignLocales(locales);
+    const primaryLocale = locales.find((l) => l.primary)?.locale ?? "";
+    // An empty list is a FAILED lookup, not "no languages" (getCachedShopLocales
+    // rule): nothing is decided from it.
+    if (foreignLocales.length === 0) return {};
+
+    const keep = new Set(params.keepLocales);
+    const kept = foreignLocales.filter((l) => keep.has(l));
+    const remaining = foreignLocales.filter((l) => !keep.has(l));
+
+    // The product sync's shield, as every alt repair marks it.
+    markTranslationSaved(altTextSyncShieldId(productId));
+
+    if (kept.length > 0) {
+      try {
+        const { purgeMarketOverrides } = await import("./market-layer-purge.server");
+        const { productImageAltMirror } = await import("./stale-translation-sync.server");
+        await purgeMarketOverrides({
+          gateway,
+          mirror: productImageAltMirror(shop, productId),
+          refs: [{ resourceId: mediaId, resourceType: "MediaImage" }],
+          locales: kept,
+          keys: ["alt"],
+          context: "altText",
+        });
+      } catch {
+        // Logged inside; never fails a write that already succeeded.
+      }
+    }
+
+    if (remaining.length === 0) return {};
+    return await repairChangedProductAlts({
+      gateway,
+      db,
+      shop,
+      productId,
+      productTitle: params.productTitle,
+      changes: [{ imageId: params.imageId, mediaId, alt: params.alt }],
+      policy,
+      foreignLocales: remaining,
+      primaryLocale,
+      lockId: mediaAltLockId(productId, mediaId),
+    });
+  } catch (error: unknown) {
+    logger.warn("[AltRepair] Remaining-locale alt repair skipped", {
+      context: "AltRepair",
+      shop,
+      productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return {};
   }
 }

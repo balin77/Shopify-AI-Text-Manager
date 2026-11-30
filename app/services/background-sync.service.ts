@@ -11,7 +11,7 @@ import type { ShopifyGraphQLClient, ShopLocale, ShopifyTranslation, ResolvedTran
 import type { MarketInfo } from '~/types/content-editor.types';
 import { fetchShopLocales, fetchAllTranslations, fetchShopMarkets, fetchedMarketLayers, marketLayersForLocale, translationWriteScope } from './sync-utils';
 import { extractThemeIdFromResourceId } from '~/utils/theme-id';
-import { translationForeignLocales } from '~/services/translations/stale-translations.shared';
+import { translationForeignLocales, holdProvenMoveDigests } from '~/services/translations/stale-translations.shared';
 import { db } from '../db.server';
 import { getSyncScope, canAccessContentType, type Plan } from '../utils/planUtils';
 import { ContentSyncService } from './content-sync.service';
@@ -599,8 +599,24 @@ export class BackgroundSyncService {
         },
       });
 
+      // This sync does not reconcile, so it must not consume the digest evidence
+      // the nightly drift sweep compares against (holdProvenMoveDigests). Read
+      // inside the transaction, right before the upserts.
+      const toStore = options.reconcileTranslations
+        ? allTranslations
+        : holdProvenMoveDigests(
+            allTranslations,
+            await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+              this.shop,
+              pageData.id,
+              "Page",
+              tx,
+            ),
+            primaryContent,
+          );
+
       // Upsert translations instead of delete+create to prevent accumulation
-      for (const t of allTranslations) {
+      for (const t of toStore) {
         await tx.contentTranslation.upsert({
           where: {
             shop_resourceId_key_locale_marketId: {
@@ -959,8 +975,24 @@ export class BackgroundSyncService {
         },
       });
 
+      // This sync does not reconcile, so it must not consume the digest evidence
+      // the nightly drift sweep compares against (holdProvenMoveDigests). Read
+      // inside the transaction, right before the upserts.
+      const toStore = options.reconcileTranslations
+        ? allTranslations
+        : holdProvenMoveDigests(
+            allTranslations,
+            await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+              this.shop,
+              policyData.id,
+              "ShopPolicy",
+              tx,
+            ),
+            primaryContent,
+          );
+
       // Upsert translations instead of delete+create to prevent accumulation
-      for (const t of allTranslations) {
+      for (const t of toStore) {
         await tx.contentTranslation.upsert({
           where: {
             shop_resourceId_key_locale_marketId: {

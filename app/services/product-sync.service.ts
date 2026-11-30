@@ -25,7 +25,7 @@ import {
   type ShopifyProductAttributes,
   type ShopifyProductCollections,
 } from './attribute-sync.shared';
-import { subResourceLockId, subResourceSyncShieldId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translations/translation-locks.shared";
+import { subResourceLockId, subResourceExternalRunLockId, subResourceSyncShieldId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translations/translation-locks.shared";
 import { translationForeignLocales } from "./translations/stale-translations.shared";
 
 /** GraphQL error shape */
@@ -50,8 +50,8 @@ interface TranslatableResourcesByIdsResponse {
     translatableResourcesByIds?: {
       edges: GraphQLEdge<{
         resourceId: string;
-        translatableContent?: Array<{ key: string; digest: string | null }>;
-        translations: Array<{ key: string; value: string; locale?: string }>;
+        translatableContent?: Array<{ key: string; value?: string | null; digest: string | null }>;
+        translations: Array<{ key: string; value: string; locale?: string; outdated?: boolean | null }>;
       }>[];
     };
   };
@@ -158,6 +158,26 @@ interface ShopifyProductData extends ShopifyProductAttributes {
 }
 
 /**
+ * What one `fetchImageAltTextTranslations` pass learned beyond the translation
+ * rows: the alt SOURCE per medium (`translatableContent`, with its digest).
+ * A medium is in `content` only when Shopify returned its node - absent means
+ * "not read", never "empty alt" (`value: ""` is the empty alt).
+ */
+export interface ImageAltReadout {
+  content: Map<string, { value: string; digest: string | null }>;
+}
+
+/**
+ * The same for the product's SUB-RESOURCES (options, option values, metafields):
+ * the source of each one's translated key (`name` / `value`) with its digest, as
+ * the `translatableContent` that rides on the read of their translations
+ * (external-sub-resource-sync.server.ts). Absent = not read, never "empty".
+ */
+export interface SubResourceReadout {
+  content: Map<string, { value: string; digest: string | null }>;
+}
+
+/**
  * Whether a recent write shields this product's WHOLE translation block
  * (product fields AND the sub-resource rewrite nested in it) from a sync's
  * delete-and-recreate. These are the keys it has always asked for:
@@ -199,6 +219,7 @@ export function productTranslationCacheShielded(productId: string): boolean {
 export function subResourceTranslationCacheShielded(productId: string): boolean {
   return (
     isTranslationRecentlySaved(subResourceSyncShieldId(productId)) ||
+    isTranslationRecentlySaved(subResourceExternalRunLockId(productId)) ||
     isTranslationRecentlySaved(subResourceLockId(productId)) ||
     isTranslationRecentlySaved(marketLayerLockId(subResourceLockId(productId)))
   );
@@ -791,6 +812,8 @@ export class ProductSyncService {
               subBatches.push(allSubIds.slice(i, i + SUB_BATCH_SIZE));
             }
 
+            /** Sub-resources whose digest baseline this pass already seeded. */
+            const subBaselinesSeen = new Set<string>();
             let subLocaleIndex = 0;
             for (const locale of nonPrimaryLocales) {
               subLocaleIndex++;
@@ -816,11 +839,15 @@ export class ProductSyncService {
                   try {
                     const response = await this.admin.graphql(
                       `#graphql
-                        query getSubResourceTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+                        query getSubResourceTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withDigest: Boolean!) {
                           translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                             edges {
                               node {
                                 resourceId
+                                translatableContent @include(if: $withDigest) {
+                                  key
+                                  digest
+                                }
                                 translations(locale: $locale, marketId: $marketId) {
                                   key
                                   value
@@ -829,7 +856,7 @@ export class ProductSyncService {
                             }
                           }
                         }`,
-                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null } }
+                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null, withDigest: marketId === "" && batch.some((id) => !subBaselinesSeen.has(id)) } }
                     );
 
                     const data = await response.json() as TranslatableResourcesByIdsResponse;
@@ -840,6 +867,27 @@ export class ProductSyncService {
                     }
 
                     const resources = data.data?.translatableResourcesByIds?.edges ?? [];
+                    // The digest baseline of every option, option value and
+                    // metafield, CREATE-ONLY: a full sync never reconciles, so it
+                    // must never ADVANCE one (a move the next change event could
+                    // still prove would be swallowed), but a FIRST baseline is
+                    // pure gain - rule one then lets the first outside change be
+                    // proven (sub-resource-baseline.server.ts). The source does
+                    // not depend on locale or layer, so the first global pass
+                    // that sees a node is enough.
+                    if (marketId === "") {
+                      const fresh: Array<{ resourceId: string; digest: string }> = [];
+                      for (const edge of resources) {
+                        if (subBaselinesSeen.has(edge.node.resourceId)) continue;
+                        subBaselinesSeen.add(edge.node.resourceId);
+                        const wantedKey = typeMap.get(edge.node.resourceId) === "Metafield" ? "value" : "name";
+                        const digest = edge.node.translatableContent?.find((c) => c.key === wantedKey)?.digest;
+                        if (digest) fresh.push({ resourceId: edge.node.resourceId, digest });
+                      }
+                      if (fresh.length > 0) {
+                        await (await import("./translations/sub-resource-baseline.server")).seedSubResourceBaselines(this.shop, fresh);
+                      }
+                    }
                     for (const edge of resources) {
                       const resourceId = edge.node.resourceId;
                       const resourceType = typeMap.get(resourceId) ?? "Unknown";
@@ -912,6 +960,8 @@ export class ProductSyncService {
             // only cleanly fetched layers are replaced in the DB below.
             const attemptedAltLayers = new Set<string>();
             const failedAltLayers = new Set<string>();
+            /** Media whose alt baseline this pass already seeded. */
+            const altBaselinesSeen = new Set<string>();
 
             let mediaLocaleIndex = 0;
             for (const locale of nonPrimaryLocales) {
@@ -928,11 +978,15 @@ export class ProductSyncService {
                   try {
                     const response = await this.admin.graphql(
                       `#graphql
-                        query getBulkImageAltTranslations($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+                        query getBulkImageAltTranslations($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withDigest: Boolean!) {
                           translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                             edges {
                               node {
                                 resourceId
+                                translatableContent @include(if: $withDigest) {
+                                  key
+                                  digest
+                                }
                                 translations(locale: $locale, marketId: $marketId) {
                                   key
                                   value
@@ -941,7 +995,7 @@ export class ProductSyncService {
                             }
                           }
                         }`,
-                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null } }
+                      { variables: { resourceIds: batch, locale: locale.locale, marketId: marketId || null, withDigest: marketId === "" && batch.some((id) => !altBaselinesSeen.has(id)) } }
                     );
 
                     const data = await response.json() as TranslatableResourcesByIdsResponse;
@@ -952,6 +1006,26 @@ export class ProductSyncService {
                     }
 
                     const resources = data.data?.translatableResourcesByIds?.edges ?? [];
+                    // The alt digest baseline of every image, CREATE-ONLY: a
+                    // full sync never reconciles, so it must never ADVANCE one
+                    // (a move the next change event could still prove would be
+                    // swallowed), but giving an image its FIRST baseline is
+                    // pure gain - rule one then lets its first external change
+                    // be proven (media-alt-baseline.server.ts). The source does
+                    // not depend on locale or layer, so the first global pass
+                    // that sees a medium is enough.
+                    if (marketId === "") {
+                      const fresh: Array<{ mediaId: string; digest: string }> = [];
+                      for (const edge of resources) {
+                        if (altBaselinesSeen.has(edge.node.resourceId)) continue;
+                        altBaselinesSeen.add(edge.node.resourceId);
+                        const digest = edge.node.translatableContent?.find((c) => c.key === "alt")?.digest;
+                        if (digest) fresh.push({ mediaId: edge.node.resourceId, digest });
+                      }
+                      if (fresh.length > 0) {
+                        await (await import("./translations/media-alt-baseline.server")).seedMediaAltBaselines(this.shop, fresh);
+                      }
+                    }
                     for (const edge of resources) {
                       const mediaId = edge.node.resourceId;
                       const translations = edge.node.translations ?? [];
@@ -1170,24 +1244,28 @@ export class ProductSyncService {
       // 4. Fetch image alt-text translations (API 2025-10+)
       const altFailedMarketIds = new Set<string>();
       const altFailedGlobalLocales = new Set<string>();
+      const altReadout: ImageAltReadout | undefined = options.reconcileTranslations ? { content: new Map() } : undefined;
       const imageAltTranslations = await this.fetchImageAltTextTranslations(
         productData,
         locales.filter((l) => !l.primary),
         markets,
         altFailedMarketIds,
-        altFailedGlobalLocales
+        altFailedGlobalLocales,
+        altReadout
       );
       logger.debug(`[ProductSync] Fetched ${imageAltTranslations.length} image alt-text translations`);
 
       // 4b. Fetch sub-resource translations (options, option values, metafields)
       const subResFailedMarketIds = new Set<string>();
       const subResFailedGlobalLocales = new Set<string>();
+      const subResourceReadout: SubResourceReadout | undefined = options.reconcileTranslations ? { content: new Map() } : undefined;
       const subResourceTranslations = await this.fetchSubResourceTranslations(
         productData,
         locales.filter((l) => !l.primary),
         markets,
         subResFailedMarketIds,
-        subResFailedGlobalLocales
+        subResFailedGlobalLocales,
+        subResourceReadout
       );
       logger.debug(`[ProductSync] Fetched ${subResourceTranslations.length} sub-resource translations`);
 
@@ -1249,6 +1327,57 @@ export class ProductSyncService {
           foreignLocales: translationForeignLocales(locales),
           unreadLocales: [...translationResult.failedGlobalLocales],
         });
+
+        // The product's IMAGE alt texts: an alt changed in the Shopify admin,
+        // by a script or another app moves no translation row either, so it is
+        // proven the same way - by its digest against a stored baseline - and
+        // handled by the same rules (external-alt-sync.server.ts). Best-effort
+        // by contract, like the call above: it never fails the sync.
+        try {
+          const { reconcileExternalAltChanges } = await import("./translations/external-alt-sync.server");
+          await reconcileExternalAltChanges({
+            client: this.admin,
+            shop: this.shop,
+            productId,
+            productTitle: productData.title,
+            content: altReadout?.content ?? new Map(),
+            translations: imageAltTranslations,
+            foreignLocales: translationForeignLocales(locales),
+            unreadLocales: [...altFailedGlobalLocales],
+            failedMarketIds: [...altFailedMarketIds],
+            primaryLocale: locales.find((l) => l.primary)?.locale ?? "",
+          });
+        } catch (altError: unknown) {
+          logger.warn("[ProductSync] External alt-text reconciliation failed", {
+            productId,
+            error: altError instanceof Error ? altError.message : String(altError),
+          });
+        }
+
+        // The product's OPTIONS, OPTION VALUES and METAFIELDS: the same proof by
+        // digest against a stored baseline, the same rules, a repair of their
+        // own (external-sub-resource-sync.server.ts). Best-effort by contract.
+        try {
+          const { reconcileExternalSubResourceChanges } = await import("./translations/external-sub-resource-sync.server");
+          await reconcileExternalSubResourceChanges({
+            client: this.admin,
+            shop: this.shop,
+            productId,
+            productTitle: productData.title,
+            content: subResourceReadout?.content ?? new Map(),
+            translations: subResourceTranslations,
+            metafieldTypes: new Map((productData.metafields?.edges ?? []).map((edge) => [edge.node.id, edge.node.type] as const)),
+            foreignLocales: translationForeignLocales(locales),
+            unreadLocales: [...subResFailedGlobalLocales],
+            failedMarketIds: [...subResFailedMarketIds],
+            primaryLocale: locales.find((l) => l.primary)?.locale ?? "",
+          });
+        } catch (subResError: unknown) {
+          logger.warn("[ProductSync] External option/metafield reconciliation failed", {
+            productId,
+            error: subResError instanceof Error ? subResError.message : String(subResError),
+          });
+        }
       }
 
       logger.debug(`[ProductSync] Successfully synced product: ${productId}`);
@@ -1271,9 +1400,17 @@ export class ProductSyncService {
     /** OUT: markets whose fetch errored — their DB rows must not be replaced. */
     failedMarketIds?: Set<string>,
     /** OUT: locales whose GLOBAL read errored — same rule, global layer. */
-    failedGlobalLocales?: Set<string>
-  ): Promise<Array<{ mediaId: string; locale: string; altText: string; marketId: string }>> {
-    const altTranslations: Array<{ mediaId: string; locale: string; altText: string; marketId: string }> = [];
+    failedGlobalLocales?: Set<string>,
+    /**
+     * OUT: what the SAME read said about the alt SOURCE and about each
+     * translation's staleness (`ImageAltReadout`) - the evidence the external
+     * alt entrance works from (external-alt-sync.server.ts). It costs no extra
+     * call: `translatableContent` and `outdated` ride on the query this made
+     * anyway.
+     */
+    readout?: ImageAltReadout
+  ): Promise<Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }>> {
+    const altTranslations: Array<{ mediaId: string; locale: string; altText: string; marketId: string; outdated?: boolean }> = [];
 
     // Get all media images from product
     const mediaImages = imageMediaNodes(productData.media?.edges);
@@ -1294,20 +1431,36 @@ export class ProductSyncService {
         try {
           const response = await this.admin.graphql(
             `#graphql
-              query getMediaImageTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+              query getMediaImageTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withSource: Boolean!) {
                 translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                   edges {
                     node {
                       resourceId
+                      translatableContent @include(if: $withSource) {
+                        key
+                        value
+                        digest
+                      }
                       translations(locale: $locale, marketId: $marketId) {
                         key
                         value
+                        outdated
                       }
                     }
                   }
                 }
               }`,
-            { variables: { resourceIds: mediaIds, locale: locale.locale, marketId: marketId || null } }
+            {
+              variables: {
+                resourceIds: mediaIds,
+                locale: locale.locale,
+                marketId: marketId || null,
+                // The alt SOURCE does not depend on locale or layer: only a
+                // change-event sync needs it, and only until every image has
+                // answered once (the cost of the later passes is unchanged).
+                withSource: !!readout && mediaIds.some((id) => !readout.content.has(id)),
+              },
+            }
           );
 
           const data = await response.json();
@@ -1325,7 +1478,17 @@ export class ProductSyncService {
           let foundCount = 0;
           for (const edge of resources) {
             const resourceId = edge.node.resourceId;
-            const translations: Array<{ key: string; value: string }> = edge.node.translations || [];
+            const translations: Array<{ key: string; value: string; outdated?: boolean | null }> = edge.node.translations || [];
+
+            // The alt SOURCE and its digest, from the first answer that has the
+            // node (it does not depend on locale or layer). A node that came
+            // back is a READ: no `alt` entry then means the alt is empty.
+            if (readout && !readout.content.has(resourceId) && Array.isArray(edge.node.translatableContent)) {
+              const source = (edge.node.translatableContent as Array<{ key: string; value: string | null; digest: string | null }>).find(
+                (c) => c.key === "alt",
+              );
+              readout.content.set(resourceId, { value: source?.value ?? "", digest: source?.digest ?? null });
+            }
 
             const altTranslation = translations.find((t) => t.key === "alt");
             if (altTranslation?.value) {
@@ -1334,6 +1497,7 @@ export class ProductSyncService {
                 locale: locale.locale,
                 altText: altTranslation.value,
                 marketId,
+                ...(typeof altTranslation.outdated === "boolean" ? { outdated: altTranslation.outdated } : {}),
               });
               foundCount++;
             }
@@ -1368,9 +1532,15 @@ export class ProductSyncService {
     /** OUT: markets whose fetch errored — their DB rows must not be replaced. */
     failedMarketIds?: Set<string>,
     /** OUT: locales whose GLOBAL read errored — same rule, global layer. */
-    failedGlobalLocales?: Set<string>
-  ): Promise<Array<{ resourceId: string; resourceType: string; key: string; value: string; locale: string; marketId: string }>> {
-    const results: Array<{ resourceId: string; resourceType: string; key: string; value: string; locale: string; marketId: string }> = [];
+    failedGlobalLocales?: Set<string>,
+    /**
+     * OUT: the SOURCE of each sub-resource (`translatableContent`, with its
+     * digest) read by the SAME query - the evidence the external sub-resource
+     * entrance works from. It costs no extra call.
+     */
+    readout?: SubResourceReadout
+  ): Promise<Array<{ resourceId: string; resourceType: string; key: string; value: string; locale: string; marketId: string; outdated?: boolean }>> {
+    const results: Array<{ resourceId: string; resourceType: string; key: string; value: string; locale: string; marketId: string; outdated?: boolean }> = [];
 
     // Collect all sub-resource IDs from product data
     const subResources: Array<{ id: string; type: string }> = [];
@@ -1403,20 +1573,36 @@ export class ProductSyncService {
         try {
           const response = await this.admin.graphql(
             `#graphql
-              query getSubResourceTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID) {
+              query getSubResourceTranslationsBulk($resourceIds: [ID!]!, $locale: String!, $marketId: ID, $withSource: Boolean!) {
                 translatableResourcesByIds(first: 250, resourceIds: $resourceIds) {
                   edges {
                     node {
                       resourceId
+                      translatableContent @include(if: $withSource) {
+                        key
+                        value
+                        digest
+                      }
                       translations(locale: $locale, marketId: $marketId) {
                         key
                         value
+                        outdated
                       }
                     }
                   }
                 }
               }`,
-            { variables: { resourceIds: allIds, locale: locale.locale, marketId: marketId || null } }
+            {
+              variables: {
+                resourceIds: allIds,
+                locale: locale.locale,
+                marketId: marketId || null,
+                // The source does not depend on locale or layer: only a
+                // change-event sync needs it, and only until every sub-resource
+                // has answered once.
+                withSource: !!readout && allIds.some((id) => !readout.content.has(id)),
+              },
+            }
           );
 
           const data = await response.json();
@@ -1434,8 +1620,19 @@ export class ProductSyncService {
           let foundCount = 0;
           for (const edge of resources) {
             const resourceId = edge.node.resourceId;
-            const translations: Array<{ key: string; value: string }> = edge.node.translations || [];
+            const translations: Array<{ key: string; value: string; outdated?: boolean | null }> = edge.node.translations || [];
             const resourceType = typeMap.get(resourceId) || "Unknown";
+
+            // The source of the key this sub-resource translates, from the first
+            // answer that has the node. A node that came back is a READ: no entry
+            // for the key then means the value is empty.
+            if (readout && !readout.content.has(resourceId) && Array.isArray(edge.node.translatableContent)) {
+              const wantedKey = resourceType === "Metafield" ? "value" : "name";
+              const source = (edge.node.translatableContent as Array<{ key: string; value: string | null; digest: string | null }>).find(
+                (c) => c.key === wantedKey,
+              );
+              readout.content.set(resourceId, { value: source?.value ?? "", digest: source?.digest ?? null });
+            }
 
             for (const t of translations) {
               if (t.value) {
@@ -1446,6 +1643,7 @@ export class ProductSyncService {
                   value: t.value,
                   locale: locale.locale,
                   marketId,
+                  ...(typeof t.outdated === "boolean" ? { outdated: t.outdated } : {}),
                 });
                 foundCount++;
               }
@@ -2386,13 +2584,19 @@ export class ProductSyncService {
     // product delete (Shopify products/delete webhook, sync reconcile).
     // deleteMany (not delete) keeps this idempotent — a missing product is a
     // successful no-op and still clears any pre-existing orphaned rows.
+    // The baseline rows of the product's media and sub-resources (option,
+    // option value, metafield) are FK-less too: collected BEFORE the cascade
+    // takes the cache rows that name them.
+    const ownedBaselineIds = await (
+      await import("./translations/sub-resource-baseline.server")
+    ).collectProductOwnedBaselineIds(db, this.shop, [productId], { productsDeletedOnShopify: true });
     await db.$transaction([
       db.contentTranslation.deleteMany({
         where: { shop: this.shop, resourceId: productId },
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: productId },
+        where: { shop: this.shop, resourceId: { in: [productId, ...ownedBaselineIds] } },
       }),
       db.autoTranslateRetry.deleteMany({
         where: { shop: this.shop, resourceId: productId },

@@ -43,13 +43,14 @@ describe("purgeContentFromCache — the primary digest baseline", () => {
 
     expect(calls.find((c) => c.model === "primaryDigestBaseline")?.where).toEqual({
       shop: SHOP,
-      resourceId: "gid://shopify/Page/1",
+      resourceId: { in: ["gid://shopify/Page/1", "gid://shopify/Page/1#featuredAlt"] },
     });
     // …and its row on the auto-translation retry list, or the nightly retry
     // would try to translate a resource that no longer exists.
+    // (the resource's own row and its featured-alt row `<gid>#featuredAlt`)
     expect(calls.find((c) => c.model === "autoTranslateRetry")?.where).toEqual({
       shop: SHOP,
-      resourceId: "gid://shopify/Page/1",
+      OR: [{ resourceId: "gid://shopify/Page/1" }, { resourceId: "gid://shopify/Page/1#featuredAlt" }],
     });
     expect(calls.find((c) => c.model === "contentTranslation")?.where).toEqual({
       shop: SHOP,
@@ -62,10 +63,21 @@ describe("purgeContentFromCache — the primary digest baseline", () => {
     await purgeContentFromCache(db, SHOP, "blog", "gid://shopify/Blog/1");
 
     const baselineDeletes = calls.filter((c) => c.model === "primaryDigestBaseline").map((c) => c.where);
-    expect(baselineDeletes).toContainEqual({ shop: SHOP, resourceId: "gid://shopify/Blog/1" });
     expect(baselineDeletes).toContainEqual({
       shop: SHOP,
-      resourceId: { in: ["gid://shopify/Article/7", "gid://shopify/Article/8"] },
+      resourceId: { in: ["gid://shopify/Blog/1", "gid://shopify/Blog/1#featuredAlt"] },
+    });
+    // The articles' featured-alt baseline rows go with them.
+    expect(baselineDeletes).toContainEqual({
+      shop: SHOP,
+      resourceId: {
+        in: [
+          "gid://shopify/Article/7",
+          "gid://shopify/Article/8",
+          "gid://shopify/Article/7#featuredAlt",
+          "gid://shopify/Article/8#featuredAlt",
+        ],
+      },
     });
   });
 });

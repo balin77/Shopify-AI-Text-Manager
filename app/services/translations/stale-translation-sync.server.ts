@@ -46,6 +46,7 @@
 
 import { backgroundAdmin } from "~/utils/offline-admin.server";
 import { randomUUID } from "node:crypto";
+import { featuredAltLockId, mediaAltLockId, altTextLockId, altTextSyncShieldId, marketLayerLockId } from "./translation-locks.shared";
 import { logger } from "../../utils/logger.server";
 import {
   markTranslationSaved,
@@ -87,8 +88,19 @@ import {
   type RetryPair,
 } from "./translation-retry.server";
 import {
+  claimBaselineDigests,
+  rollbackBaselineClaim as rollbackBaselineDigests,
+  advanceMediaAltBaselines,
+  loadMediaAltBaselines,
+  seedMediaAltBaselines,
+  isMediaImageGid,
+  MEDIA_ALT_KEY,
+} from "./media-alt-baseline.server";
+import { SUB_RESOURCE_KEY, subResourceTypeOfGid } from "./sub-resource-baseline.server";
+import {
   classifyStaleTranslation,
   digestBaselineKey,
+  EVERY_TRANSLATION_KEY,
   findStaleTranslations,
   MANAGED_TRANSLATION_KEYS as MANAGED_KEYS_FOR_BASELINE,
   nextPrimaryDigestBaseline,
@@ -98,6 +110,7 @@ import {
   type PrimaryContentEntry,
   type StaleTranslation,
   type SyncedTranslation,
+  valueSurfacePreviousDigests,
 } from "./stale-translations.shared";
 
 export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translations.shared";
@@ -107,6 +120,32 @@ export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translation
  * adds the EVIDENCE the sync-side detection needs on top of it; the in-app save
  * carries none of that, because it is the change event itself.
  */
+export type UndeliveredReason =
+  | "managedRefusal"
+  | "startFailed"
+  | "runFailed"
+  | "notDelivered"
+  | "superseded"
+  | "purgeUnconfirmed";
+
+/**
+ * The ONE hand-back of a primary-baseline claim: a compare-and-swap that
+ * restores `previous` only while the row still holds exactly what the claim
+ * wrote (`claimed`), so a newer baseline (another event, an own save) is never
+ * overwritten. Best-effort, never throws; returns whether it restored.
+ */
+async function rollbackBaselineClaim(params: {
+  shop: string;
+  baselineId: string;
+  previous: Readonly<Record<string, string>>;
+  claimed: Readonly<Record<string, string>>;
+  db?: typeof import("../../db.server").db | null;
+}): Promise<boolean> {
+  // ONE implementation of the compare-and-swap: the leaf module's (shared with
+  // the alt baselines); this is only the object-shaped spelling of it.
+  return rollbackBaselineDigests(params.shop, params.baselineId, params.claimed, params.previous, params.db);
+}
+
 export interface RepairTarget {
   /** Anything with `.graphql` — `admin` or an existing gateway. */
   client: ShopifyGraphQLClient;
@@ -154,6 +193,45 @@ export interface RepairTarget {
    * save on any of them still aborts the run.
    */
   lockId?: string;
+  /**
+   * Keys marked wherever `lockId` is marked (the claim, the inline purge, the
+   * end of a run that registered something) and NEVER watched: the alt repairs
+   * use them for the keys other code asks for - the product sync's shield and
+   * the per-medium locks of OTHER saves of the same media.
+   */
+  alsoMark?: readonly string[];
+  /**
+   * A PER-ENTRY private lock: a claim on `entryLockOf(entry.resourceId)` by a
+   * later save supersedes THAT entry only, not the whole run. The alt repairs
+   * use it so a second save of image 2 leaves image 1's run alone, while a
+   * second save of image 1 still supersedes the run translating its older text
+   * (M1: with ONE product-wide lock every later save aborted every earlier run,
+   * and what it had not reached landed in no list).
+   */
+  entryLockOf?: (entryResourceId: string) => string | undefined;
+  /**
+   * Immediately before each locale's register, ask Shopify AGAIN whether the
+   * targets are still empty (a FILL) or still outdated (a refresh), in ONE
+   * bundled query per locale, and skip what somebody else has delivered in the
+   * meantime. For the entrance that sees changes it did not author: a script
+   * writes the primary text and then its own translations, the webhook arrives
+   * in between, and the AI request takes seconds - without this the same
+   * languages are translated and registered twice on the merchant's key. A
+   * re-read that cannot answer registers NOTHING for that locale (a write over
+   * an unknown state is the one direction this must not err in).
+   */
+  recheckBeforeWrite?: boolean;
+  /**
+   * This entrance NEVER deletes: no inline purge and no fallback purge for what
+   * the AI could not deliver, and a re-check that cannot answer is no removal
+   * either ("a failed READ is not a removal"). For the entrance that did not
+   * author the change (external alt texts): it sees a digest move, not the
+   * merchant's intent, so a throttled read or a failed AI call must leave the
+   * stale translation exactly where it is. What it could not deliver goes on
+   * the retry list (which only FILLS empty locales - a refresh that failed
+   * stays undone until the next change; stated in KNOWN_ISSUES).
+   */
+  neverPurge?: boolean;
   /**
    * Set when this repair IS a retry from the retry list
    * (translation-retry.server.ts): the run then SETTLES that row with what it
@@ -228,6 +306,26 @@ export interface RepairTarget {
    * shop.
    */
   handleRedirect?: HandleRedirectResolver;
+  /**
+   * UNDELIVERED HOOK — called by the detached run (after it started) with what
+   * it could NOT deliver and why, so a caller that advanced a PRIMARY BASELINE
+   * claim for this move can hand it back. Never throws (a throwing hook is
+   * swallowed and logged); not awaited for the run's bookkeeping beyond itself.
+   *
+   * `reason`: "managedRefusal" (nothing was tried; the hook MUST roll back, even
+   * for fills: a stand-down settles nothing), "startFailed" (the run could not
+   * start), "runFailed" (the run threw, outcome unknown) — `entries` is then
+   * EVERYTHING the run was handed — "notDelivered" (some entries failed;
+   * `entries` is only those), "superseded" (a merchant save overtook the run:
+   * `entries` is everything NOT registered, which includes entries dropped
+   * mid-run one by one) and "purgeUnconfirmed" (the fallback removal of failed
+   * entries was not fully confirmed; `entries` is the failed set). FILL entries (`entry.filled`) are covered by the
+   * retry list, which fills EMPTY locales, so a hook only needs to act when
+   * `entries` holds a non-filled one: a REFRESH of an existing translation is
+   * not the retry list's job, and with the claim left advanced it is never
+   * provable again. Use `rollbackBaselineClaim` as the hand-back.
+   */
+  onUndelivered?: (entries: readonly StaleTranslation[], reason: UndeliveredReason) => Promise<void>;
 }
 
 /**
@@ -532,32 +630,37 @@ export function metaobjectTranslationMirror(
  */
 export function productImageAltMirror(shop: string, productId: string): TranslationMirror {
   /**
-   * MediaImage GID → the CURRENT ProductImage cache row id, read now. Never
-   * memoised: a product sync can land between two locales of one run, and a
-   * memo would carry the pre-sync ids across exactly that boundary.
+   * MediaImage GID → image id → the media it shows, for EVERY product's cache
+   * row of those media in the shop, read now. Never memoised: a product sync
+   * can land between two locales of one run, and a memo would carry the
+   * pre-sync ids across exactly that boundary.
+   *
+   * Shop-wide on purpose (L3): the translation lives on the ONE MediaImage, a
+   * file shared by several products has one cache row per product, and the
+   * rows of one medium can disagree (one product's row lost to a sync race).
+   * Reading only `productId`'s row reported a locale held on another product's
+   * row as absent - the evidence for a removal and for the market purge.
    */
   const resolve = async (mediaIds: readonly string[]): Promise<Map<string, string>> => {
     const wanted = [...new Set(mediaIds.filter(Boolean))];
     if (wanted.length === 0) return new Map();
     const { db } = await import("../../db.server");
-    // `productId` scopes the lookup onto the unique index; `product: { shop }`
-    // is the tenancy check every read in this file carries.
+    // `product: { shop }` is the tenancy check every read in this file carries.
     const rows = await db.productImage.findMany({
-      where: { productId, mediaId: { in: wanted }, product: { shop } },
+      where: { mediaId: { in: wanted }, product: { shop } },
       select: { id: true, mediaId: true },
     });
-    const byMedia = new Map<string, string>();
+    const mediaByImageId = new Map<string, string>();
     for (const row of rows as Array<{ id: string; mediaId: string | null }>) {
-      if (row.mediaId) byMedia.set(row.mediaId, row.id);
+      if (row.mediaId) mediaByImageId.set(row.id, row.mediaId);
     }
-    return byMedia;
+    return mediaByImageId;
   };
 
   return {
     async existing(refs, foreignLocales) {
-      const byMedia = await resolve(refs.map((ref) => ref.resourceId));
-      if (byMedia.size === 0) return [];
-      const mediaByImageId = new Map([...byMedia].map(([media, image]) => [image, media]));
+      const mediaByImageId = await resolve(refs.map((ref) => ref.resourceId));
+      if (mediaByImageId.size === 0) return [];
       const { db } = await import("../../db.server");
       const rows = await db.productImageAltTranslation.findMany({
         where: {
@@ -567,13 +670,15 @@ export function productImageAltMirror(shop: string, productId: string): Translat
         },
         select: { imageId: true, locale: true },
       });
-      return rows
-        .map((row: { imageId: string; locale: string }) => ({
-          resourceId: mediaByImageId.get(row.imageId) ?? "",
-          locale: row.locale,
-          key: "alt",
-        }))
-        .filter((row: { resourceId: string }) => !!row.resourceId);
+      const seen = new Set<string>();
+      const out: Array<{ resourceId: string; locale: string; key: string }> = [];
+      for (const row of rows as Array<{ imageId: string; locale: string }>) {
+        const resourceId = mediaByImageId.get(row.imageId) ?? "";
+        if (!resourceId || seen.has(`${resourceId}\u0000${row.locale}`)) continue;
+        seen.add(`${resourceId}\u0000${row.locale}`);
+        out.push({ resourceId, locale: row.locale, key: "alt" });
+      }
+      return out;
     },
     // remove / removeMarket / write go through `mirrorProductMediaAlt`: the
     // translation lives on the ONE MediaImage, so every product's cache row of
@@ -586,9 +691,8 @@ export function productImageAltMirror(shop: string, productId: string): Translat
       await mirrorProductMediaAlt(db, { shop, productId, mediaId: ref.resourceId, locale, marketId: "", value: "" });
     },
     async marketRows(refs, foreignLocales) {
-      const byMedia = await resolve(refs.map((ref) => ref.resourceId));
-      if (byMedia.size === 0) return [];
-      const mediaByImageId = new Map([...byMedia].map(([media, image]) => [image, media]));
+      const mediaByImageId = await resolve(refs.map((ref) => ref.resourceId));
+      if (mediaByImageId.size === 0) return [];
       const { db } = await import("../../db.server");
       const rows = await db.productImageAltTranslation.findMany({
         where: {
@@ -598,6 +702,7 @@ export function productImageAltMirror(shop: string, productId: string): Translat
         },
         select: { imageId: true, locale: true, marketId: true },
       });
+      const seen = new Set<string>();
       return rows
         .map((row: { imageId: string; locale: string; marketId: string }) => ({
           resourceId: mediaByImageId.get(row.imageId) ?? "",
@@ -605,7 +710,15 @@ export function productImageAltMirror(shop: string, productId: string): Translat
           key: "alt",
           marketId: row.marketId,
         }))
-        .filter((row: { resourceId: string }) => !!row.resourceId);
+        .filter((row: { resourceId: string; locale: string; marketId: string }) => {
+          if (!row.resourceId) return false;
+          // One row per (medium, locale, market): a shared medium has one cache
+          // row per product.
+          const id = `${row.resourceId}\u0000${row.locale}\u0000${row.marketId}`;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
     },
     async removeMarket(ref, locale, _keys, marketId) {
       if (!marketId) return;
@@ -869,6 +982,26 @@ function refOf(target: RepairTarget, entry: StaleTranslation): TranslationRef {
   };
 }
 
+/** The keys a featured-image alt's baseline row records: Shopify's key `alt`. */
+const FEATURED_ALT_KEYS: ReadonlySet<string> = new Set(["alt"]);
+
+/**
+ * The `PrimaryDigestBaseline` row id of a collection's / article's featured
+ * alt — the parent's id plus the same suffix as its lock and retry row. A row
+ * of its own (never a key in the parent's map): the parent's row is CAS-claimed
+ * by the content reconciliation of the SAME webhook, and two passes sharing it
+ * would drop each other's fills ("lost: the winner owns the move").
+ */
+function featuredAltBaselineId(parentId: string): string {
+  return featuredAltLockId(parentId);
+}
+
+/** `resourceType` of that row — never the parent's, so the drift sweep's
+ *  per-type baseline query (`resourceType: Article`) does not load it. */
+function featuredAltBaselineType(parentType: string): string {
+  return parentType === "Article" ? "ArticleImage" : "CollectionImage";
+}
+
 export interface ReconcileParams extends RepairTarget {
   /** Every translation row this sync fetched (all market layers). */
   translations: readonly SyncedTranslation[];
@@ -914,6 +1047,38 @@ export interface ReconcileParams extends RepairTarget {
    * write.
    */
   previousPrimaryDigests?: Readonly<Record<string, string>>;
+  /**
+   * Set for a collection's / article's FEATURED-IMAGE alt (see
+   * `reconcileFeaturedAlt`): the entries address the IMAGE's own GID (key `alt`)
+   * while `resourceId` stays the parent (lock, Task, retry list). Its primary
+   * baseline is its OWN row (`featuredAltBaselineId`), never the parent's: the
+   * content reconciliation CAS-claims the parent's row, and sharing it would
+   * make the two passes of one webhook drop each other's fills.
+   */
+  featuredAlt?: { imageId: string };
+  /** Featured alt: markets whose image read failed - their rows prove nothing, their overrides are never purged. */
+  failedMarketIds?: readonly string[];
+
+  /**
+   * A VALUE surface (`translateAs`: a metaobject field, a menu link title, a
+   * theme or filter or shop-metadata string) that keeps a primary baseline of
+   * its own under EVERY key it reports, because it has no content-field
+   * vocabulary and its translation mirrors carry no row digest (the drift
+   * sweep's value surfaces, `translation-drift-value-surfaces.server.ts`).
+   * The baseline then stands in for the per-row digest: `previousDigests` is
+   * derived from it for every (locale, key), so a key whose baseline digest
+   * moved AND which Shopify flags `outdated` is refreshed, and the second
+   * entrance fills the locales that hold nothing. Rule one holds. A claim this
+   * run won is handed back through `onUndelivered` when a REFRESH goes
+   * undelivered (no retry list serves these surfaces).
+   */
+  valueBaseline?: boolean;
+  /**
+   * Keys of this resource the automation must never translate (a type the
+   * single-line prompt would corrupt, a brand name): their entries are DECLINED
+   * — never translated, removed only if the merchant's stored answer says so.
+   */
+  declinedKeys?: ReadonlySet<string>;
 }
 
 export interface ReconcileResult {
@@ -1020,15 +1185,18 @@ export async function loadPreviousTranslationDigests(
   shop: string,
   resourceId: string,
   resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
 ): Promise<Record<string, string | null>> {
   try {
-    const { db } = await import("../../db.server");
+    const db = client ?? (await import("../../db.server")).db;
     const rows = await db.contentTranslation.findMany({
       where: { shop, resourceId, resourceType, marketId: "" },
       select: { key: true, locale: true, digest: true },
     });
     const out: Record<string, string | null> = {};
-    for (const row of rows) out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    for (const row of rows as Array<{ locale: string; key: string; digest: string | null }>) {
+      out[digestBaselineKey(row.locale, row.key)] = row.digest;
+    }
     return out;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not read previous digests — skipping reconciliation", {
@@ -1039,6 +1207,64 @@ export async function loadPreviousTranslationDigests(
     });
     return {};
   }
+}
+
+/**
+ * The mirror digests a NON-reconciling sync must hold on to (see
+ * `holdProvenMoveDigests`). `{}` = hold nothing = the historic behaviour: the
+ * proof only matters to a shop whose auto-translation is in force (the sweep
+ * selects no other), and holding it for a shop that has the switch off would
+ * replay old edits the day it is switched on. The policy read is cached for a
+ * short while per shop, because the background sync calls this once per
+ * resource every minute.
+ */
+const HOLD_POLICY_TTL_MS = 30_000;
+const holdPolicyCache = new Map<string, { at: number; hold: boolean }>();
+
+/**
+ * Is the digest hold in force for this shop? A policy lookup that FAILED
+ * (`DEFAULT_POLICY`) answers "no" for this call only and is never cached, so
+ * one database blink cannot switch the proof off for the next 30 seconds.
+ */
+async function digestHoldEnabled(shop: string): Promise<boolean> {
+  const cached = holdPolicyCache.get(shop);
+  if (cached && Date.now() - cached.at < HOLD_POLICY_TTL_MS) return cached.hold;
+  const { loadTranslationChangePolicy, DEFAULT_POLICY } = await import("./translation-change-policy.server");
+  const policy = await loadTranslationChangePolicy(shop);
+  // A FAILED lookup holds (and is not cached): letting one database blink
+  // advance the digests would consume the proof for good, while holding for a
+  // shop that really has the switch off costs nothing — its next successful
+  // minute advances them again.
+  if (policy === DEFAULT_POLICY) return true;
+  holdPolicyCache.set(shop, { at: Date.now(), hold: policy.autoTranslateExternalChanges });
+  return policy.autoTranslateExternalChanges;
+}
+
+/**
+ * `client`: pass the TRANSACTION the rewrite runs in, so the read sits right
+ * next to the upserts. That narrows the window rather than closing it: under
+ * READ COMMITTED nothing is locked, so a repair that writes a row between the
+ * read and the upsert still has its new digest replaced by the held one. The
+ * cost is one more look (the repair's row is `outdated: false`, so the next
+ * minute's sync advances it), never a wrong write.
+ */
+export async function loadDigestsToHold(
+  shop: string,
+  resourceId: string,
+  resourceType: string,
+  client?: { contentTranslation: { findMany: (args: any) => Promise<any[]> } },
+): Promise<Record<string, string | null>> {
+  try {
+    if (!(await digestHoldEnabled(shop))) return {};
+    return await loadPreviousTranslationDigests(shop, resourceId, resourceType, client);
+  } catch {
+    return {};
+  }
+}
+
+/** Test seam: forget the cached policy answers. */
+export function clearDigestHoldPolicyCache(): void {
+  holdPolicyCache.clear();
 }
 
 /**
@@ -1087,12 +1313,15 @@ async function advancePrimaryBaselineAfterSave(
   resourceId: string,
   resourceType: string,
   content: Readonly<Record<string, PrimaryContentEntry>>,
+  managedKeys?: ReadonlySet<string>,
+  /** Own save that wrote an EMPTY text: record the digest of the empty text (see `primaryDigestBaselineTarget`). */
+  advanceCleared = false,
 ): Promise<void> {
   const previous = await loadPrimaryDigestBaseline(shop, resourceId);
   // A failed read: writing over a row we could not see would discard held
   // keys — leave it, the next look costs at most one repeated proof.
   if (previous === null) return;
-  const next = nextPrimaryDigestBaseline(previous, content);
+  const next = nextPrimaryDigestBaseline(previous, content, undefined, managedKeys, advanceCleared);
   if (!next) return;
   try {
     const { db } = await import("../../db.server");
@@ -1140,10 +1369,27 @@ async function persistPrimaryDigestBaseline(
   // The target is built from the ORIGINAL (so a held key reverts to the digest
   // it had before a claim advanced it) and compared with what the row holds
   // NOW — only a difference costs a write.
-  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held);
+  const target = primaryDigestBaselineTarget(baseline.original, primaryContent, baseline.held, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS && !baseline.noClearAdvance);
   if (!target || sameDigestMap(target, baseline.stored ?? {})) return false;
   try {
     const db = baseline.db ?? (await import("../../db.server")).db;
+    if (baseline.rollback || baseline.claimed) {
+      // Taking back OUR claim (or putting held keys back after it): only if
+      // the row still holds exactly what that claim wrote. Anyone who advanced
+      // it since (another event, a save) has a newer truth that an
+      // unconditional write would overwrite.
+      const { count } = await db.primaryDigestBaseline.updateMany({
+        where: { shop, resourceId, digests: { equals: baseline.stored ?? {} } },
+        data: { digests: target },
+      });
+      // Remember what the row holds NOW, so a later hand-back of the claim
+      // (`onUndelivered`) compares against the row's real state and not the
+      // state the claim wrote: a held key put back by this write would
+      // otherwise make the rollback miss and an undelivered refresh stay
+      // unprovable.
+      if (count === 1) baseline.stored = target;
+      return count === 1;
+    }
     await db.primaryDigestBaseline.upsert({
       where: { shop_resourceId: { shop, resourceId } },
       create: { shop, resourceId, resourceType, digests: target },
@@ -1151,6 +1397,7 @@ async function persistPrimaryDigestBaseline(
       // the same way, and a baseline row is found by its resource id.
       update: { digests: target },
     });
+    baseline.stored = target;
     return true;
   } catch (error: unknown) {
     logger.warn("[StaleTranslations] Could not write the primary digest baseline", {
@@ -1183,32 +1430,22 @@ async function claimPrimaryBaseline(
   baseline: BaselineState,
 ): Promise<boolean> {
   if (baseline.original === null) return false;
-  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent);
+  const claimed = primaryDigestBaselineTarget(baseline.original, primaryContent, undefined, baseline.managedKeys, baseline.managedKeys === FEATURED_ALT_KEYS && !baseline.noClearAdvance);
   if (!claimed) return false;
-  try {
-    const db = baseline.db ?? (await import("../../db.server")).db;
-    const { count } = await db.primaryDigestBaseline.updateMany({
-      where: { shop, resourceId, digests: { equals: baseline.original } },
-      data: { digests: claimed },
-    });
-    if (count !== 1) {
-      // Lost: the winner owns this move and its baseline write.
-      baseline.skipWrite = true;
-      return false;
-    }
+  // A cleared featured alt with an unread language moves nothing (the baseline is
+  // held): there is nothing to claim with a compare-and-swap, and a same-value
+  // swap could not tell two webhooks apart anyway (removal is idempotent).
+  if (baseline.noClearAdvance && sameDigestMap(claimed, baseline.original)) return true;
+  const result = await claimBaselineDigests(shop, baseline.id, baseline.original, claimed, baseline.db);
+  if (result === "won") {
     baseline.stored = claimed;
+    baseline.claimed = true;
     return true;
-  } catch (error: unknown) {
-    logger.warn("[StaleTranslations] Could not claim the primary baseline — not filling", {
-      context: "StaleTranslations",
-      shop,
-      resourceId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    // Nothing was claimed and nothing is proven lost: keep the evidence.
-    baseline.skipWrite = true;
-    return false;
   }
+  // Lost: the winner owns this move and its baseline write. An error claimed
+  // nothing and proved nothing lost: keep the evidence either way.
+  baseline.skipWrite = true;
+  return false;
 }
 
 /**
@@ -1260,6 +1497,81 @@ async function translatedOnShopify(
     logger.warn("[StaleTranslations] Could not confirm the fill targets are empty — not filling", {
       context: "StaleTranslations",
       resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * What ONE locale holds for the given resources' `key` right now — one bundled
+ * query (`translatableResourcesByIds`, 250 per page), with Shopify's own
+ * `outdated` verdict. `null` = the answer is not conclusive (a thrown call,
+ * `errors`, a missing node, a null list): the caller must act on nothing, never
+ * on "empty". A resource Shopify returns no node for is absent from the map and
+ * the caller reads that as inconclusive as well.
+ */
+export async function localeStatesOnShopify(
+  gateway: ShopifyApiGateway,
+  resourceIds: readonly string[],
+  locale: string,
+  key: string = MEDIA_ALT_KEY,
+): Promise<Map<string, { value: string; outdated: boolean | null }> | null> {
+  const out = new Map<string, { value: string; outdated: boolean | null }>();
+  try {
+    for (const ids of chunk([...new Set(resourceIds)], 250)) {
+      const response = await gateway.graphql(
+        `#graphql
+          query localeStatesPresent($resourceIds: [ID!]!, $locale: String!, $first: Int!) {
+            translatableResourcesByIds(resourceIds: $resourceIds, first: $first) {
+              edges {
+                node {
+                  resourceId
+                  translations(locale: $locale) {
+                    key
+                    value
+                    outdated
+                  }
+                }
+              }
+            }
+          }`,
+        { variables: { resourceIds: ids, locale, first: ids.length } },
+      );
+      const payload = (await response.json()) as {
+        data?: {
+          translatableResourcesByIds?: {
+            edges?: Array<{
+              node?: {
+                resourceId?: string;
+                translations?: Array<{ key: string; value: string | null; outdated?: boolean | null }> | null;
+              } | null;
+            }> | null;
+          } | null;
+        };
+        errors?: Array<{ message?: string }>;
+      };
+      if (payload.errors?.length) throw new Error(payload.errors[0]?.message || "GraphQL error");
+      for (const edge of payload.data?.translatableResourcesByIds?.edges ?? []) {
+        const node = edge?.node;
+        if (!node?.resourceId) continue;
+        // A null list is no answer, not "nothing translated".
+        if (!Array.isArray(node.translations)) return null;
+        const row = node.translations.find((t) => t.key === key);
+        out.set(node.resourceId, {
+          value: row?.value && row.value.trim() ? row.value : "",
+          outdated: typeof row?.outdated === "boolean" ? row.outdated : null,
+        });
+      }
+    }
+    // A resource that came back with no node at all is unknown, not empty.
+    for (const id of resourceIds) if (!out.has(id)) return null;
+    return out;
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not read the locale's translation state", {
+      context: "StaleTranslations",
+      locale,
+      resources: resourceIds.length,
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
@@ -1380,7 +1692,7 @@ export async function reserveFirstFillBudget(
  * work that cannot happen. `false` on any doubt (no row, a failed read): the
  * reservation afterwards is the authority and fails closed on its own.
  */
-async function firstFillBudgetSpent(
+export async function firstFillBudgetSpent(
   shop: string,
   dbClient: typeof import("../../db.server").db | null,
   cap: number,
@@ -1491,19 +1803,23 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // The client is resolved ONCE, before the detached run is spawned, and used
   // for the read, the claim and the write: a dynamic import racing that run's
   // own imports is not a place to find out which client answered.
-  const baselineDb = params.translateAs
-    ? null
-    : await import("../../db.server").then((module) => module.db).catch(() => null);
-  const primaryBaseline: Record<string, string> | null = params.translateAs
+  const keepsBaseline = !params.translateAs || !!params.featuredAlt || !!params.valueBaseline;
+  const baselineId = params.featuredAlt ? featuredAltBaselineId(resourceId) : resourceId;
+  const baselineDb = keepsBaseline
+    ? await import("../../db.server").then((module) => module.db).catch(() => null)
+    : null;
+  const primaryBaseline: Record<string, string> | null = !keepsBaseline
     ? null
     : (params.previousPrimaryDigests ??
-      (await loadPrimaryDigestBaseline(shop, resourceId, baselineDb ?? undefined)));
+      (await loadPrimaryDigestBaseline(shop, baselineId, baselineDb ?? undefined)));
   const baseline: BaselineState = {
     original: primaryBaseline,
     stored: primaryBaseline,
     held: new Set<string>(),
     skipWrite: false,
     db: baselineDb,
+    id: baselineId,
+    ...(params.featuredAlt ? { managedKeys: FEATURED_ALT_KEYS } : params.valueBaseline ? { managedKeys: EVERY_TRANSLATION_KEY } : {}),
   };
 
   let outcome: ReconcileResult;
@@ -1516,11 +1832,23 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
       resourceId,
       error: error instanceof Error ? error.message : String(error),
     });
-    // The baseline is NOT advanced on this path (beyond a claim that already
-    // won, see `claimPrimaryBaseline`): whatever failed (the policy read, the
-    // repair itself) may have been the only chance to act on this move, and
-    // keeping the old digest keeps the evidence for the next look.
+    // The baseline is NOT advanced on this path: whatever failed (the policy
+    // read, the repair itself) may have been the only chance to act on this
+    // move, and keeping the old digest keeps the evidence for the next look.
+    // A claim this run already WON has advanced the row, so it is taken back
+    // by compare-and-swap (the retry list only fills EMPTY locales, so a
+    // refresh lost here would never be proven again).
+    if (baseline.claimed) await settleLostClaim(params, baseline, primaryContent);
     return NOTHING;
+  }
+
+  // A managed stand-down settles NOTHING: the repair touched nothing, so no
+  // key may count as seen — every key reverts to the baseline it had before
+  // any claim of this run (the held keys' rule), or the move is no longer
+  // provable the night the budget is back.
+  if (outcome.managedStandDown) {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
   }
 
   // AFTER the decision, on every path that reached one — including "nothing
@@ -1530,10 +1858,61 @@ export async function reconcileStaleTranslations(params: ReconcileParams): Promi
   // text edited months ago). Skipped where the decision said so (the
   // merchant's own save is in flight; another run claimed this move), and a
   // failed read (`null`) writes nothing, for the same reason as the catch.
-  if (baseline.original !== null && !baseline.skipWrite) {
-    await persistPrimaryDigestBaseline(params.shop, params.resourceId, params.resourceType, baseline, primaryContent);
+  // `skipWrite` can coexist with a claim WE won (a featured alt claims its
+  // refreshes after a brake refused the fills): the claim advanced the row, so
+  // the write must still run — through the compare-and-swap, which puts held
+  // keys back and can never overwrite another event's newer claim.
+  if (baseline.original !== null && (!baseline.skipWrite || baseline.claimed)) {
+    await persistPrimaryDigestBaseline(
+      params.shop,
+      baseline.id,
+      params.featuredAlt ? featuredAltBaselineType(params.resourceType) : params.resourceType,
+      baseline,
+      primaryContent,
+    );
   }
   return outcome;
+}
+
+/** Call a target's `onUndelivered` hook; a throw never escapes. */
+async function notifyUndelivered(
+  target: RepairTarget,
+  entries: readonly StaleTranslation[],
+  reason: UndeliveredReason,
+): Promise<void> {
+  if (!target.onUndelivered || entries.length === 0) return;
+  try {
+    await target.onUndelivered(entries, reason);
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] onUndelivered hook failed", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** Take a claim this run won back (every key held, conditional on what the
+ *  claim wrote). Best-effort, never throws. */
+async function settleLostClaim(
+  params: ReconcileParams,
+  baseline: BaselineState,
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>,
+): Promise<void> {
+  try {
+    for (const key of Object.keys(primaryContent)) baseline.held.add(key);
+    baseline.rollback = true;
+    await persistPrimaryDigestBaseline(
+      params.shop,
+      baseline.id,
+      params.featuredAlt ? featuredAltBaselineType(params.resourceType) : params.resourceType,
+      baseline,
+      primaryContent,
+    );
+  } catch {
+    // The claim stays advanced; the next event costs at most one repeated proof.
+  }
 }
 
 /**
@@ -1547,19 +1926,68 @@ interface BaselineState {
   stored: Record<string, string> | null;
   held: Set<string>;
   skipWrite: boolean;
+  /** The run stood down on a managed refusal: whatever a claim advanced is
+   *  taken back, conditionally (see `persistPrimaryDigestBaseline`). */
+  rollback?: boolean;
+  /** This run WON a compare-and-swap claim on the row (`stored` is what it wrote). */
+  claimed?: boolean;
   db: typeof import("../../db.server").db | null;
+  /** The `PrimaryDigestBaseline` row id: the resource itself, or the featured
+   *  alt's own row. */
+  id: string;
+  /** The keys the row records; absent = the content-field vocabulary. */
+  managedKeys?: ReadonlySet<string>;
+  /** A cleared featured alt with a language nobody could read: the baseline must NOT advance to the empty digest (that language is not cleaned yet). */
+  noClearAdvance?: boolean;
 }
 
 async function reconcileDetected(params: ReconcileParams, baseline: BaselineState): Promise<ReconcileResult> {
-  const { shop, resourceId, resourceType, translations, primaryContent, previousDigests } = params;
+  const { shop, resourceId, resourceType, translations, primaryContent } = params;
+  const surface = params.featuredAlt;
+  const managedKeys = baseline.managedKeys;
   const primaryBaseline = baseline.original;
   const held = baseline.held;
+  // A featured alt has no translation-row digest to compare: the mirror rows
+  // sit on the parent under `image_alt_text`, and the background syncs rewrite
+  // them. Its proof of "the source moved since OUR last look" is the baseline
+  // row alone, applied to every locale (Shopify's own `outdated` flag then says
+  // which translations are really old); rule one holds — no baseline digest,
+  // no evidence.
+  const previousDigests: Readonly<Record<string, string | null | undefined>> = params.valueBaseline
+    ? valueSurfacePreviousDigests(primaryBaseline, [
+        ...translations.map((row) => row.locale),
+        ...(params.foreignLocales ?? []),
+      ])
+    : surface
+    ? Object.fromEntries(
+        [...new Set([...translations.map((row) => row.locale), ...(params.foreignLocales ?? [])])].map((locale) => [
+          digestBaselineKey(locale, "alt"),
+          primaryBaseline?.alt ?? null,
+        ]),
+      )
+    : params.previousDigests;
+  // The IMAGE is what Shopify addresses; the entries (and everything keyed by
+  // them) name it, while the retry row, lock and Task stay on the parent.
+  const entryRef = surface ? { resourceId: surface.imageId, resourceType: "MediaImage" } : null;
+  const addressed = (list: StaleTranslation[]): StaleTranslation[] =>
+    entryRef ? list.map((entry) => ({ ...entry, resourceId: entryRef.resourceId, resourceType: entryRef.resourceType })) : list;
+  const retryId = surface ? featuredAltBaselineId(resourceId) : resourceId;
+  // A featured alt and a value surface have no retry list for REFRESHES: every
+  // proven move is CLAIMED, so an undelivered refresh can hand it back.
+  const claimsEveryMove = !!surface || !!params.valueBaseline;
+  // Keys the caller refuses to hand to the AI: marked, so the classifier files
+  // them under `declined` (never translated, removed only on the merchant's
+  // stored answer).
+  const declineKeys = (list: StaleTranslation[]): StaleTranslation[] =>
+    params.declinedKeys?.size
+      ? list.map((entry) => (params.declinedKeys!.has(entry.key) ? { ...entry, retranslatable: false } : entry))
+      : list;
   {
     // Same guard the sync's own translation rewrite uses: right after this app
     // wrote translations for the resource, Shopify's read-back is not reliably
     // consistent yet, and acting on it could delete what the merchant just
     // saved. A genuinely stale row is caught by the next change event.
-    if (isTranslationRecentlySaved(resourceId)) {
+    if (isTranslationRecentlySaved(surface ? featuredAltLockId(resourceId) : resourceId)) {
       // …and the primary baseline stays where it was. A save of ours for this
       // resource is in flight; advancing the baseline here would swallow an
       // admin edit made in the same window for good, while leaving it costs at
@@ -1568,13 +1996,20 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       return NOTHING;
     }
 
+    const featuredCleared = !!surface && !!primaryContent.alt && !primaryContent.alt.value.trim();
+    const featuredUnread = new Set(params.unreadLocales ?? []);
+    const featuredFailedMarkets = new Set(params.failedMarketIds ?? []);
+    if (featuredCleared && params.unreadLocales?.length) baseline.noClearAdvance = true;
+
     // Detection runs FIRST and without the fill, because it is pure and the
     // policy read is a database round trip: a resource where nothing moved —
     // which is nearly every webhook, a price edit included (a price moves no
     // text digest) — must not pay for one. The fill can only ADD locales to
     // keys one of the two entrances proved, so if neither found anything there
     // is nothing to do with it either.
-    let stale = findStaleTranslations(translations, primaryContent, previousDigests);
+    let stale = declineKeys(addressed(
+      findStaleTranslations(translations, primaryContent, previousDigests, managedKeys ? { managedKeys } : {}),
+    ));
     // `handle` counts here too: with the merchant's handle opt-in a changed
     // primary handle made in the Shopify admin FILLS the languages that have no
     // translated handle yet, exactly like the same change made in this app
@@ -1586,13 +2021,38 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // the policy read, the existence query, the claim and a budget unit only to
     // be refused at the very end.
     const movedByBaseline = primaryBaseline
-      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline).filter(
+      ? primaryBaselineMovedKeys(primaryContent, primaryBaseline, managedKeys).filter(
           (key) => key !== "handle" || resourceType !== "Blog",
         )
       : [];
     if (stale.length === 0 && movedByBaseline.length === 0) return NOTHING;
 
-    const policy = await loadTranslationChangePolicy(shop);
+    let policy = await loadTranslationChangePolicy(shop);
+    // A featured alt CLEARED outside (MEASURED 2026-11-30: listed with
+    // `value: ""` and the digest of the empty string; owner decision 2026-11-30)
+    // is removed exactly as the same clearing saved in the app: with
+    // auto-translate on, or with it off where the merchant's stored deletion
+    // answer is on - never otherwise. With auto-translate off the two stored
+    // answers (`purgeOnPrimaryChange`, `purgeUnreconciledSurfaces`) are the same
+    // column, so the line below only makes that explicit. Only the cleared case:
+    // a changed, non-empty text keeps the policy as it was.
+    if (featuredCleared) {
+      // A failed policy read must not decide a removal: nothing is claimed,
+      // removed or recorded (the move stays provable).
+      const { DEFAULT_POLICY } = await import("./translation-change-policy.server");
+      if (policy === DEFAULT_POLICY) {
+        baseline.skipWrite = true;
+        return NOTHING;
+      }
+      // A language nobody could read loses nothing now (and keeps the baseline, see above).
+      if (params.unreadLocales?.length) {
+        const unreadSet = new Set(params.unreadLocales);
+        stale = stale.filter((entry) => !unreadSet.has(entry.locale));
+      }
+    }
+    if (surface && primaryContent.alt && !primaryContent.alt.value.trim() && !policy.autoTranslateExternalChanges) {
+      policy = { ...policy, purgeOnPrimaryChange: policy.purgeUnreconciledSurfaces };
+    }
     if (!policy.purgeOnPrimaryChange && !policy.autoTranslateExternalChanges) return NOTHING;
     const handlesMayFill = policy.autoTranslateHandles && resourceType !== "Blog";
 
@@ -1602,7 +2062,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // The PRIMARY baseline rides along here and only here: all its entrance can
     // produce is a fill, and a fill only exists under auto-translate.
     if (policy.autoTranslateExternalChanges && params.foreignLocales?.length) {
-      stale = findStaleTranslations(translations, primaryContent, previousDigests, {
+      stale = declineKeys(addressed(findStaleTranslations(translations, primaryContent, previousDigests, {
+        ...(managedKeys ? { managedKeys } : {}),
         fillLocales: params.foreignLocales,
         anyKey: !!params.translateAs,
         // The SAME option the repair partitions with: without it a handle
@@ -1613,7 +2074,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         // path already carries a redirect is discarded; a blog is refused).
         translateHandles: handlesMayFill,
         ...(primaryBaseline ? { previousPrimaryDigests: primaryBaseline } : {}),
-      });
+      })));
       if (params.unreadLocales?.length) {
         const unread = new Set(params.unreadLocales);
         const unreadFills = stale.filter((entry) => entry.filled && !entry.baselineFill && unread.has(entry.locale));
@@ -1631,7 +2092,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
             await enqueueTranslationRetry(
               {
                 shop,
-                resourceId,
+                resourceId: retryId,
                 resourceType,
                 contentKind: params.contentKind,
                 ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
@@ -1677,7 +2138,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       enqueueTranslationRetry(
         {
           shop,
-          resourceId,
+          resourceId: retryId,
           resourceType,
           contentKind: params.contentKind,
           ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
@@ -1703,7 +2164,7 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       baseline.skipWrite = true;
       await deferToRetryList(stale.filter((entry) => entry.baselineFill));
       stale = stale.filter((entry) => !entry.baselineFill);
-      await reportFirstFillRefused(shop, resourceId, baseline.db, dailyLimit);
+      await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
     }
     // MANAGED AI is asked before the brake spends anything. Everything below
     // is irreversible for this move — a unit of the daily limit, the claim that
@@ -1718,7 +2179,8 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
     // their attempt count left alone, and the stand-down is reported once per
     // day. The first entrance's work still reaches the repair, whose own gate
     // stands it down the same way.
-    if (stale.some((entry) => entry.baselineFill)) {
+    // A cleared featured alt is a removal only: no AI, so no managed gate.
+    if (!featuredCleared && (stale.some((entry) => entry.baselineFill) || (claimsEveryMove && stale.length > 0))) {
       const refusal = await managedRepairRefusal(shop, resourceId);
       if (refusal) {
         baseline.skipWrite = true;
@@ -1731,20 +2193,33 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         );
         stale = stale.filter((entry) => !entry.baselineFill);
         await recordManagedStandDown(params, refusal);
-        if (stale.length === 0) {
+        // A featured alt has ONE baseline key for fills and refreshes alike:
+        // no claim may follow (it would advance `alt` past the refresh that
+        // this stand-down leaves undone), so the whole run stands down here.
+        if (stale.length === 0 || claimsEveryMove) {
           return { removed: 0, retranslating: 0, startFailed: true, managedStandDown: refusal };
         }
       }
     }
+    // A cleared featured alt: a language nobody could read loses nothing (the
+    // recomputed fill above may have re-added its entry).
+    if (featuredCleared && params.unreadLocales?.length) {
+      const unreadNow = new Set(params.unreadLocales);
+      stale = stale.filter((entry) => !unreadNow.has(entry.locale));
+    }
+    const refreshesKey = (key: string) => stale.some((entry) => !entry.baselineFill && entry.key === key);
     if (stale.some((entry) => entry.baselineFill)) {
       const fills = stale.filter((entry) => entry.baselineFill);
       const present = await translatedOnShopify(
         gatewayFor(params.client, shop),
-        resourceId,
+        surface ? surface.imageId : resourceId,
         [...new Set(fills.map((entry) => entry.locale))],
       );
       if (present === null) {
-        for (const entry of fills) held.add(entry.key);
+        // Held only where no refresh of the same key goes ahead: the hold
+        // reverts the key's baseline, and a refresh that DID run would be
+        // proven again.
+        for (const entry of fills) if (!refreshesKey(entry.key)) held.add(entry.key);
         stale = stale.filter((entry) => !entry.baselineFill);
       } else {
         stale = stale.filter(
@@ -1752,21 +2227,31 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
         );
       }
     }
-    if (stale.some((entry) => entry.baselineFill)) {
+    // A featured alt claims on EVERY proven move, first entrance included: its
+    // row is the only evidence it has, and two overlapping webhooks of one
+    // admin save would otherwise both refresh/fill the same locales. The loser
+    // drops everything (the winner's run is translating the same keys).
+    // Never after a brake already refused something (`skipWrite`): the row is
+    // deliberately left untouched then, and a claim would advance it.
+    // A featured alt is the exception: its one key's refreshes (and the fills
+    // of the retry list's own) are claimed even after the limit refused some
+    // fill, so two overlapping webhooks cannot both refresh. A claim is a CAS
+    // and cannot revert another event's; the refused fills are on the retry list.
+    if (claimsEveryMove ? stale.length > 0 : !baseline.skipWrite && stale.some((entry) => entry.baselineFill)) {
       const won = await claimPrimaryBaseline(shop, resourceId, primaryContent, baseline);
       if (!won) {
-        stale = stale.filter((entry) => !entry.baselineFill);
-      } else {
+        stale = claimsEveryMove ? [] : stale.filter((entry) => !entry.baselineFill);
+      } else if (stale.some((entry) => entry.baselineFill)) {
         const granted =
-          dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, resourceId, baseline.db, dailyLimit);
+          dailyLimit === null ? "granted" : await reserveFirstFillBudget(shop, retryId, baseline.db, dailyLimit);
         if (granted !== "granted") {
           // The claim already advanced the row; the final write puts the held
           // keys back to their ORIGINAL digests.
-          for (const entry of stale) if (entry.baselineFill) held.add(entry.key);
+          for (const entry of stale) if (entry.baselineFill && !refreshesKey(entry.key)) held.add(entry.key);
           if (granted === "spent") await deferToRetryList(stale.filter((entry) => entry.baselineFill));
           stale = stale.filter((entry) => !entry.baselineFill);
           if (granted === "spent" && dailyLimit !== null) {
-            await reportFirstFillRefused(shop, resourceId, baseline.db, dailyLimit);
+            await reportFirstFillRefused(shop, retryId, baseline.db, dailyLimit);
           }
         }
       }
@@ -1783,7 +2268,34 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
       autoTranslate: policy.autoTranslateExternalChanges,
     });
 
-    return await repairStaleTranslations(await withHandleResolver(params, policy), stale, policy, {
+    // The DETACHED run reports what it could not deliver (`onUndelivered`), so
+    // a claim we won can be handed back for a surface that has no retry for
+    // refreshes. Settled against what the claim wrote.
+    const repairParams: ReconcileParams =
+      claimsEveryMove && baseline.claimed && baseline.original !== null
+        ? {
+            ...params,
+            // A featured alt's refreshes live on its baseline row alone: hand
+            // the claim back when anything non-fill went undelivered.
+            onUndelivered: async (entries, reason) => {
+              // A managed stand-down settles nothing, fills included. A VALUE
+              // surface is not on the retry list either, so for it a failed
+              // FILL hands the claim back too: the next night then proves the
+              // move again and fills only the languages that are still empty
+              // (the delivered ones hold a value by then).
+              if (!params.valueBaseline && reason !== "managedRefusal" && entries.every((entry) => entry.filled)) return;
+              await rollbackBaselineClaim({
+                shop,
+                baselineId: baseline.id,
+                previous: baseline.original ?? {},
+                claimed: baseline.stored ?? {},
+                db: baseline.db,
+              });
+            },
+          }
+        : params;
+
+    return await repairStaleTranslations(await withHandleResolver(repairParams, policy), stale, policy, {
       keys: [...new Set(stale.map((entry) => entry.key))],
       // Every locale this shop could hold an override in: the rows the sync
       // fetched (all layers, so a market-only locale is in there) plus the
@@ -1793,15 +2305,37 @@ async function reconcileDetected(params: ReconcileParams, baseline: BaselineStat
           ...translations.map((row) => row.locale),
           ...(params.foreignLocales ?? []),
         ]),
-      ],
+      ].filter((locale) => !(surface && featuredUnread.has(locale))),
+      // A featured alt: ONLY overrides this sync READ with a text, in a market
+      // whose read succeeded and a language that was read (a mirror row of a
+      // failed read proves nothing). A cleared alt takes every such override; a
+      // refresh keeps the ones Shopify says are current (`outdated: false`).
+      ...(surface
+        ? {
+            onlyOverrides: new Set(
+              translations
+                .filter(
+                  (row) =>
+                    (row.marketId ?? "") !== "" &&
+                    !!row.value?.trim() &&
+                    !featuredFailedMarkets.has(row.marketId ?? "") &&
+                    !featuredUnread.has(row.locale) &&
+                    (featuredCleared || row.outdated !== false),
+                )
+                .map((row) => marketOverrideKey(surface.imageId, row.marketId ?? "", row.locale, row.key)),
+            ),
+          }
+        : {}),
       // A market override Shopify reports as NOT outdated was re-translated
       // against the new source after the change: it is current, and the purge
       // must walk past it. This is the only path that HAS that evidence — the
       // sync fetches every market layer with its own `outdated` flag.
+      // A CLEARED featured alt has no current override: nothing was re-translated
+      // against an empty source, so nothing is walked past.
       currentOverrides: new Set(
         translations
-          .filter((row) => (row.marketId ?? "") !== "" && row.outdated === false)
-          .map((row) => marketOverrideKey(resourceId, row.marketId ?? "", row.locale, row.key)),
+          .filter((row) => !featuredCleared && (row.marketId ?? "") !== "" && row.outdated === false)
+          .map((row) => marketOverrideKey(surface ? surface.imageId : resourceId, row.marketId ?? "", row.locale, row.key)),
       ),
     });
   }
@@ -2024,7 +2558,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * The digest is the load-bearing half: `translationsRegister` refuses without
  * one, and it must be the digest of the text that is there NOW — the caller's
  * own write invalidated whatever was cached. `translatableContent` omits a key
- * with no value at all, which is exactly how a CLEARED field announces itself.
+ * with no value at all - older assumption; MEASURED 2026-11-30: a cleared
+ * field is usually LISTED with `value: ""` and the digest of the empty string.
+ * Both shapes read as cleared below (value-based: `?.value ?? ""`).
  *
  * A resource this could not read is ABSENT from the result, and the caller
  * skips it entirely rather than treating it as "everything cleared". The
@@ -2035,8 +2571,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * change event repairs what is genuinely stale, and a translation that survived
  * one blink is visible and recoverable while a deleted one is not.
  *
- * A resource that IS in the result but has no entry for a key is the real
- * cleared field: Shopify omits a key with no value at all.
+ * A resource that IS in the result but has no entry for a key, or lists it with
+ * an empty value, is the real cleared field.
  */
 async function currentPrimaryContent(
   gateway: ShopifyApiGateway,
@@ -2099,6 +2635,212 @@ async function currentPrimaryContent(
     }
   }
   return out;
+}
+
+/**
+ * Record the alt digest of media this app has just WRITTEN, for the paths that
+ * do not run `reconcileAfterPrimarySave` (a bulk budget that is spent, a purge
+ * only answer): the `products/update` webhook of that very write must not prove
+ * our own change a second time. Reads the digest of the text that is there now
+ * and records it only where it shows what was written. Never throws.
+ */
+export async function recordOwnMediaAltBaselines(
+  client: ShopifyGraphQLClient,
+  shop: string,
+  items: ReadonlyArray<{ mediaId: string; expected?: string }>,
+): Promise<void> {
+  try {
+    const ids = [...new Set(items.map((item) => item.mediaId).filter(isMediaImageGid))];
+    if (ids.length === 0) return;
+    const content = await currentPrimaryContent(gatewayFor(client, shop), ids);
+    const rows: Array<{ mediaId: string; digest: string }> = [];
+    for (const item of items) {
+      const entry = content.get(item.mediaId)?.[MEDIA_ALT_KEY];
+      if (!entry?.digest) continue;
+      // An EMPTY read-back counts only where exactly the empty text was written
+      // (MEASURED 2026-11-30: a cleared alt is listed as "" with a digest): the
+      // webhook of our own clearing must not prove it again.
+      if (!entry.value.trim() && !(item.expected !== undefined && !item.expected.trim())) continue;
+      if (item.expected !== undefined && !sameWrittenValue(entry.value, item.expected)) continue;
+      rows.push({ mediaId: item.mediaId, digest: entry.digest });
+    }
+    await advanceMediaAltBaselines(shop, rows);
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the alt baseline of a written image", {
+      context: "StaleTranslations",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Record the digest of sub-resources (options, option values, metafields) this
+ * app has just WRITTEN, for the paths that do not run `reconcileAfterPrimarySave`
+ * (the bulk editor's group cap): the `products/update` webhook of that very
+ * write must not prove our own change a second time and start the translation
+ * the cap refused (external-sub-resource-sync.server.ts). Reads the text that is
+ * there now. Never throws.
+ */
+export async function recordOwnSubResourceBaselines(
+  client: ShopifyGraphQLClient,
+  shop: string,
+  items: ReadonlyArray<{ id: string; expected: string }>,
+): Promise<void> {
+  try {
+    const wanted = [...new Set(items.map((item) => item.id).filter((id) => subResourceTypeOfGid(id) !== null))];
+    if (wanted.length === 0) return;
+    const content = await currentPrimaryContent(gatewayFor(client, shop), wanted);
+    for (const id of wanted) {
+      const type = subResourceTypeOfGid(id)!;
+      const entry = content.get(id)?.[SUB_RESOURCE_KEY[type]];
+      if (!entry?.digest) continue;
+      // Only a read-back that shows what this save wrote counts (a lagging read
+      // would record the OLD digest as seen). An empty text counts only where
+      // exactly the empty text was written.
+      const want = items.find((item) => item.id === id)?.expected;
+      if (want === undefined || !sameWrittenValue(entry.value, want)) continue;
+      if (!entry.value.trim() && want.trim()) continue;
+      await advancePrimaryBaselineAfterSave(shop, id, type, { [SUB_RESOURCE_KEY[type]]: entry }, EVERY_TRANSLATION_KEY, true);
+    }
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the baseline of a written option or metafield", {
+      context: "StaleTranslations",
+      shop,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * The IMAGE GID of a featured-alt repair (the in-app save path's shape: lock =
+ * `featuredAltLockId(parent)`, value surface, one `alt` entry on a
+ * `MediaImage`), or null for every other group.
+ */
+function featuredAltImageOf(
+  target: Pick<RepairTarget, "resourceId" | "resourceType" | "translateAs" | "lockId">,
+  changed: ReadonlyArray<{ resourceId?: string; resourceType?: string; key: string }>,
+): string | null {
+  if (!target.translateAs) return null;
+  if (target.resourceType !== "Collection" && target.resourceType !== "Article") return null;
+  if (target.lockId !== featuredAltLockId(target.resourceId)) return null;
+  const entry = changed.find((item) => item.key === "alt" && !!item.resourceId && item.resourceId !== target.resourceId);
+  return entry?.resourceId ?? null;
+}
+
+/**
+ * Record the featured alt's CURRENT primary text as seen (best-effort), for a
+ * save that changed it and did NOT go through the repair (auto-translate off,
+ * the bulk editor's group cap, a failed image lookup): without it the next
+ * change event would read this very save as an outside edit, and a shop that
+ * switches the auto-translation on later would have it replayed as fresh
+ * evidence. Reads the alt back from Shopify; a failed read writes nothing.
+ */
+export async function advanceFeaturedAltBaseline(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  parentId: string;
+  parentType: string;
+  imageId: string;
+  /**
+   * The alt this save WROTE. An empty read-back advances the baseline to the
+   * digest of the empty text ONLY where exactly "" was written (a lagging read
+   * showing "" after a save of X must not); without it never to empty.
+   */
+  writtenAlt?: string;
+}): Promise<void> {
+  try {
+    const gateway = gatewayFor(params.client, params.shop);
+    const content = (await currentPrimaryContent(gateway, [params.imageId])).get(params.imageId);
+    if (!content?.alt) return;
+    const advanceCleared = params.writtenAlt !== undefined && !params.writtenAlt.trim() && !content.alt.value.trim();
+    await advancePrimaryBaselineAfterSave(
+      params.shop,
+      featuredAltBaselineId(params.parentId),
+      featuredAltBaselineType(params.parentType),
+      { alt: content.alt },
+      FEATURED_ALT_KEYS,
+      advanceCleared,
+    );
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the featured alt baseline", {
+      context: "StaleTranslations",
+      shop: params.shop,
+      resourceId: params.parentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * The sync-side reconciliation of a collection's / article's FEATURED-IMAGE
+ * alt — the third translation shape, which the parent's own reconciliation
+ * never sees (Shopify keeps key `alt` on the image's own GID).
+ *
+ * It is `reconcileStaleTranslations` with a surface: the detection, the brake,
+ * the daily limit, the claim, the managed gate, the retry list and the repair
+ * are the ones every other surface uses. What is specific lives here and in the
+ * `featuredAlt` branches of that function:
+ *  - the PROOF is a `PrimaryDigestBaseline` row of the alt's own
+ *    (`featuredAltBaselineId`, `{ alt: digest }`), written on every look —
+ *    rule one: no stored digest, no evidence, so the first look only records;
+ *  - an existing translation is only REFRESHED when Shopify flags it
+ *    `outdated` (digest moved AND outdated), and only locales that hold
+ *    nothing are FILLED (second entrance, under the brake);
+ *  - the lock is `featuredAltLockId`, shared with every save that writes this
+ *    alt, and the mirror rewrites the parent's `image_alt_text` row.
+ *
+ * `rows` are the image's own translation rows (key `alt`, every layer) and
+ * `primaryContent` its `translatableContent`; a locale whose image read failed
+ * goes in `unreadLocales`, so it is never filled blind. The caller must not
+ * call this when the image read as a whole failed (no rows at all is not "no
+ * translations"). Never throws.
+ */
+export async function reconcileFeaturedAlt(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  parentId: string;
+  parentType: "Collection" | "Article";
+  imageId: string;
+  parentTitle?: string;
+  rows: readonly SyncedTranslation[];
+  primaryContent: Readonly<Record<string, PrimaryContentEntry>>;
+  foreignLocales: readonly string[];
+  unreadLocales?: readonly string[];
+  /** Markets whose image read failed (their override rows prove nothing). */
+  failedMarketIds?: readonly string[];
+  /** Locale the alt is written in; without it nothing is translated. */
+  sourceLocale?: string;
+}): Promise<ReconcileResult> {
+  try {
+    if (!params.sourceLocale) return NOTHING;
+    return await reconcileStaleTranslations({
+      client: params.client,
+      shop: params.shop,
+      resourceId: params.parentId,
+      resourceType: params.parentType,
+      contentKind: params.parentType === "Article" ? "blog" : "collection",
+      ...(params.parentTitle ? { resourceTitle: params.parentTitle } : {}),
+      lockId: featuredAltLockId(params.parentId),
+      mirror: featuredImageAltMirror(params.shop, params.parentId, params.parentType),
+      translateAs: { kind: "values", context: "image alt texts", sourceLocale: params.sourceLocale },
+      featuredAlt: { imageId: params.imageId },
+      translations: params.rows.filter((row) => row.key === "alt"),
+      primaryContent: params.primaryContent,
+      previousDigests: {},
+      foreignLocales: params.foreignLocales,
+      ...(params.unreadLocales?.length ? { unreadLocales: params.unreadLocales } : {}),
+      ...(params.failedMarketIds?.length ? { failedMarketIds: params.failedMarketIds } : {}),
+    });
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Featured alt reconciliation failed — translations kept", {
+      context: "StaleTranslations",
+      shop: params.shop,
+      resourceId: params.parentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return NOTHING;
+  }
 }
 
 /**
@@ -2185,6 +2927,13 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
    * notices. One read, one decision.
    */
   policy: TranslationChangePolicy;
+  /**
+   * A value surface the drift sweep also watches (`ReconcileParams.valueBaseline`):
+   * this save IS the change event, so it records the text it just read back as
+   * the resource's primary baseline — for the keys it wrote, per resource — and
+   * an own save is never proven again as an outside edit.
+   */
+  valueBaseline?: boolean;
 }): Promise<ReconcileResult> {
   const { shop, resourceId, resourceType, changed, foreignLocales, policy } = params;
 
@@ -2222,7 +2971,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // The read-back can lag the write the caller just made — Shopify indexes
     // translatable content asynchronously for some surfaces, and an alt text
     // that was EMPTY before is the sharp case: an empty value has no
-    // `translatableContent` entry at all, so a lagging read-back says "cleared"
+    // `translatableContent` value (MEASURED: listed as ""), so a lagging read-back says "cleared"
     // and the new alt was classified as a removal of nothing — no translation,
     // no trace. Where the caller named what it wrote, a mismatch is re-read a
     // few times, briefly, before it is treated as the decline below. Bounded,
@@ -2268,12 +3017,16 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // unechoed no-op would be logged as an unconfirmed removal for every locale
     // the merchant never translated.
     const stale: StaleTranslation[] = [];
+    /** Candidates whose read-back did not show the caller's write (M3). */
+    const lagged: StaleTranslation[] = [];
     /** `${resourceId}${PAIR_SEP}${key}` the repair would DECLINE. */
     const declinedPairs = new Set<string>();
     /** Candidates that would be REMOVED or DECLINED rather than translated —
      *  only worth keeping if a translation is really there. */
     const needEvidence: StaleTranslation[] = [];
     let unreadableResources = 0;
+    /** What the resources whose text could not be read back owe (M2). */
+    const unaddressed: StaleTranslation[] = [];
     let declinedByReadBack = 0;
     for (const [itemResourceId, ref] of refs) {
       const resourcePrimary = primaryByResource.get(itemResourceId);
@@ -2283,6 +3036,24 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       // direction this module never errs in.
       if (!resourcePrimary) {
         unreadableResources++;
+        // Not lost: the caller has already stood its own purge down, so what
+        // this resource owes goes on the retry list (or is reported) after the
+        // loop - see `deferUnaddressedWork` (M2).
+        for (const key of wantedKeys.get(itemResourceId) ?? []) {
+          if (removeOnly.has(`${itemResourceId}${PAIR_SEP}${key}`)) continue;
+          for (const locale of foreignLocales) {
+            if (untouchable.has(tripleKey(itemResourceId, locale, key))) continue;
+            unaddressed.push({
+              key,
+              locale,
+              resourceId: ref.resourceId,
+              resourceType: ref.resourceType,
+              reason: "outdated",
+              primaryValue: "",
+              digest: null,
+            });
+          }
+        }
         continue;
       }
       for (const key of wantedKeys.get(itemResourceId) ?? []) {
@@ -2336,6 +3107,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
           // What WE refuse to try keeps the merchant's stored answer on the
           // MARKET layer as well - also where no global row exists to be kept.
           if (verdict === "declined") declinedPairs.add(`${itemResourceId}${PAIR_SEP}${key}`);
+          if (staleReadBack) lagged.push(candidate);
           if (verdict === "retranslate") {
             stale.push(candidate);
           } else {
@@ -2421,10 +3193,91 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // yet, won the claim and queued a second run: those locales translated and
     // registered twice. A content surface only; the value surfaces' keys are
     // not the resource's managed fields.
-    if (!params.translateAs) {
+    const featuredImageId = featuredAltImageOf(params, changed);
+    if (featuredImageId) {
+      // A featured alt keeps its OWN baseline row (`featuredAltBaselineId`).
+      // The save wrote exactly this one key; the text it just read back is
+      // what the next change event compares against, so an own save is never
+      // proven again as an outside edit (the webhook of this very save bails
+      // on the claim below and writes nothing).
+      const written = primaryByResource.get(featuredImageId);
+      if (written?.alt) {
+        const wantAlt = expected.get(`${featuredImageId}${PAIR_SEP}alt`);
+        const clearedOk = wantAlt !== undefined && !wantAlt.trim() && !written.alt.value.trim();
+        await advancePrimaryBaselineAfterSave(
+          shop,
+          featuredAltBaselineId(resourceId),
+          featuredAltBaselineType(resourceType),
+          { alt: written.alt },
+          FEATURED_ALT_KEYS,
+          clearedOk,
+        );
+      }
+    } else if (params.translateAs && params.valueBaseline) {
+      // Per resource (a menu save names several links, a theme save several
+      // theme resources) and only the keys THIS save wrote. A resource the
+      // read-back could not answer for is left alone: no read, no baseline.
+      for (const [id, keys] of wantedKeys) {
+        const content = primaryByResource.get(id);
+        if (!content) continue;
+        const written = Object.fromEntries(Object.entries(content).filter(([key]) => keys.has(key)));
+        if (Object.keys(written).length > 0) {
+          // An empty read-back moves a sub-resource baseline to the empty digest
+          // only where EXACTLY "" was written for every empty key.
+          const clearedOk =
+            subResourceTypeOfGid(id) !== null &&
+            Object.entries(written).every(([key, entry]) => {
+              if (entry.value.trim()) return true;
+              const want = expected.get(`${id}${PAIR_SEP}${key}`);
+              return want !== undefined && !want.trim();
+            });
+          await advancePrimaryBaselineAfterSave(shop, id, refs.get(id)?.resourceType ?? resourceType, written, EVERY_TRANSLATION_KEY, clearedOk);
+        }
+      }
+    } else if (!params.translateAs) {
+      // Only the keys THIS save wrote: overlaying every key would also record
+      // an admin edit to a field the save did not touch (body edited in the
+      // admin, then an app save of the title only) as "seen", and the sweep
+      // could never prove that move again.
       const ownContent = primaryByResource.get(resourceId);
-      if (ownContent) await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, ownContent);
+      if (ownContent) {
+        const savedKeys = new Set(
+          params.changed.filter((entry) => (entry.resourceId ?? resourceId) === resourceId).map((entry) => entry.key),
+        );
+        const written = Object.fromEntries(Object.entries(ownContent).filter(([key]) => savedKeys.has(key)));
+        if (Object.keys(written).length > 0) {
+          await advancePrimaryBaselineAfterSave(shop, resourceId, resourceType, written);
+        }
+      }
     }
+
+    // A MediaImage alt this save wrote: its digest goes into the alt baseline
+    // (media-alt-baseline.server.ts), or the `products/update` webhook of this
+    // very write would prove our own change a second time and translate it
+    // again. Only a read-back that shows what was written counts.
+    {
+      const altRows: Array<{ mediaId: string; digest: string }> = [];
+      for (const item of changed) {
+        const id = item.resourceId ?? resourceId;
+        if (item.key !== MEDIA_ALT_KEY || !isMediaImageGid(id)) continue;
+        const entry = primaryByResource.get(id)?.[MEDIA_ALT_KEY];
+        if (!entry?.digest) continue;
+        const want = expected.get(`${id}${PAIR_SEP}${MEDIA_ALT_KEY}`);
+        // An EMPTY read-back counts only where exactly the empty text was written.
+        if (!entry.value.trim() && !(want !== undefined && !want.trim())) continue;
+        if (want !== undefined && !sameWrittenValue(entry.value, want)) continue;
+        altRows.push({ mediaId: id, digest: entry.digest });
+      }
+      if (altRows.length > 0) await advanceMediaAltBaselines(shop, altRows);
+    }
+
+    // A read-back that lagged the write declines its entries (never translate
+    // the OLD text). Where the surface is one the retry list can rebuild, what
+    // was declined goes on the list instead of vanishing: an alt that was empty
+    // before has no translation to purge, so nothing else would ever translate
+    // it. The retry re-reads Shopify and only FILLS an empty locale.
+    if (lagged.length > 0) await deferLaggedReadBack(params, lagged);
+    if (unaddressed.length > 0) await deferUnaddressedWork(params, unaddressed, "unreadable");
 
     if (unreadableResources > 0 || declinedByReadBack > 0) {
       logger.warn("[StaleTranslations] Some entries could not be read back as written", {
@@ -2520,6 +3373,7 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
     // the ordering the inline purge already relies on, so the run cannot mistake
     // this for a merchant write and abandon itself.
     markTranslationSaved(params.lockId ?? resourceId);
+    for (const id of params.alsoMark ?? []) markTranslationSaved(id);
 
     return await repairStaleTranslations(await withHandleResolver(params, policy), stale, policy, {
       // The caller's OWN change, not what the detection found: an override can
@@ -2548,6 +3402,32 @@ export async function reconcileAfterPrimarySave(params: RepairTarget & {
       resourceId,
       error: error instanceof Error ? error.message : String(error),
     });
+    // The caller has by now stood its own purge down and the primary text is
+    // already written: without this the stale translations stayed live and the
+    // work was in no list at all (M2). Everything this save changed, in every
+    // foreign locale, goes on the retry list where the surface can be rebuilt
+    // from a row, and is reported on a Task row where it cannot.
+    try {
+      const owed: StaleTranslation[] = [];
+      for (const item of params.changed) {
+        if (item.retranslatable === false) continue;
+        const ref = refOf(params, item as StaleTranslation);
+        for (const locale of foreignLocales) {
+          owed.push({
+            key: item.key,
+            locale,
+            resourceId: ref.resourceId,
+            resourceType: ref.resourceType,
+            reason: "outdated",
+            primaryValue: "",
+            digest: null,
+          });
+        }
+      }
+      await deferUnaddressedWork(params, owed, "could_not_start");
+    } catch {
+      // Already logged inside; the save must never fail over this.
+    }
     return NOTHING;
   }
 }
@@ -2896,6 +3776,166 @@ export async function managedRepairRefusal(
 }
 
 /**
+ * The entries a LAGGING read-back declined (`reconcileAfterPrimarySave`) go on
+ * the retry list, where the surface can be rebuilt from its row. Never throws.
+ */
+async function deferLaggedReadBack(
+  target: Pick<
+    RepairTarget,
+    "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+): Promise<void> {
+  try {
+    for (const scope of retryScopesOf(target, entries.filter((entry) => entry.key !== "handle"))) {
+      const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+      if (pairs.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(title ? { resourceTitle: title } : {}),
+        pairs,
+        reason: "failed",
+        error: "unreadable",
+      });
+    }
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not defer the entries a lagging read-back declined", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Work a repair could not even ADDRESS (the primary text could not be read back
+ * after the write, or the repair threw before it started) while its caller had
+ * already stood its own purge down (M2). Silently dropping it left the stale
+ * translations live with no list that would ever look at them.
+ *
+ *  - Where the surface can be rebuilt from a retry row (content fields on a
+ *    content type, the alt-text surfaces) the pairs go on the retry list: it
+ *    RE-READS Shopify and fills the languages that hold nothing.
+ *  - Everywhere else (sub-resources, metaobject fields, theme and menu values)
+ *    no row can reproduce the work, so it is REPORTED on a Task row the merchant
+ *    sees in the Tasks tab (`translation_repair_incomplete:<n>`). Those surfaces
+ *    keep their primary baseline un-advanced on this path, so the next change
+ *    event or the drift sweep proves the move again.
+ *
+ * Stated residual (KNOWN_ISSUES): the retry only fills EMPTY languages, so a
+ * stale translation of the OLD text that already sits in a language is
+ * corrected only by that next event, the sweep or the next save. Never throws.
+ */
+async function deferUnaddressedWork(
+  target: Pick<
+    RepairTarget,
+    | "shop"
+    | "resourceId"
+    | "resourceType"
+    | "contentKind"
+    | "taskResourceType"
+    | "resourceTitle"
+    | "translateAs"
+    | "mirror"
+    | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+  error: RetryErrorCode,
+): Promise<void> {
+  try {
+    const owed = entries.filter((entry) => entry.key !== "handle");
+    if (owed.length === 0) return;
+    const scopes = retryScopesOf(target, owed);
+    if (scopes.length === 0) {
+      await recordRepairIncomplete(target, owed);
+      return;
+    }
+    for (const scope of scopes) {
+      const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+      if (pairs.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(title ? { resourceTitle: title } : {}),
+        pairs,
+        reason: "failed",
+        error,
+      });
+    }
+  } catch (caught: unknown) {
+    logger.warn("[StaleTranslations] Could not defer the work a repair could not address", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: caught instanceof Error ? caught.message : String(caught),
+    });
+  }
+}
+
+/**
+ * One terminal Task row (per shop, resource and UTC day) saying that a repair
+ * could not be carried out and how many (resource, key, language) pairs it owed
+ * - the visible half of `deferUnaddressedWork` for surfaces no retry row can
+ * rebuild. The code is rendered in the merchant's language (`taskErrorText`).
+ * Never throws.
+ */
+async function recordRepairIncomplete(
+  target: Pick<RepairTarget, "shop" | "resourceId" | "contentKind" | "taskResourceType" | "resourceTitle">,
+  entries: readonly StaleTranslation[],
+  now: Date = new Date(),
+): Promise<void> {
+  try {
+    const { db } = await import("../../db.server");
+    const owed = new Set(entries.map((entry) => `${entry.resourceId ?? target.resourceId}${IN_FLIGHT_SEP}${entry.key}`)).size;
+    const error = `translation_repair_incomplete:${owed}`;
+    const startOfUtcDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const existing = await db.task.findFirst({
+      where: {
+        shop: target.shop,
+        type: "translation",
+        fieldType: "autoTranslateRepairIncomplete",
+        resourceId: target.resourceId,
+        createdAt: { gte: startOfUtcDay },
+      },
+      select: { id: true },
+    });
+    if (existing) return;
+    const { getTaskExpirationDate } = await import("../../config/constants");
+    await db.task.create({
+      data: {
+        shop: target.shop,
+        type: "translation",
+        status: "completed_with_errors",
+        resourceType: target.taskResourceType ?? target.contentKind,
+        resourceId: target.resourceId,
+        resourceTitle: target.resourceTitle || target.resourceId,
+        fieldType: "autoTranslateRepairIncomplete",
+        progress: 100,
+        total: 0,
+        error,
+        completedAt: now,
+        expiresAt: getTaskExpirationDate(),
+      },
+    });
+  } catch (error: unknown) {
+    logger.warn("[StaleTranslations] Could not record the incomplete repair", {
+      context: "StaleTranslations",
+      shop: target.shop,
+      resourceId: target.resourceId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
  * Put what a MANAGED refusal kept from being translated on the retry list —
  * without resetting the attempt count (nothing was tried) and with the refusal
  * code as `lastError`. Only what the retry can reproduce (`retryableTarget`),
@@ -2903,31 +3943,34 @@ export async function managedRepairRefusal(
  * the daily limit (the retry then spends it); everything else is "failed".
  * Never throws.
  */
-async function deferManagedRefusal(
-  target: Pick<RepairTarget, "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror">,
+export async function deferManagedRefusal(
+  target: Pick<
+    RepairTarget,
+    "shop" | "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
   entries: readonly StaleTranslation[],
   refusal: string,
   reason: "limit" | "failed" = "failed",
   dbClient?: typeof import("../../db.server").db | null,
 ): Promise<void> {
-  const pairs = entries
-    .filter((entry) => entry.key !== "handle")
-    .map((entry) => ({ key: entry.key, locale: entry.locale }));
-  if (pairs.length === 0 || !retryableTarget(target, entries)) return;
-  await enqueueTranslationRetry(
-    {
-      shop: target.shop,
-      resourceId: target.resourceId,
-      resourceType: target.resourceType,
-      contentKind: target.contentKind,
-      ...(target.resourceTitle ? { resourceTitle: target.resourceTitle } : {}),
-      pairs,
-      reason,
-      error: managedRefusalRetryError(refusal),
-      preserveAttempts: true,
-    },
-    dbClient,
-  );
+  for (const scope of retryScopesOf(target, entries.filter((entry) => entry.key !== "handle"))) {
+    const pairs = scope.entries.map((entry) => ({ key: entry.key, locale: entry.locale }));
+    if (pairs.length === 0) continue;
+    await enqueueTranslationRetry(
+      {
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(scope.resourceTitle ? { resourceTitle: scope.resourceTitle } : {}),
+        pairs,
+        reason,
+        error: managedRefusalRetryError(refusal),
+        preserveAttempts: true,
+      },
+      dbClient,
+    );
+  }
 }
 
 /**
@@ -2998,7 +4041,7 @@ export async function recordManagedStandDown(
   }
 }
 
-async function repairStaleTranslations(
+export async function repairStaleTranslations(
   target: RepairTarget,
   stale: readonly StaleTranslation[],
   policy: TranslationChangePolicy,
@@ -3018,6 +4061,8 @@ async function repairStaleTranslations(
     /** Overrides the purge must walk past (`marketOverrideKey`) — see
      *  `purgeMarketOverrides`. */
     currentOverrides?: ReadonlySet<string>;
+    /** Purge ONLY these overrides (see `purgeMarketOverrides`). */
+    onlyOverrides?: ReadonlySet<string>;
     /** What each RESOURCE of a multi-resource group changed: the purge asks
      *  exactly these pairs, never the union of every resource's keys. */
     keysByResource?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -3025,6 +4070,11 @@ async function repairStaleTranslations(
 ): Promise<ReconcileResult> {
   const { client, shop, resourceId, resourceType } = target;
   const lockId = target.lockId ?? resourceId;
+  /** The claim: the run's own lock plus the keys other code asks for. */
+  const claim = () => {
+    markTranslationSaved(lockId);
+    for (const id of target.alsoMark ?? []) markTranslationSaved(id);
+  };
   const gateway = gatewayFor(client, shop);
   const mirror = mirrorOf(target);
   const partitioned = partitionStaleTranslations(
@@ -3200,6 +4250,7 @@ async function repairStaleTranslations(
         keys: [...new Set([...keysByResource.values()].flatMap((keys) => [...keys]))],
         keysByResource,
         ...(scope.currentOverrides ? { currentOverrides: scope.currentOverrides } : {}),
+        ...(scope.onlyOverrides ? { onlyOverrides: scope.onlyOverrides } : {}),
         context: resourceType,
         outcome: marketOutcome,
       });
@@ -3223,15 +4274,24 @@ async function repairStaleTranslations(
   }
 
   let removed = 0;
-  if (mayPurge && toPurge.length > 0) {
+  if (mayPurge && !target.neverPurge && toPurge.length > 0) {
     removed = await purgeStaleEntries(gateway, target, mirror, toPurge);
+    // A removal Shopify did not confirm hands a won baseline claim back (only
+    // surfaces that claim set the hook): otherwise a cleared featured alt would
+    // advance past translations that are still live.
+    const owedRemovals = toPurge.filter((entry) => !entry.filled);
+    // Only the featured alt (its own claimed baseline row): the value surfaces
+    // keep their behaviour.
+    if (removed < owedRemovals.length && target.lockId === featuredAltLockId(target.resourceId)) {
+      await notifyUndelivered(target, owedRemovals, "purgeUnconfirmed");
+    }
     // Protect what we just changed from a racing webhook sync that re-fetches
     // Shopify before it is consistent again — under the SAME key as every other
     // claim in this module. Marking the bare `resourceId` here made a
     // private-lock repair claim the product after all as soon as one of its
     // entries was a cleared value, which is exactly what `lockId` exists to
     // stop.
-    markTranslationSaved(lockId);
+    claim();
   }
 
   // The AI re-translation is DETACHED. Two of the callers (the single-item
@@ -3271,8 +4331,13 @@ async function repairStaleTranslations(
       // inline claim would abort this run mid-locale, leaving the rest of the
       // entries in neither list: neither refreshed nor purged, on a surface
       // nothing else revisits. A sibling of ours is not the merchant.
+      const entryLock = (entryResourceId: string) => target.entryLockOf?.(entryResourceId);
       const watched = [
-        ...new Set([lockId, ...retranslate.map((entry) => entry.resourceId ?? resourceId)]),
+        ...new Set([
+          lockId,
+          ...retranslate.map((entry) => entry.resourceId ?? resourceId),
+          ...retranslate.flatMap((entry) => entryLock(entry.resourceId ?? resourceId) ?? []),
+        ]),
       ];
       const savedAtStart = new Map(watched.map((id) => [id, translationSavedAt(id)]));
       const changedSince = (id: string) => {
@@ -3287,7 +4352,11 @@ async function repairStaleTranslations(
       // stops everything: that is the group-level "someone else is writing
       // here".
       const supersededByMerchant = (entryResourceId?: string) =>
-        changedSince(lockId) || (!!entryResourceId && changedSince(entryResourceId));
+        changedSince(lockId) ||
+        (!!entryResourceId &&
+          (changedSince(entryResourceId) ||
+            // A later save of THIS medium (its private lock) - never another's.
+            (!!entryLock(entryResourceId) && changedSince(entryLock(entryResourceId)!))));
       // This run outlives the request (and may have QUEUED behind another for
       // a long time). With expiring offline tokens the request's client is dead
       // by then, so `backgroundAdmin` decides what the run holds: a client
@@ -3307,6 +4376,17 @@ async function repairStaleTranslations(
           taskId!,
           handleContexts,
         );
+        // Asked ONCE, right after the run, BEFORE this run marks its own
+        // registrations below: the mark is a claim like a merchant's, and a run
+        // that delivered part of its entries read its own mark as "the merchant
+        // wrote since" and dropped the rest from the retry list.
+        const superseded = supersededByMerchant();
+        // Per ENTRY as well: an entry whose own medium was claimed by a later
+        // save is owed nothing by this run (the newer text has its own run),
+        // while the others of this run still are.
+        const failedLive = outcome.failed.filter(
+          (entry) => !supersededByMerchant(entry.resourceId ?? resourceId),
+        );
         // Entries the AI path could not deliver still have to lose their
         // stale translation — a failed automation must never leave the old
         // text on the storefront. UNLESS the merchant edited this resource's
@@ -3316,13 +4396,20 @@ async function repairStaleTranslations(
         // event repairs whatever is genuinely still stale.
         if (
           mayPurge &&
+          !target.neverPurge &&
           !outcome.startFailed &&
-          outcome.failed.length > 0 &&
-          !supersededByMerchant()
+          failedLive.length > 0 &&
+          !superseded
         ) {
-          await purgeStaleEntries(runGateway, target, mirror, outcome.failed);
+          const removed = await purgeStaleEntries(runGateway, target, mirror, failedLive);
+          const expected = new Set(
+            failedLive
+              .filter((entry) => !entry.filled)
+              .map((entry) => `${entry.resourceId ?? resourceId}${IN_FLIGHT_SEP}${entry.locale}${IN_FLIGHT_SEP}${entry.key}`),
+          ).size;
+          if (removed < expected) await notifyUndelivered(target, failedLive, "purgeUnconfirmed");
         }
-        if (outcome.registered.length > 0) markTranslationSaved(lockId);
+        if (outcome.registered.length > 0) claim();
         // A MANAGED refusal is not "could not deliver": nothing was tried.
         // A retry row is postponed (its attempt given back, never
         // `exhausted` over a budget), a normal run's pairs are deferred
@@ -3338,10 +4425,41 @@ async function repairStaleTranslations(
               postponed: true,
               error: managedRefusalRetryError(outcome.managedRefusal),
             });
-          } else if (!supersededByMerchant()) {
+          } else if (!superseded) {
             await deferManagedRefusal(target, retranslate, outcome.managedRefusal);
           }
+          await notifyUndelivered(target, retranslate, "managedRefusal");
           return;
+        }
+        if (outcome.startFailed) await notifyUndelivered(target, retranslate, "startFailed");
+        else if (superseded) {
+          // The merchant's save overtook the run: everything NOT registered is
+          // undelivered, including entries dropped one by one mid-run.
+          await notifyUndelivered(
+            target,
+            retranslate.filter(
+              (entry) => !outcome.registered.includes(entry) && !(outcome.alreadyDelivered ?? []).includes(entry),
+            ),
+            "superseded",
+          );
+        } else {
+          if (outcome.failed.length > 0) await notifyUndelivered(target, outcome.failed, "notDelivered");
+          // Entries dropped ONE BY ONE because a later save claimed their own
+          // resource are in none of the run's lists (not registered, not
+          // failed, not "already delivered"): they are undelivered too, or a
+          // claim over them would never be handed back. They are NOT put on
+          // the retry list - the newer save owns them.
+          const accounted = new Set<StaleTranslation>([
+            ...outcome.registered,
+            ...outcome.failed,
+            ...(outcome.kept ?? []),
+            ...(outcome.alreadyDelivered ?? []),
+          ]);
+          await notifyUndelivered(
+            target,
+            retranslate.filter((entry) => !accounted.has(entry)),
+            "superseded",
+          );
         }
         // What this run could not deliver goes on the RETRY LIST (or settles
         // the retry this run was). Not when the merchant wrote in between:
@@ -3349,8 +4467,8 @@ async function repairStaleTranslations(
         await recordUndelivered(
           target,
           retranslate,
-          supersededByMerchant() ? [] : outcome.startFailed ? retranslate : outcome.failed,
-          outcome.startFailed ? "could_not_start" : outcome.failed.length > 0 ? "not_delivered" : undefined,
+          superseded ? [] : outcome.startFailed ? retranslate : failedLive,
+          outcome.startFailed ? "could_not_start" : failedLive.length > 0 ? "not_delivered" : undefined,
         );
       } catch (error: unknown) {
         logger.warn("[StaleTranslations] Detached re-translation run failed", {
@@ -3360,6 +4478,7 @@ async function repairStaleTranslations(
           error: error instanceof Error ? error.message : String(error),
         });
         await recordUndelivered(target, retranslate, retranslate, "run_failed");
+        await notifyUndelivered(target, retranslate, "runFailed");
       }
     };
 
@@ -3405,7 +4524,8 @@ async function repairStaleTranslations(
 /**
  * Is this repair one the retry list can reproduce on its own? The resource's
  * OWN translatable fields on a content type — no private mirror, no value
- * prompt, no entries on other resources. Everything else keeps its previous
+ * prompt, no entries on other resources. The ALT-TEXT surfaces are the other
+ * reproducible shape (`altRetryKind`); everything else keeps its previous
  * behaviour on failure (see translation-retry.server.ts).
  */
 function retryableTarget(
@@ -3418,6 +4538,104 @@ function retryableTarget(
     !target.mirror &&
     entries.every((entry) => !entry.resourceId || entry.resourceId === target.resourceId)
   );
+}
+
+/** The suffix of a featured-alt retry row's id (same spelling as the lock). */
+const FEATURED_ALT_SUFFIX = "#featuredAlt";
+
+/**
+ * Which ALT-TEXT surface a repair is, when it is one the retry list rebuilds:
+ *  - "featured": a collection's/article's featured-image alt (its lock is
+ *    `featuredAltLockId(parent)` — the one fingerprint the bulk editor and the
+ *    others share);
+ *  - "media": a product medium (target = the product, entries on MediaImage
+ *    GIDs under key `alt`) or a library file (target = the MediaImage itself).
+ * Anything else is null.
+ */
+function altRetryKind(
+  target: Pick<RepairTarget, "resourceId" | "resourceType" | "translateAs" | "mirror" | "lockId">,
+  entries: readonly StaleTranslation[],
+): "featured" | "media" | null {
+  if (!target.translateAs || !target.mirror || entries.length === 0) return null;
+  if (!entries.every((entry) => entry.key === "alt")) return null;
+  if (
+    (target.resourceType === "Collection" || target.resourceType === "Article") &&
+    target.lockId === featuredAltLockId(target.resourceId)
+  ) {
+    return "featured";
+  }
+  if (target.resourceType === "MediaImage") return "media";
+  if (target.resourceType === "Product" && entries.every((entry) => entry.resourceType === "MediaImage" && !!entry.resourceId)) {
+    return "media";
+  }
+  return null;
+}
+
+interface RetryScope {
+  /** The retry row's id (one row per Shopify resource). */
+  resourceId: string;
+  resourceType: string;
+  contentKind: RepairTarget["contentKind"];
+  resourceTitle?: string;
+  entries: StaleTranslation[];
+}
+
+/** The retry rows a repair's entries belong on — [] where it cannot be retried. */
+function retryScopesOf(
+  target: Pick<
+    RepairTarget,
+    "resourceId" | "resourceType" | "contentKind" | "resourceTitle" | "translateAs" | "mirror" | "lockId"
+  >,
+  entries: readonly StaleTranslation[],
+): RetryScope[] {
+  const alt = altRetryKind(target, entries);
+  // An alt row is marked in the settings card by the card itself, in the
+  // merchant's language (it recognises the row by its id), never in the title.
+  const withTitle = (scope: RetryScope): RetryScope =>
+    target.resourceTitle ? { ...scope, resourceTitle: target.resourceTitle } : scope;
+  if (alt === "featured") {
+    return [
+      withTitle({
+        resourceId: `${target.resourceId}${FEATURED_ALT_SUFFIX}`,
+        resourceType: target.resourceType,
+        contentKind: target.contentKind,
+        entries: [...entries],
+      }),
+    ];
+  }
+  if (alt === "media") {
+    const byMedia = new Map<string, StaleTranslation[]>();
+    for (const entry of entries) {
+      const id = entry.resourceId ?? target.resourceId;
+      byMedia.set(id, [...(byMedia.get(id) ?? []), entry]);
+    }
+    return [...byMedia].map(([resourceId, list]) =>
+      withTitle({ resourceId, resourceType: "MediaImage", contentKind: "product", entries: list }),
+    );
+  }
+  if (retryableTarget(target, entries)) {
+    return [
+      withTitle({
+        resourceId: target.resourceId,
+        resourceType: target.resourceType,
+        contentKind: target.contentKind,
+        entries: [...entries],
+      }),
+    ];
+  }
+  return [];
+}
+
+/** A readable name for an alt row without a title (a library file: its filename). Never throws. */
+async function readableAltTitle(shop: string, scope: RetryScope): Promise<string | undefined> {
+  if (scope.resourceType !== "MediaImage") return undefined;
+  try {
+    const { db } = await import("../../db.server");
+    const row = await db.mediaLibraryImage.findFirst({ where: { id: scope.resourceId, shop }, select: { filename: true } });
+    return row?.filename || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -3446,26 +4664,32 @@ async function recordUndelivered(
       });
       return;
     }
-    if (!retryableTarget(target, handed)) return;
-    // What this run DID deliver is owed nothing any more — including on a row
-    // an earlier failure left behind (an exhausted one included).
-    const undeliveredIds = new Set(pairs.map((pair) => `${pair.locale}\u0000${pair.key}`));
-    await removeDeliveredRetryPairs(
-      target.shop,
-      target.resourceId,
-      handedPairs.filter((pair) => !undeliveredIds.has(`${pair.locale}\u0000${pair.key}`)),
+    const undeliveredByScope = new Map(
+      retryScopesOf(target, undelivered).map((scope) => [scope.resourceId, scope] as const),
     );
-    if (pairs.length === 0) return;
-    await enqueueTranslationRetry({
-      shop: target.shop,
-      resourceId: target.resourceId,
-      resourceType: target.resourceType,
-      contentKind: target.contentKind,
-      ...(target.resourceTitle ? { resourceTitle: target.resourceTitle } : {}),
-      pairs,
-      reason: "failed",
-      ...(error ? { error } : {}),
-    });
+    for (const scope of retryScopesOf(target, handed)) {
+      // What this run DID deliver is owed nothing any more — including on a row
+      // an earlier failure left behind (an exhausted one included).
+      const here = toPairs(undeliveredByScope.get(scope.resourceId)?.entries ?? []);
+      const undeliveredIds = new Set(here.map((pair) => `${pair.locale}\u0000${pair.key}`));
+      await removeDeliveredRetryPairs(
+        target.shop,
+        scope.resourceId,
+        toPairs(scope.entries).filter((pair) => !undeliveredIds.has(`${pair.locale}\u0000${pair.key}`)),
+      );
+      if (here.length === 0) continue;
+      const title = scope.resourceTitle ?? (await readableAltTitle(target.shop, scope));
+      await enqueueTranslationRetry({
+        shop: target.shop,
+        resourceId: scope.resourceId,
+        resourceType: scope.resourceType,
+        contentKind: scope.contentKind,
+        ...(title ? { resourceTitle: title } : {}),
+        pairs: here,
+        reason: "failed",
+        ...(error ? { error } : {}),
+      });
+    }
   } catch (err: unknown) {
     logger.warn("[StaleTranslations] Could not record undelivered translations", {
       context: "StaleTranslations",
@@ -3474,6 +4698,20 @@ async function recordUndelivered(
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+/** Products whose daily unit a retry row already booked today (in-process; resets on a new UTC day). */
+const retryUnits = { day: "", keys: new Set<string>() };
+function retryUnitBookedToday(shop: string, owner: string): boolean {
+  if (retryUnits.day !== utcDay()) return false;
+  return retryUnits.keys.has(`${shop}${IN_FLIGHT_SEP}${owner}`);
+}
+function retryUnitBooked(shop: string, owner: string): void {
+  if (retryUnits.day !== utcDay()) {
+    retryUnits.day = utcDay();
+    retryUnits.keys.clear();
+  }
+  retryUnits.keys.add(`${shop}${IN_FLIGHT_SEP}${owner}`);
 }
 
 /**
@@ -3534,17 +4772,53 @@ export async function retryAutoTranslation(params: {
     });
     return "postponed" as const;
   };
-  if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${resourceId}`)) return postpone();
-  if (isTranslationRecentlySaved(resourceId)) return postpone();
+  // An ALT-TEXT row (a product/library medium, a featured image) is rebuilt
+  // from its id: which resource the run is KEYED and LOCKED under is the
+  // owner's (the product, the parent), never the row's own id.
+  const altRow = params.resourceId.endsWith(FEATURED_ALT_SUFFIX) || params.resourceType === "MediaImage";
+  const alt = altRow ? await resolveAltRetryTarget(params) : null;
+  if (altRow && !alt) {
+    // The medium / image / parent is gone: nothing is owed to something that
+    // no longer exists.
+    await settleTranslationRetry(retryId, { handed: params.pairs, remaining: [] });
+    return "settled";
+  }
+  const owners = alt?.ownerIds ?? [resourceId];
+  for (const owner of owners) {
+    if (retranslationsInFlight.has(`${shop}${IN_FLIGHT_SEP}${owner}`)) return postpone();
+    // The lock keys the repairs of this alt may hold under that owner.
+    // The bare MediaImage GID too (the image manager marks it, and its market
+    // variant), beside the per-product keys.
+    const keys =
+      alt?.mediaId && owner !== alt.mediaId
+        ? [
+            mediaAltLockId(owner, alt.mediaId),
+            marketLayerLockId(mediaAltLockId(owner, alt.mediaId)),
+            altTextLockId(owner),
+            alt.mediaId,
+            marketLayerLockId(alt.mediaId),
+          ]
+        : [owner === alt?.ownerIds?.[0] && alt.target.lockId ? alt.target.lockId : owner];
+    if (keys.some((key) => isTranslationRecentlySaved(key))) return postpone();
+  }
 
   const policy = await loadTranslationChangePolicy(shop);
   if (!policy.autoTranslateExternalChanges) return postpone();
+  if (alt) {
+    // The source language of the value prompt: the shop's primary locale. An
+    // unreadable list is a failed attempt (thrown), never a guess.
+    const { fetchShopLocales } = await import("../sync-utils");
+    const gw = gatewayFor(params.client, shop);
+    const primary = (await fetchShopLocales(gw.graphql.bind(gw))).find((l) => l.primary)?.locale;
+    if (!primary) throw new Error("primary locale not readable");
+    alt.target.translateAs = { kind: "values", context: "image alt texts", sourceLocale: primary };
+  }
 
   const locales = [...new Set(params.pairs.map((pair) => pair.locale))];
   const gateway = gatewayFor(params.client, shop);
   const variableDefs = locales.map((_, i) => `$loc${i}: String!`).join(", ");
   const selections = locales.map((_, i) => `l${i}: translations(locale: $loc${i}) { key value }`).join("\n");
-  const variables: Record<string, unknown> = { id: resourceId };
+  const variables: Record<string, unknown> = { id: alt?.readId ?? resourceId };
   locales.forEach((locale, i) => {
     variables[`loc${i}`] = locale;
   });
@@ -3600,7 +4874,12 @@ export async function retryAutoTranslation(params: {
       filled: true,
       baselineFill: true,
     };
-    if (classifyStaleTranslation(entry, true) !== "retranslate") continue;
+    if (alt) {
+      // The value surface addresses the MediaImage / image GID the text lives on.
+      entry.resourceId = alt.readId;
+      entry.resourceType = "MediaImage";
+    }
+    if (classifyStaleTranslation(entry, true, { anyKey: !!alt }) !== "retranslate") continue;
     entries.push(entry);
   }
   if (entries.length === 0) {
@@ -3631,26 +4910,75 @@ export async function retryAutoTranslation(params: {
   // on first sight — a retry is not a way around the merchant's cap.
   const dailyLimit = policy.autoTranslateDailyLimit;
   if (dailyLimit !== null && params.reason === "limit") {
-    const granted = await reserveFirstFillBudget(shop, resourceId, null, dailyLimit);
-    if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+    // An alt row's unit belongs to the PRODUCT (the first treatment books one
+    // per product, however many images moved): the first row of a product that
+    // reaches here today books it, its siblings ride along.
+    const unitOwner = alt ? alt.target.resourceId : resourceId;
+    if (!alt || !retryUnitBookedToday(shop, unitOwner)) {
+      const granted = await reserveFirstFillBudget(shop, unitOwner, null, dailyLimit);
+      if (granted !== "granted") return postpone(granted === "spent" ? "limit" : undefined);
+      if (alt) retryUnitBooked(shop, unitOwner);
+    }
   }
 
   // The retry list owns this move from here: advance the held baseline for the
   // keys it retries, or the next change event proves the move again beside it.
   const retriedKeys = new Set(entries.map((entry) => entry.key));
-  const previousBaseline = await loadPrimaryDigestBaseline(shop, resourceId);
+  // A product medium's alt has its own baseline row (media-alt-baseline.server.ts):
+  // the digest this retry read is the one it now owns - left behind, the next
+  // `products/update` proves the same move beside it.
+  if (alt?.mediaId && isMediaImageGid(alt.mediaId)) {
+    const digest = content[MEDIA_ALT_KEY]?.digest;
+    if (digest) {
+      // Compare-and-swap, never a blind write: a newer digest somebody else
+      // recorded meanwhile (an in-app save) must not be overwritten by this
+      // read. No row yet is a create-only seed (rule one).
+      const stored = await loadMediaAltBaselines(shop, [alt.mediaId]);
+      const previous = stored?.get(alt.mediaId);
+      if (stored && previous === undefined) {
+        await seedMediaAltBaselines(shop, [{ mediaId: alt.mediaId, digest }]);
+      } else if (previous && previous !== digest) {
+        await claimBaselineDigests(shop, alt.mediaId, { [MEDIA_ALT_KEY]: previous }, { [MEDIA_ALT_KEY]: digest });
+      }
+    }
+  }
+  const previousBaseline = alt ? null : await loadPrimaryDigestBaseline(shop, resourceId);
   if (previousBaseline !== null) {
     await persistPrimaryDigestBaseline(
       shop,
       resourceId,
       params.resourceType,
-      { original: previousBaseline, stored: previousBaseline, held: new Set(), skipWrite: false, db: null },
+      { original: previousBaseline, stored: previousBaseline, held: new Set(), skipWrite: false, db: null, id: resourceId },
       Object.fromEntries(Object.entries(content).filter(([key]) => retriedKeys.has(key))),
     );
   }
+  // A featured alt keeps its OWN baseline row (the other alt rows have none):
+  // a limit refusal held it so the move stayed provable, and from here the
+  // retry list owns that move.
+  if (alt && resourceId.endsWith(FEATURED_ALT_SUFFIX) && content.alt && retriedKeys.has("alt")) {
+    await advancePrimaryBaselineAfterSave(
+      shop,
+      featuredAltBaselineId(alt.target.resourceId),
+      featuredAltBaselineType(alt.target.resourceType),
+      { alt: content.alt },
+      FEATURED_ALT_KEYS,
+    );
+  }
 
+  if (alt) {
+    // The alt repairs mark the product sync's shield; so does their retry.
+    if (alt.syncShieldId) markTranslationSaved(alt.syncShieldId);
+  }
   const result = await repairStaleTranslations(
-    await withHandleResolver(
+    alt
+      ? {
+          ...alt.target,
+          client: params.client,
+          shop,
+          retryId,
+          retryHanded: params.pairs,
+        }
+      : await withHandleResolver(
       {
         client: params.client,
         shop,
@@ -3677,6 +5005,130 @@ export async function retryAutoTranslation(params: {
     return "settled";
   }
   return "started";
+}
+
+interface AltRetryResolved {
+  /** The repair target (without client / shop / retry fields and the prompt). */
+  target: Omit<RepairTarget, "client" | "shop"> & { translateAs?: RepairTarget["translateAs"] };
+  /** The Shopify resource the alt text lives on (MediaImage / CollectionImage / ArticleImage). */
+  readId: string;
+  syncShieldId?: string;
+  /** Every product (or the file itself) whose repairs of this alt may run — in-flight and lock keys. */
+  ownerIds?: string[];
+  mediaId?: string;
+}
+
+/**
+ * Rebuild the repair target of an ALT-TEXT retry row from its id — the same
+ * target the original callers build (product-alt-repair.server.ts for a product
+ * medium, the bulk editor's library group, the featured-alt group), minus the
+ * parts a retry never has (market keys, `expectedValue`: the primary alt is
+ * read fresh from Shopify right after).
+ *
+ *  - A MediaImage with a ProductImage row in the shop => the product mirror,
+ *    resolved fresh from (product, media), under `mediaAltLockId`.
+ *  - A MediaImage with no such row but a library cache row => the library
+ *    mirror (`ContentTranslation("MediaImage")`), the medium its own lock.
+ *  - `<parent>#featuredAlt` => the featured mirror, `featuredAltLockId`, the
+ *    image GID read off the parent (never derivable from it).
+ * Returns null when the thing is gone (the row is then owed nothing). Throws
+ * when Shopify or the database cannot answer — the caller counts a failed
+ * attempt.
+ */
+async function resolveAltRetryTarget(params: {
+  client: ShopifyGraphQLClient;
+  shop: string;
+  resourceId: string;
+  resourceType: string;
+  contentKind: RepairTarget["contentKind"];
+  resourceTitle?: string;
+}): Promise<AltRetryResolved | null> {
+  const { shop } = params;
+  const { db } = await import("../../db.server");
+  if (params.resourceId.endsWith(FEATURED_ALT_SUFFIX)) {
+    const parentId = params.resourceId.slice(0, -FEATURED_ALT_SUFFIX.length);
+    if (params.resourceType !== "Collection" && params.resourceType !== "Article") return null;
+    const { fetchFeaturedImageGid } = await import("./featured-image-id.server");
+    const imageId = await fetchFeaturedImageGid(params.client as never, parentId, params.resourceType);
+    if (!imageId) return null;
+    return {
+      readId: imageId,
+      ownerIds: [parentId],
+      target: {
+        resourceId: parentId,
+        resourceType: params.resourceType,
+        contentKind: params.contentKind,
+        lockId: featuredAltLockId(parentId),
+        mirror: featuredImageAltMirror(shop, parentId, params.resourceType),
+        ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
+      },
+    };
+  }
+  const mediaId = params.resourceId;
+  // EVERY product that owns this medium: a repair of the same medium may run
+  // under any of them (its own lock and in-flight key), and the retry must
+  // see all of them. Deterministic order; the first is the retry's owner.
+  const images = await db.productImage.findMany({
+    where: { mediaId, product: { shop } },
+    orderBy: { productId: "asc" },
+    select: { productId: true, product: { select: { title: true } } },
+  });
+  if (images.length > 0) {
+    const first = images[0];
+    return {
+      readId: mediaId,
+      syncShieldId: altTextSyncShieldId(first.productId),
+      ownerIds: images.map((row: { productId: string }) => row.productId),
+      mediaId,
+      target: {
+        resourceId: first.productId,
+        resourceType: "Product",
+        contentKind: "product",
+        resourceTitle: params.resourceTitle || first.product?.title || first.productId,
+        lockId: mediaAltLockId(first.productId, mediaId),
+        mirror: productImageAltMirror(shop, first.productId),
+      },
+    };
+  }
+  // A library file needs a cache row to stand on (no ProductImage row AND a
+  // library cache row whose usageKind is anything but `product`, L2: the media
+  // sync only ever assigns product / metaobject / unknown, so `unknown` IS the
+  // usual library file). A gap in the product cache (an initial sync deletes
+  // and recreates the rows) is covered by `product`-kind rows staying on the
+  // product path, and a medium in neither cache falls to the Shopify lookup
+  // below - it is never sent into the library mirror unproven.
+  const { isLibraryOnlyMedia } = await import("./library-alt-repair.server");
+  if (await isLibraryOnlyMedia(db, shop, mediaId)) {
+    return {
+      readId: mediaId,
+      ownerIds: [mediaId],
+      mediaId,
+      target: {
+        resourceId: mediaId,
+        resourceType: "MediaImage",
+        contentKind: "product",
+        ...(params.resourceTitle ? { resourceTitle: params.resourceTitle } : {}),
+        mirror: contentTranslationMirror(shop),
+      },
+    };
+  }
+  // In neither cache, or in a way that proves nothing: "gone" needs Shopify's
+  // word. A MediaImage Shopify no longer knows is owed nothing; anything else
+  // is unclear NOW and counts as a failed attempt (it ends `exhausted` with a
+  // code the card shows, never as a silent "settled").
+  const response = await params.client.graphql(
+    `#graphql
+      query retryAltMediaExists($id: ID!) {
+        node(id: $id) {
+          id
+        }
+      }`,
+    { variables: { id: mediaId } },
+  );
+  const payload = (await response.json()) as { data?: { node?: { id?: string } | null }; errors?: unknown[] };
+  if (payload.errors?.length || !payload.data) throw new Error("medium existence not readable");
+  if (payload.data.node === null) return null;
+  throw new Error("medium not resolvable in the product or library cache");
 }
 
 // ─── Purge ────────────────────────────────────────────────────────────────
@@ -3808,6 +5260,9 @@ interface RetranslateOutcome {
   /** Undelivered `handle` entries, which are deliberately NOT purged. Reported
    *  for the log; see the list's note inside the run. */
   kept?: StaleTranslation[];
+  /** Entries the pre-register re-check found delivered by somebody else: owed
+   *  nothing, and NOT undelivered (never reported to `onUndelivered`). */
+  alreadyDelivered?: StaleTranslation[];
   /**
    * The run could not START (a DB error on the settings read or the Task row).
    * NOT the same as "the AI failed": the entries are untouched and the fallback
@@ -3901,6 +5356,10 @@ async function runRetranslation(
 
   const registered: StaleTranslation[] = [];
   const failed: StaleTranslation[] = [];
+  /** Entries the pre-register re-check found delivered by somebody else. */
+  const alreadyDelivered: StaleTranslation[] = [];
+  /** Entries left alone because the merchant (or a later save) wrote them since. */
+  let supersededEntries = 0;
   /**
    * Translations Shopify CONFIRMED but the local mirror refused.
    *
@@ -4181,6 +5640,7 @@ async function runRetranslation(
       const untouched = localeEntries.filter(
         (entry) => !supersededByMerchant(entry.resourceId ?? resourceId),
       );
+      supersededEntries += localeEntries.length - untouched.length;
       const translatable = asValues
         ? untouched
         : untouched.filter((entry) => {
@@ -4339,7 +5799,48 @@ async function runRetranslation(
           byResource.set(ref.resourceId, group);
         }
 
+        // The re-check of an entrance that did not author the change: ONE
+        // bundled read per locale, immediately before the registers. A script
+        // that writes the primary alt and then its own translations is
+        // exactly the case - the AI request above took seconds, and what it
+        // wrote meanwhile must not be translated and registered again.
+        // PER KEY: a sub-resource translates `name` or `value`, an alt `alt`;
+        // asking the default key for them read "empty" and let a translation
+        // delivered meanwhile be overwritten.
+        const recheckByKey = new Map<string, Map<string, { value: string; outdated: boolean | null }> | null>();
+        if (params.recheckBeforeWrite) {
+          const idsByKey = new Map<string, Set<string>>();
+          for (const group of byResource.values()) {
+            for (const write of group.writes) {
+              const ids = idsByKey.get(write.entry.key) ?? new Set<string>();
+              ids.add(group.ref.resourceId);
+              idsByKey.set(write.entry.key, ids);
+            }
+          }
+          for (const [key, ids] of idsByKey) {
+            recheckByKey.set(key, await localeStatesOnShopify(gateway, [...ids], locale, key));
+          }
+        }
+
         for (const { ref, writes: resourceWrites } of byResource.values()) {
+          if (params.recheckBeforeWrite) {
+            const keep: typeof resourceWrites = [];
+            for (const write of resourceWrites) {
+              const state = recheckByKey.get(write.entry.key)?.get(ref.resourceId);
+              if (!state) {
+                // Unknown: register nothing over a state we could not see. A
+                // fill goes back on the retry list, a refresh to the fallback.
+                undelivered(write.entry);
+              } else if (write.entry.filled ? !!state.value : !!state.value && state.outdated === false) {
+                // Somebody delivered it meanwhile: owed nothing.
+                alreadyDelivered.push(write.entry);
+              } else {
+                keep.push(write);
+              }
+            }
+            if (keep.length === 0) continue;
+            resourceWrites.splice(0, resourceWrites.length, ...keep);
+          }
           // Re-checked HERE, not only at the top of the locale: a translation
           // save can land while the AI request for this very locale is in
           // flight — a menu rename plus its English title in one save is
@@ -4352,6 +5853,7 @@ async function runRetranslation(
               resourceId: ref.resourceId,
               locale,
             });
+            supersededEntries += resourceWrites.length;
             continue;
           }
           const { confirmedKeys, confirmedValues } = await registerAndVerify(
@@ -4469,7 +5971,7 @@ async function runRetranslation(
       registered.length === 0 &&
       failed.length === 0 &&
       keptHandles.length === 0 &&
-      supersededByMerchant();
+      (supersededByMerchant() || alreadyDelivered.length > 0 || supersededEntries > 0);
     // A run whose only undelivered entries are handles the slug rules threw
     // away ON PURPOSE did what it should: leaving the working old URL alone is
     // the designed outcome, and a red task for it is a defect report about
@@ -4519,6 +6021,7 @@ async function runRetranslation(
           // Reported rather than folded into `purged`: these are the opposite
           // of a purge — a handle translation deliberately left standing.
           ...(keptHandles.length > 0 ? { handlesKept: keptHandles.length } : {}),
+          ...(alreadyDelivered.length > 0 ? { alreadyDelivered: alreadyDelivered.length } : {}),
           ...(notMirrored.length > 0 ? { notMirrored: notMirrored.length } : {}),
           ...(redirectsMissing > 0 ? { redirectsMissing } : {}),
         }),
@@ -4581,7 +6084,7 @@ async function runRetranslation(
     }
   }
 
-  return { registered, failed, kept: keptHandles };
+  return { registered, failed, kept: keptHandles, alreadyDelivered };
 }
 
 /**

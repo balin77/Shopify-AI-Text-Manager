@@ -52,6 +52,16 @@ export async function purgeContentFromCache(
 ): Promise<PurgeResult> {
   const counts: Record<string, number> = {};
 
+  // A product also owns the baseline rows of its media and sub-resources.
+  // Collected BEFORE the transaction: a failing read inside an interactive
+  // Postgres transaction would abort the whole delete.
+  const ownedBaselineIds =
+    resource === "product"
+      ? await (
+          await import("./translations/sub-resource-baseline.server")
+        ).collectProductOwnedBaselineIds(db, shop, [gid], { productsDeletedOnShopify: true })
+      : [];
+
   await db.$transaction(async (tx) => {
     // Polymorphic and FK-less — both tables key off the GID directly.
     counts.contentTranslation = (
@@ -63,11 +73,17 @@ export async function purgeContentFromCache(
     // The stale-translation gate's per-resource primary baseline — polymorphic
     // and FK-less like ContentTranslation, so nothing else would remove it.
     counts.primaryDigestBaseline = (
-      await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: gid } })
+      await tx.primaryDigestBaseline.deleteMany({
+        // ...and the featured alt's own baseline row, `<gid>#featuredAlt`.
+        where: { shop, resourceId: { in: [gid, `${gid}#featuredAlt`, ...ownedBaselineIds] } },
+      })
     ).count;
     // …and so is its row on the auto-translation retry list.
     counts.autoTranslateRetry = (
-      await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: gid } })
+      await tx.autoTranslateRetry.deleteMany({
+        // ...and the parent's featured-alt row, whose id is `<gid>#featuredAlt`.
+        where: { shop, OR: [{ resourceId: gid }, { resourceId: `${gid}#featuredAlt` }] },
+      })
     ).count;
 
     switch (resource) {
@@ -111,10 +127,14 @@ export async function purgeContentFromCache(
               await tx.seoKeywordAssignment.deleteMany({ where: { shop, resourceId: { in: ids } } })
             ).count;
             counts.articleBaselines = (
-              await tx.primaryDigestBaseline.deleteMany({ where: { shop, resourceId: { in: ids } } })
+              await tx.primaryDigestBaseline.deleteMany({
+                where: { shop, resourceId: { in: [...ids, ...ids.map((id) => `${id}#featuredAlt`)] } },
+              })
             ).count;
             counts.articleRetries = (
-              await tx.autoTranslateRetry.deleteMany({ where: { shop, resourceId: { in: ids } } })
+              await tx.autoTranslateRetry.deleteMany({
+                where: { shop, resourceId: { in: [...ids, ...ids.map((id) => `${id}#featuredAlt`)] } },
+              })
             ).count;
           }
           counts.article = (await tx.article.deleteMany({ where: { shop, blogId: gid } })).count;

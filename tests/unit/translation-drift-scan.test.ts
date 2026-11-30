@@ -50,6 +50,8 @@ interface NodeSpec {
   outdated?: boolean;
   /** Keys with no `translatableContent` entry — how a CLEARED field looks. */
   clearedKeys?: string[];
+  /** Keys LISTED with an empty value and the digest of the empty string - how Shopify really reports a cleared field (MEASURED 2026-11-30). */
+  emptiedKeys?: string[];
   /** Adds a primary `handle` with this digest (independent of `digest`). */
   handleDigest?: string;
 }
@@ -73,7 +75,13 @@ function fakeGateway(nodesByType: Record<string, NodeSpec[]>) {
             { key: "title", value: "About us", digest: spec.digest },
             { key: "body_html", value: "<p>Text</p>", digest: spec.digest },
             ...(spec.handleDigest ? [{ key: "handle", value: "about-us", digest: spec.handleDigest }] : []),
-          ].filter((entry) => !(spec.clearedKeys ?? []).includes(entry.key)),
+          ]
+            .filter((entry) => !(spec.clearedKeys ?? []).includes(entry.key))
+            .map((entry) =>
+              (spec.emptiedKeys ?? []).includes(entry.key)
+                ? { ...entry, value: "", digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+                : entry,
+            ),
         };
         locales.forEach((locale, index) => {
           // Shopify answers with a row per translatable KEY and `value: null`
@@ -413,6 +421,23 @@ describe("scanTranslationDrift", () => {
 
     expect(result.changed).toBe(1);
     expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("DOES hand over a resource whose primary value was emptied: the key is LISTED with value \"\" (MEASURED 2026-11-30), and the handed-over text is empty", async () => {
+    db.contentTranslation.findMany.mockImplementation(async (args: any) =>
+      args?.where?.resourceType === "Page" ? baselineRows(PAGE, "de", ["title"], OLD) : [],
+    );
+    const { gateway } = fakeGateway({
+      PAGE: [{ resourceId: PAGE, digest: NEW, translated: { de: ["title"] }, outdated: false, emptiedKeys: ["title"] }],
+    });
+    const reconcile = vi.fn(async (_params: any) => ({ removed: 1, retranslating: 0 }));
+
+    const result = await scanTranslationDrift({ gateway, shop: SHOP, foreignLocales: ["de", "fr"], reconcile });
+
+    expect(result.changed).toBe(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    // The empty source is handed over AS empty (a removal): never a text to translate, never a fill of fr.
+    expect((reconcile.mock.calls[0] as any[])[0].primaryContent.title.value).toBe("");
   });
 
   it("stops at the PER-TYPE budget, so one type cannot starve the others", async () => {

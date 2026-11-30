@@ -464,6 +464,10 @@ export async function handleMetaobjectUpdate(
           foreignLocales,
           policy,
           mirror: metaobjectTranslationMirror(session.shop, typeById),
+          // The drift sweep watches metaobject fields on a primary baseline of
+          // their own: this save records the text it wrote, so the sweep never
+          // proves the merchant's own edit again.
+          valueBaseline: true,
           translateAs: {
             kind: "values",
             context: "metaobject field values",

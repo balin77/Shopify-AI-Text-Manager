@@ -701,12 +701,16 @@ export class ShopifyContentService {
    * silently no-op and a DB that disagrees with Shopify is worse than a stale
    * row. Best-effort: never throws, because the primary save already happened.
    */
-  private async invalidateFeaturedImageAltTranslations(params: {
+  // Public (was private) for the editor's "accept and translate", which cleans
+  // up what its translate step did not write; `globalLocales` narrows the
+  // GLOBAL removal while the market purge still covers every `foreignLocales`.
+  async invalidateFeaturedImageAltTranslations(params: {
     resourceId: string;
     resourceType: 'Collection' | 'Article';
     shop: string;
     db: PrismaClient;
     foreignLocales: readonly string[];
+    globalLocales?: readonly string[];
   }): Promise<void> {
     const { resourceId, resourceType, shop, db, foreignLocales } = params;
     if (foreignLocales.length === 0) return;
@@ -756,14 +760,16 @@ export class ShopifyContentService {
         });
       }
 
+      const globalLocales = params.globalLocales ? [...params.globalLocales] : locales;
+      if (globalLocales.length === 0) return;
       const { confirmedPairs } = await removeAndVerifyAcrossLocales(
         gateway,
         imageResourceId,
         ['alt'],
-        locales,
+        globalLocales,
         "",
       );
-      const confirmed = locales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
+      const confirmed = globalLocales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
       if (confirmed.length === 0) return;
 
       await db.contentTranslation.deleteMany({
@@ -800,22 +806,10 @@ export class ShopifyContentService {
     resourceId: string,
     resourceType: 'Collection' | 'Article',
   ): Promise<string | null> {
-    const fieldName = resourceType === 'Article' ? 'article' : 'collection';
-    const response = await this.admin.graphql(
-      `#graphql
-        query getFeaturedImageId($id: ID!) {
-          ${fieldName}(id: $id) {
-            image { id }
-          }
-        }`,
-      { variables: { id: resourceId } },
+    const { fetchFeaturedImageGid } = await import(
+      "../../app/services/translations/featured-image-id.server"
     );
-    const payload = await response.json() as {
-      data?: Record<string, { image?: { id?: string | null } | null } | null>;
-      errors?: Array<{ message: string }>;
-    };
-    if (payload.errors?.length) throw new Error(payload.errors[0].message);
-    return payload.data?.[fieldName]?.image?.id ?? null;
+    return fetchFeaturedImageGid(this.admin as never, resourceId, resourceType);
   }
 
   /**
@@ -1887,17 +1881,55 @@ export class ShopifyContentService {
           (!!changePolicy?.purgeUnreconciledSurfaces ||
             !!changePolicy?.autoTranslateExternalChanges));
       let foreignLocales: string[] = [];
+      // The lookup failed twice (M4): the work is deferred or reported below
+      // instead of silently dropped.
+      let shopLocalesUnreadable = false;
+      let localesDeferred = false;
       if (needsForeignLocales) {
-        try {
-          const { shopLocales } = await this.loadShopLocales();
-          foreignLocales = shopLocales
-            .filter((l: { locale: string; primary: boolean; published: boolean }) => !l.primary)
+        // ONE reader for every repair that needs the languages: two attempts, an
+        // empty list counts as a failed lookup. The reader seam keeps this
+        // service's own `loadShopLocales` (HTTP status check included).
+        const { readShopLocalesResilient } = await import(
+          '../../app/services/translations/shop-locales-resilient.server'
+        );
+        const readLocales = await readShopLocalesResilient(this.admin.graphql.bind(this.admin) as never, {
+          reader: (async () => (await this.loadShopLocales()).shopLocales) as never,
+        });
+        if (readLocales) {
+          foreignLocales = readLocales
+            .filter((l: { primary: boolean }) => !l.primary)
             .map((l: { locale: string }) => l.locale);
-        } catch (localeError: unknown) {
-          loggers.translation('warn', '[updateContent] Could not load shop locales — translations left untouched', {
+        } else {
+          shopLocalesUnreadable = true;
+        }
+        if (shopLocalesUnreadable) {
+          loggers.translation('warn', '[updateContent] Could not load shop locales after a second try — translations not updated', {
             resourceId,
-            error: localeError instanceof Error ? localeError.message : String(localeError),
           });
+          if (changePolicy?.autoTranslateExternalChanges) {
+            const { deferToRetryAllLocales } = await import(
+              '../../app/services/translations/shop-locales-resilient.server'
+            );
+            const kind =
+              resourceType === 'Collection' ? 'collection'
+              : resourceType === 'Blog' || resourceType === 'Article' ? 'blog'
+              : 'page';
+            if (changedTranslationKeys.length > 0) {
+              await deferToRetryAllLocales({ shop, resourceId, resourceType, contentKind: kind, keys: changedTranslationKeys });
+              localesDeferred = true;
+            }
+            // The featured image's alt rides on its own retry row.
+            if (featuredAltChanged) {
+              await deferToRetryAllLocales({
+                shop,
+                resourceId: `${resourceId}#featuredAlt`,
+                resourceType,
+                contentKind: kind,
+                keys: ['alt'],
+              });
+              localesDeferred = true;
+            }
+          }
         }
       }
 
@@ -1925,7 +1957,13 @@ export class ShopifyContentService {
       // Delete translations for changed fields across ALL foreign locales.
       // With the purge off the old translations stay and Shopify flags them
       // "outdated" in its own editor instead.
-      let purgeWarning: string | undefined;
+      let purgeWarning: string | undefined = shopLocalesUnreadable
+        ? (localesDeferred
+            ? "Saved, but the shop's languages could not be read, so the translations were not updated. The automatic translation was put on the retry list and runs again tonight; outdated translations may stay live until then."
+            : (changedTranslationKeys.length > 0 || featuredAltChanged)
+              ? "Saved, but the shop's languages could not be read, so the outdated translations were not removed. They may still be live in Shopify - please save again."
+              : undefined)
+        : undefined;
       // Keys whose MARKET overrides that purge cleared (reported to the page).
       let marketPurgedKeys: string[] = [];
       if (purgeChangedFields && changedTranslationKeys.length > 0 && foreignLocales.length > 0) {
@@ -2105,7 +2143,18 @@ export class ShopifyContentService {
               lockId: featuredAltLockId(resourceId),
               contentKind: resourceType === 'Article' ? 'blog' : 'collection',
               resourceTitle: (updatedResource as { title?: string } | undefined)?.title,
-              changed: [{ resourceId: imageResourceId, resourceType: 'MediaImage', key: 'alt' }],
+              // What this save wrote (its echo was checked above): the repair's
+              // read-back must show it, so a read that lags the write is waited
+              // for and, past the bound, put on the retry list (M3) instead of
+              // translating the old text or finding nothing.
+              changed: [
+                {
+                  resourceId: imageResourceId,
+                  resourceType: 'MediaImage',
+                  key: 'alt',
+                  expectedValue: updates.imageAltText ?? '',
+                },
+              ],
               foreignLocales,
               policy: changePolicy!,
               mirror: featuredImageAltMirror(shop, resourceId, resourceType),
@@ -2124,6 +2173,39 @@ export class ShopifyContentService {
           loggers.translation('warn', '[updateContent] Featured alt re-translation failed — translation kept', {
             resourceId,
             error: altError instanceof Error ? altError.message : String(altError),
+          });
+        }
+      }
+
+      // A featured alt that changed WITHOUT the repair above (auto-translate
+      // off, the group cap, a failed image lookup) still has to be recorded as
+      // SEEN in the alt's own baseline row, or the next change event reads this
+      // very save as an outside edit and a shop that switches the
+      // auto-translation on later has it replayed as fresh evidence.
+      // Best-effort; a repaired save writes its baseline inside the repair.
+      if (featuredAltChanged && !repairFeaturedAlt) {
+        try {
+          const imageId = featuredImageId ?? (await this.fetchFeaturedImageResourceId(
+            resourceId,
+            resourceType as 'Collection' | 'Article',
+          ));
+          if (imageId) {
+            const { advanceFeaturedAltBaseline } = await import(
+              "../../app/services/translations/stale-translation-sync.server"
+            );
+            await advanceFeaturedAltBaseline({
+              client: this.admin,
+              shop,
+              parentId: resourceId,
+              parentType: resourceType,
+              imageId,
+              writtenAlt: updates.imageAltText,
+            });
+          }
+        } catch (baselineError: unknown) {
+          loggers.translation('warn', '[updateContent] Featured alt baseline not recorded', {
+            resourceId,
+            error: baselineError instanceof Error ? baselineError.message : String(baselineError),
           });
         }
       }

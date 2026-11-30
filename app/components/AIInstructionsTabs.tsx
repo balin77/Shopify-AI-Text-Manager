@@ -831,6 +831,9 @@ export function AIInstructionsTabs({
                             {autoTranslateRetrySummary.exhaustedItems.map((item) => (
                               <Text key={item.resourceId} as="p" variant="bodySm" tone="critical">
                                 {item.resourceTitle || item.resourceId}
+                                {item.resourceType === 'MediaImage' || item.resourceId.endsWith('#featuredAlt')
+                                  ? ` ${t.settings.autoTranslateRetryAltSuffix || '(alt text)'}`
+                                  : ''}
                                 {item.lastError
                                   ? ` — ${
                                       // A managed-AI refusal carries its reason (`managed_ai_refused:<reason>`),

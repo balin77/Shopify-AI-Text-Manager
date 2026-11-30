@@ -78,10 +78,12 @@ vi.mock("~/services/translations/product-alt-repair.server", () => ({
 }));
 
 vi.mock("~/services/sync-utils", () => ({
-  fetchShopLocales: vi.fn(async () => []),
+  // A shop always has its primary locale: an EMPTY list is a failed lookup (M4).
+  fetchShopLocales: vi.fn(async () => [{ locale: "de", primary: true, published: true }]),
 }));
 
 import { handleUpdateProduct } from "../../app/actions/product/update.actions";
+import { repairChangedProductAlts } from "~/services/translations/product-alt-repair.server";
 import { reconcileAfterPrimarySave } from "~/services/translations/stale-translation-sync.server";
 import { fetchShopLocales } from "~/services/sync-utils";
 
@@ -106,6 +108,8 @@ interface WorldConfig {
   locales?: Array<{ locale: string; primary: boolean; published: boolean }>;
   /** Answer to the one-sided SEO read (getProductSeo); may throw. */
   seoRead?: () => any;
+  /** Answer to the productUpdate mutation (default: accepted, product echoed). */
+  productUpdate?: () => any;
 }
 
 function installAdmin(config: WorldConfig = {}) {
@@ -192,6 +196,7 @@ function installAdmin(config: WorldConfig = {}) {
     }
     if (query.includes("updateProduct")) {
       calls.push({ kind: "productUpdate", variables });
+      if (config.productUpdate) return answer(config.productUpdate());
       return answer({
         data: {
           productUpdate: {
@@ -521,6 +526,21 @@ describe("updateImageAltTexts -- foreign alt translations", () => {
     expect(marked.some((id) => id !== PRODUCT)).toBe(true);
   });
 
+  it("the marks this save sets are keys a running alt repair of that image WATCHES - so the hand-written alt supersedes it", async () => {
+    const { altRepairLocks } = await import("~/services/translations/translation-locks.shared");
+    marked.length = 0;
+    const w = installAdmin();
+    makeDb();
+    await saveForeign(w.admin, { imageAltTexts: JSON.stringify({ 0: "Alt fr" }) });
+    // What a run covering this image observes per ENTRY: its resource id (the
+    // bare MediaImage GID the editor marks) and its per-medium key.
+    const locks = altRepairLocks(PRODUCT, [MEDIA]);
+    const observed = new Set([MEDIA, locks.entryLockOf(MEDIA)]);
+    expect(marked.some((id) => observed.has(id))).toBe(true);
+    // ...and it does not need the product-wide key to do so.
+    expect(observed.has(`${PRODUCT}#altText`)).toBe(false);
+  });
+
   it("an empty alt removes the translation and deletes the mirror row", async () => {
     const w = installAdmin();
     const db = makeDb();
@@ -678,7 +698,7 @@ describe("updatePrimaryProduct -- primary-change purge", () => {
       ] as any);
     });
     afterEach(() => {
-      vi.mocked(fetchShopLocales).mockResolvedValue([] as any);
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
     });
 
     it("names the editor fields of the keys the repair confirmed purged", async () => {
@@ -963,5 +983,126 @@ describe("one-sided SEO save (the other half is a passenger the server did not w
     const result = body(await savePrimary(w.admin, { seoTitle: "T", metaDescription: "D", changedFields: JSON.stringify(["seoTitle", "metaDescription"]) }));
     expect(result.success).toBe(true);
     expect(sentSeo(w)).toEqual({ title: "T", description: "D" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("H3 -- the alt repair runs for every alt that landed, whatever the product update answers", () => {
+  const altSave = (admin: any) =>
+    savePrimary(admin, {
+      title: "Shirt",
+      imageAltTexts: JSON.stringify({ 0: "Neuer Alt" }),
+      changedFields: JSON.stringify(["title"]),
+      changedAltTextIndices: JSON.stringify([0]),
+    });
+  const repairMock = repairChangedProductAlts as unknown as ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    repairMock.mockClear();
+    repairMock.mockResolvedValue({});
+  });
+
+  it("success: the repair runs exactly once (not duplicated by the fallback)", async () => {
+    const w = installAdmin();
+    makeDb();
+    await altSave(w.admin);
+    expect(w.of("updateMedia")).toHaveLength(1);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("M4: shop languages unreadable twice -> the save still succeeds and says the translations were not updated", async () => {
+    policy.autoTranslateExternalChanges = true;
+    vi.mocked(fetchShopLocales).mockClear();
+    vi.mocked(fetchShopLocales).mockRejectedValue(new Error("throttled"));
+    try {
+      const w = installAdmin();
+      makeDb();
+      const result = body(await altSave(w.admin));
+      expect(result.success).toBe(true);
+      expect(String(result.warning)).toMatch(/languages could not be read/);
+      expect(fetchShopLocales).toHaveBeenCalledTimes(2);
+    } finally {
+      policy.autoTranslateExternalChanges = false;
+      vi.mocked(fetchShopLocales).mockReset();
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
+    }
+  });
+
+  it("C7: an aborted update with unreadable shop languages tells the merchant too, and titles the retry row with the product name", async () => {
+    policy.autoTranslateExternalChanges = true;
+    vi.mocked(fetchShopLocales).mockReset();
+    vi.mocked(fetchShopLocales).mockRejectedValue(new Error("throttled"));
+    try {
+      const w = installAdmin({ productUpdate: () => ({ data: { productUpdate: { product: null, userErrors: [{ message: "Handle is invalid" }] } } }) });
+      makeDb();
+      const result = body(await altSave(w.admin));
+      expect(result.success).toBe(false);
+      expect(result.altLocalesUnreadable).toBe("queued");
+    } finally {
+      policy.autoTranslateExternalChanges = false;
+      vi.mocked(fetchShopLocales).mockReset();
+      vi.mocked(fetchShopLocales).mockResolvedValue([{ locale: "de", primary: true, published: true }] as any);
+    }
+  });
+
+  it.each([
+    ["userErrors", { data: { productUpdate: { product: null, userErrors: [{ message: "Handle is invalid" }] } } }],
+    ["a schema error", { errors: [{ message: "Field not defined" }], data: null }],
+    ["an empty answer", { data: {} }],
+    ["no echoed product", { data: { productUpdate: { product: null, userErrors: [] } } }],
+  ])("an aborted product update (%s) still repairs the alt that was written", async (_name, answer) => {
+    const w = installAdmin({ productUpdate: () => answer });
+    makeDb();
+    repairMock.mockResolvedValue({ taskId: "task-alt" });
+    const result = body(await altSave(w.admin));
+    expect(result.success).toBe(false);
+    expect(w.of("updateMedia")).toHaveLength(1);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+    const call = repairMock.mock.calls[0][0] as any;
+    expect(call.productId).toBe(PRODUCT);
+    // the alt Shopify ECHOED (the mock answers "x"), not the one that was sent
+    expect(call.changes).toEqual([{ imageId: "img-1", mediaId: MEDIA, alt: "x" }]);
+    // the page's watcher gets the run's task id even though the save failed
+    expect(result.retranslationTaskIds).toContain("task-alt");
+  });
+
+  it("M5: an image the CACHE does not know (no mediaId on its row) is repaired with the GID Shopify's media list gave", async () => {
+    const w = installAdmin();
+    makeDb([{ id: "img-1", mediaId: null }]);
+    await altSave(w.admin);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+    const call = repairMock.mock.calls[0][0] as any;
+    // The write addressed MEDIA (Shopify's own list, by index); so does the repair.
+    expect(call.changes).toEqual([{ imageId: "img-1", mediaId: MEDIA, alt: "x" }]);
+  });
+
+  it("M5: an image with NO cache row at all is repaired too (no cache id, the Shopify GID)", async () => {
+    const w = installAdmin();
+    makeDb([]);
+    await altSave(w.admin);
+    expect(repairMock).toHaveBeenCalledTimes(1);
+    const call = repairMock.mock.calls[0][0] as any;
+    expect(call.changes).toEqual([{ imageId: "", mediaId: MEDIA, alt: "x" }]);
+  });
+
+  it("an alt whose own write FAILED is not repaired, even when the product update aborts", async () => {
+    const w = installAdmin({ productUpdate: () => ({ data: { productUpdate: { product: null, userErrors: [{ message: "x" }] } } }) });
+    makeDb([{ id: "img-1", mediaId: MEDIA }]);
+    // index 5 has no image at all: its write fails, so nothing landed
+    await savePrimary(w.admin, {
+      title: "Shirt",
+      imageAltTexts: JSON.stringify({ 5: "x" }),
+      changedFields: JSON.stringify(["title"]),
+      changedAltTextIndices: JSON.stringify([5]),
+    });
+    expect(repairMock).not.toHaveBeenCalled();
+  });
+
+  it("a repair that throws never changes the save's own answer", async () => {
+    const w = installAdmin({ productUpdate: () => ({ data: {} }) });
+    makeDb();
+    repairMock.mockRejectedValue(new Error("boom"));
+    const result = body(await altSave(w.admin));
+    expect(result.success).toBe(false);
   });
 });

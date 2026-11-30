@@ -27,15 +27,22 @@
  *    shows it: work that is given up on is REPORTED, never deleted silently.
  *  - A new failure of the same resource resets the count. It describes a newer
  *    text, and the two attempts belong to that text.
- *  - Content surfaces only (Product, Collection, Page, Article, Blog,
- *    ShopPolicy — the resource's own `translatableResource`). The other
- *    surfaces the repair covers (metafields, option values, alt texts, theme
- *    content, menus, metaobject fields) carry a mirror, a lock and a prompt
- *    shape that are not serialisable into a row; a failure there keeps its old
- *    behaviour (the Task row, and the next change event). Stated, not hidden.
+ *  - Content surfaces (Product, Collection, Page, Article, Blog, ShopPolicy —
+ *    the resource's own `translatableResource`) AND the three ALT-TEXT
+ *    surfaces: a product medium and a library file (row id = the MediaImage
+ *    GID) and a collection's/article's featured image (row id =
+ *    `<parent GID>#featuredAlt`). One row per Shopify resource, pairs
+ *    `(alt, locale)`; the mirror, the lock and the value prompt are REBUILT at
+ *    retry time from the id (ProductImage row present => product mirror, else
+ *    the library mirror). The other surfaces the repair covers (metafields,
+ *    option values, theme content, menus, metaobject fields) carry a mirror, a
+ *    lock and a prompt shape that are not serialisable into a row; a failure
+ *    there keeps its old behaviour (the Task row, and the next change event).
+ *    Stated, not hidden.
  */
 
 import { logger } from "../../utils/logger.server";
+import { ALL_LOCALES, expandWildcardPairs } from "./shop-locales-resilient.server";
 
 export const MAX_RETRY_ATTEMPTS = 2;
 
@@ -83,6 +90,12 @@ export const RETRYABLE_RESOURCE_TYPES: ReadonlySet<string> = new Set([
   "Article",
   "Blog",
   "ShopPolicy",
+  // ALT-TEXT rows (one row per Shopify resource, see `retryAutoTranslation`):
+  // a product/library medium's alt is a row on the MediaImage GID; a
+  // collection's/article's featured alt rides on `<parent GID>#featuredAlt`
+  // with the PARENT's type, because its own GID cannot be derived from the
+  // parent. The pairs are always key "alt".
+  "MediaImage",
 ]);
 
 export type RetryReason = "limit" | "failed";
@@ -430,17 +443,70 @@ export async function processTranslationRetries(
   const published = new Set(params.foreignLocales);
 
   for (const row of rows) {
-    // A locale the shop no longer publishes is owed nothing.
-    const pairs = retryPairsOf(row.pairs).filter((pair) => published.has(pair.locale));
-    if (pairs.length === 0) {
-      await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
-      stats.settled++;
+    // One row's DB trouble must not end the loop for the rows behind it.
+    let pairs: RetryPair[];
+    try {
+      // A WILDCARD pair (the work was recorded while the shop's languages could
+      // not be read, shop-locales-resilient.server.ts) becomes one pair per
+      // foreign locale HERE, in the stored row too: the settle step works as a
+      // difference against what the row holds, so the row must hold exactly what
+      // the retry is handed. The row is read FRESH and written with a
+      // compare-and-swap on the pairs read: a run that appended pairs meanwhile
+      // (a webhook) is never overwritten, the expansion is redone on them. The
+      // sweep's locale list comes from a SUCCESSFUL read, so an empty one is a
+      // single-language shop and a wildcard row owes nothing.
+      let stored = retryPairsOf(row.pairs);
+      let done: "settled" | "postponed" | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const fresh = attempt === 0 ? row : await db.autoTranslateRetry.findUnique({ where: { id: row.id } });
+        if (!fresh) {
+          done = "settled";
+          break;
+        }
+        stored = retryPairsOf(fresh.pairs);
+        if (!stored.some((pair) => pair.locale === ALL_LOCALES)) break;
+        const expanded = expandWildcardPairs(stored, params.foreignLocales);
+        if (!expanded) {
+          await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
+          done = "settled";
+          break;
+        }
+        const { count } = await db.autoTranslateRetry.updateMany({
+          where: { id: row.id, pairs: { equals: stored as unknown as object } },
+          data: { pairs: expanded as unknown as object },
+        });
+        if (count === 1) {
+          stored = expanded;
+          break;
+        }
+        if (attempt === 2) {
+          done = "postponed";
+        }
+      }
+      if (done) {
+        stats[done]++;
+        continue;
+      }
+      // A locale the shop no longer publishes is owed nothing.
+      pairs = stored.filter((pair) => published.has(pair.locale));
+      if (pairs.length === 0) {
+        await db.autoTranslateRetry.delete({ where: { id: row.id } }).catch(() => undefined);
+        stats.settled++;
+        continue;
+      }
+      await db.autoTranslateRetry.update({
+        where: { id: row.id },
+        data: { status: "running", attempts: { increment: 1 }, startedAt: new Date() },
+      });
+    } catch (error: unknown) {
+      logger.warn("[TranslationRetry] Could not prepare a retry row - skipped", {
+        context: "TranslationRetry",
+        shop: params.shop,
+        resourceId: row.resourceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       continue;
     }
-    await db.autoTranslateRetry.update({
-      where: { id: row.id },
-      data: { status: "running", attempts: { increment: 1 }, startedAt: new Date() },
-    });
     try {
       const outcome = await retry({
         client: params.client,

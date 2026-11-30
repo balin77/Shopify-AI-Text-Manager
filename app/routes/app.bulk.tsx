@@ -494,8 +494,11 @@ export const action = async ({ request }: ActionFunctionArgs): Promise<DataRespo
   // Phase 4b: the published foreign locales are the target set for the
   // primary-save stale-translation invalidation (cached read).
   const { getCachedShopLocales } = await import("../utils/shop-locales-cache.server");
-  const shopLocalesForSave = await getCachedShopLocales(admin, shop).catch(() => []);
-  const foreignLocales = translationForeignLocales(shopLocalesForSave);
+  // `[]` is a FAILED lookup (foreign-locales.server.ts); a 401 is rethrown by
+  // the cache on purpose, so there is no catch here.
+  const shopLocalesForSave = await getCachedShopLocales(admin, shop);
+  const { foreignLocalesForBulkSave } = await import("../services/bulk-editor/foreign-locales.server");
+  const foreignLocales = await foreignLocalesForBulkSave(db, shop, shopLocalesForSave);
   // The source language of the auto-translation's value prompts (option names,
   // metafield values, alt texts). A failed lookup answers [] — never a wrong
   // locale — and those surfaces then follow the stored deletion answer.

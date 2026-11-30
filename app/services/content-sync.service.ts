@@ -11,7 +11,7 @@ import type { Prisma } from '@prisma/client';
 import { logger } from '~/utils/logger.server';
 import { isTranslationRecentlySaved } from '~/utils/translation-save-lock.server';
 import { featuredAltLockId, marketLayerLockId } from '~/services/translations/translation-locks.shared';
-import { translationForeignLocales } from '~/services/translations/stale-translations.shared';
+import { translationForeignLocales, holdProvenMoveDigests } from '~/services/translations/stale-translations.shared';
 import type { ShopifyGraphQLClient, ShopLocale, GraphQLEdge, ResolvedTranslation, ProgressCallback, PrimaryContentMap } from './sync-types';
 import type { MarketInfo } from '~/types/content-editor.types';
 import { fetchShopLocales, fetchAllTranslations, fetchShopMarkets, translationWriteScope } from './sync-utils';
@@ -193,6 +193,11 @@ export class ContentSyncService {
 
       // 3b. Fetch collection image alt-text translations (separate Shopify resource type).
       // The CollectionImage GID uses the image's OWN id, not the parent collection id.
+      // The image's own read, kept for the featured-alt reconciliation below:
+      // its rows, its `translatableContent` (alt + digest) and whether the read
+      // happened at all (a throw is NOT "no translations").
+      const imagePrimary: PrimaryContentMap = {};
+      let imageRows: ResolvedTranslation[] | null = null;
       if (collectionData.image?.id) {
         const imageResourceId = collectionData.image.id;
         try {
@@ -202,12 +207,13 @@ export class ContentSyncService {
             "Collection", // Store under Collection resourceType with the parent's resourceId
             markets,
             failedMarketIds,
-            undefined,
+            imagePrimary,
             // Its OWN set: a failed alt read keeps only that locale's
             // `image_alt_text` rows — the parent's own fields were read fine
             // and are refreshed as usual.
             imageAltFailedLocales
           );
+          imageRows = imageTranslations;
           // Remap: store with key "image_alt_text" and use the collection's resourceId
           for (const t of imageTranslations) {
             if (t.key === 'alt') {
@@ -258,12 +264,71 @@ export class ContentSyncService {
           foreignLocales: translationForeignLocales(locales),
           unreadLocales: [...failedGlobalLocales],
         });
+        await this.reconcileFeaturedAlt({
+          parentId: collectionId,
+          parentType: "Collection",
+          parentTitle: collectionData.title,
+          imageId: collectionData.image?.id,
+          imageRows,
+          imagePrimary,
+          locales,
+          unreadLocales: [...imageAltFailedLocales],
+          failedMarketIds: [...failedMarketIds],
+        });
       }
 
       logger.debug(`[ContentSync] Successfully synced collection: ${collectionId}`);
     } catch (error) {
       logger.error(`[ContentSync] Error syncing collection ${collectionId}:`, error);
       throw error;
+    }
+  }
+
+  /**
+   * The featured-image alt of a collection / article is reconciled beside the
+   * parent's own fields (change events only): Shopify keeps its translations on
+   * the image's own GID, so the parent's reconciliation never sees an alt edited
+   * in the Shopify admin, by another app or by an import. Same repair, brake,
+   * daily limit and lock as every other surface — see `reconcileFeaturedAlt`.
+   *
+   * Left alone (nothing judged, no baseline written) when there is no image,
+   * when the image read as a whole failed (no rows at all is not "no
+   * translations") and when the shop has no primary locale to translate from.
+   * Best-effort: the cache is already written.
+   */
+  private async reconcileFeaturedAlt(params: {
+    parentId: string;
+    parentType: "Collection" | "Article";
+    parentTitle?: string;
+    imageId?: string | null;
+    imageRows: ResolvedTranslation[] | null;
+    imagePrimary: PrimaryContentMap;
+    locales: Array<{ locale: string; primary?: boolean; published?: boolean }>;
+    unreadLocales: string[];
+    failedMarketIds?: string[];
+  }): Promise<void> {
+    if (!params.imageId || params.imageRows === null) return;
+    try {
+      const sourceLocale = params.locales.find((l) => l.primary)?.locale;
+      const { reconcileFeaturedAlt } = await import("./translations/stale-translation-sync.server");
+      await reconcileFeaturedAlt({
+        client: this.admin,
+        shop: this.shop,
+        parentId: params.parentId,
+        parentType: params.parentType,
+        imageId: params.imageId,
+        ...(params.parentTitle ? { parentTitle: params.parentTitle } : {}),
+        rows: params.imageRows,
+        primaryContent: params.imagePrimary,
+        foreignLocales: translationForeignLocales(params.locales),
+        unreadLocales: [...new Set(params.unreadLocales)],
+        ...(params.failedMarketIds?.length ? { failedMarketIds: params.failedMarketIds } : {}),
+        ...(sourceLocale ? { sourceLocale } : {}),
+      });
+    } catch (error) {
+      logger.warn(`[ContentSync] Featured alt reconciliation failed for ${params.parentId}`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -283,10 +348,11 @@ export class ContentSyncService {
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: collectionId },
+        // ...and the featured alt's own row (`<id>#featuredAlt`).
+        where: { shop: this.shop, resourceId: { in: [collectionId, `${collectionId}#featuredAlt`] } },
       }),
       db.autoTranslateRetry.deleteMany({
-        where: { shop: this.shop, resourceId: collectionId },
+        where: { shop: this.shop, resourceId: { in: [collectionId, `${collectionId}#featuredAlt`] } },
       }),
       db.collection.deleteMany({
         where: { shop: this.shop, id: collectionId },
@@ -350,6 +416,11 @@ export class ContentSyncService {
 
       // 3b. Fetch article image alt-text translations (separate Shopify resource type).
       // The ArticleImage GID uses the image's OWN id, not the parent article id.
+      // The image's own read, kept for the featured-alt reconciliation below:
+      // its rows, its `translatableContent` (alt + digest) and whether the read
+      // happened at all (a throw is NOT "no translations").
+      const imagePrimary: PrimaryContentMap = {};
+      let imageRows: ResolvedTranslation[] | null = null;
       if (articleData.image?.id) {
         const imageResourceId = articleData.image.id;
         try {
@@ -359,12 +430,13 @@ export class ContentSyncService {
             "Article",
             markets,
             failedMarketIds,
-            undefined,
+            imagePrimary,
             // Its OWN set: a failed alt read keeps only that locale's
             // `image_alt_text` rows — the parent's own fields were read fine
             // and are refreshed as usual.
             imageAltFailedLocales
           );
+          imageRows = imageTranslations;
           for (const t of imageTranslations) {
             if (t.key === 'alt') {
               allTranslations.push({
@@ -389,7 +461,15 @@ export class ContentSyncService {
           )
         : {};
       const effectiveMarkets = markets.filter((m) => !failedMarketIds.has(m.id));
-      await this.saveArticleToDatabase(articleData, allTranslations, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales);
+      // A sync that does not reconcile must not consume the digest evidence the
+      // drift sweep compares against (articles have no webhook): the save holds
+      // proven rows' digests (holdProvenMoveDigests) inside its transaction.
+      // The featured image's alt rows come after the article's own and are not
+      // swept, so only the first `ownTranslations.length` rows are judged.
+      const holdDigests = options.reconcileTranslations
+        ? undefined
+        : { primaryContent, ownCount: ownTranslations.length };
+      await this.saveArticleToDatabase(articleData, allTranslations, forceSync, effectiveMarkets, failedGlobalLocales, imageAltFailedLocales, holdDigests);
 
       // 5. Stale-translation reconciliation (change events only) — best-effort.
       if (options.reconcileTranslations) {
@@ -412,6 +492,17 @@ export class ContentSyncService {
           // A locale whose read FAILED is not an empty one — see unreadLocales.
           foreignLocales: translationForeignLocales(locales),
           unreadLocales: [...failedGlobalLocales],
+        });
+        await this.reconcileFeaturedAlt({
+          parentId: articleId,
+          parentType: "Article",
+          parentTitle: articleData.title,
+          imageId: articleData.image?.id,
+          imageRows,
+          imagePrimary,
+          locales,
+          unreadLocales: [...imageAltFailedLocales],
+          failedMarketIds: [...failedMarketIds],
         });
       }
 
@@ -438,10 +529,11 @@ export class ContentSyncService {
       }),
       // The stale-translation gate's primary baseline — polymorphic, no FK.
       db.primaryDigestBaseline.deleteMany({
-        where: { shop: this.shop, resourceId: articleId },
+        // ...and the featured alt's own row (`<id>#featuredAlt`).
+        where: { shop: this.shop, resourceId: { in: [articleId, `${articleId}#featuredAlt`] } },
       }),
       db.autoTranslateRetry.deleteMany({
-        where: { shop: this.shop, resourceId: articleId },
+        where: { shop: this.shop, resourceId: { in: [articleId, `${articleId}#featuredAlt`] } },
       }),
       db.article.deleteMany({
         where: { shop: this.shop, id: articleId },
@@ -687,7 +779,7 @@ export class ContentSyncService {
     logger.debug(`[ContentSync] ✓ Transaction completed successfully for collection ${collectionData.id}`);
   }
 
-  private async saveArticleToDatabase(articleData: ShopifyArticleData, translations: ResolvedTranslation[], forceSync = false, markets: MarketInfo[] = [], failedGlobalLocales?: ReadonlySet<string>, imageAltFailedLocales?: ReadonlySet<string>) {
+  private async saveArticleToDatabase(articleData: ShopifyArticleData, translations: ResolvedTranslation[], forceSync = false, markets: MarketInfo[] = [], failedGlobalLocales?: ReadonlySet<string>, imageAltFailedLocales?: ReadonlySet<string>, holdDigests?: { primaryContent: PrimaryContentMap; ownCount: number }) {
     const { db } = await import("../db.server");
 
     logger.debug(`[ContentSync] Saving article to database: ${articleData.id}`);
@@ -769,6 +861,26 @@ export class ContentSyncService {
       ) {
         logger.info(`[ContentSync] Skipping translation sync for article - recently saved by user`, { articleId: articleData.id });
       } else {
+        // Held digests (see holdDigests): read in THIS transaction, before the
+        // delete below removes the rows they live on.
+        let rowsToInsert = validTranslations;
+        if (holdDigests) {
+          const held = await (await import("./translations/stale-translation-sync.server")).loadDigestsToHold(
+            this.shop,
+            articleData.id,
+            "Article",
+            tx,
+          );
+          const own = new Set(translations.slice(0, holdDigests.ownCount));
+          const heldOwn = holdProvenMoveDigests(
+            validTranslations.filter((t) => own.has(t)),
+            held,
+            holdDigests.primaryContent,
+          );
+          const heldIter = heldOwn[Symbol.iterator]();
+          rowsToInsert = validTranslations.map((t) => (own.has(t) ? (heldIter.next().value as typeof t) : t));
+        }
+
         // Delete old translations — SCOPED to the layers this run actually
         // fetched (global + listed markets); see saveCollectionToDatabase.
         await tx.contentTranslation.deleteMany({
@@ -784,9 +896,9 @@ export class ContentSyncService {
         });
 
         // Insert new translations
-        if (validTranslations.length > 0) {
+        if (rowsToInsert.length > 0) {
           await tx.contentTranslation.createMany({
-            data: validTranslations.map(t => ({
+            data: rowsToInsert.map(t => ({
               shop: this.shop,
               resourceId: articleData.id,
               resourceType: "Article",
@@ -957,11 +1069,12 @@ export class ContentSyncService {
             where: { shop: this.shop, resourceType: "Article", resourceId: { in: staleIds } },
           });
           // FK-less like the translations (CLAUDE.md, PrimaryDigestBaseline).
+          const withAlt = [...staleIds, ...staleIds.map((id: string) => `${id}#featuredAlt`)];
           await tx.primaryDigestBaseline.deleteMany({
-            where: { shop: this.shop, resourceId: { in: staleIds } },
+            where: { shop: this.shop, resourceId: { in: withAlt } },
           });
           await tx.autoTranslateRetry.deleteMany({
-            where: { shop: this.shop, resourceId: { in: staleIds } },
+            where: { shop: this.shop, resourceId: { in: withAlt } },
           });
         }
         return { deleted: del.count };

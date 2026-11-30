@@ -166,8 +166,9 @@ export function translationWriteScope(
  *   API error would wipe that market's rows without recreating them.
  * @param primaryContentOut - OUT param: filled with the resource's CURRENT
  *   primary values + digests (`translatableContent`). Shopify only lists keys
- *   that HAVE a value, so an absent key means the merchant cleared that field
- *   — which is what the stale-translation reconciliation reads it for
+ *   that HAVE a value - or, MEASURED 2026-11-30, lists a cleared one with
+ *   `value: ""` and the digest of the empty string; an absent key and an empty
+ *   value both read as cleared — which is what the stale-translation reconciliation reads it for
  *   (services/translations/stale-translations.shared.ts).
  * @param failedGlobalLocales - OUT param: the locales whose GLOBAL read failed
  *   (an error, a null resource, a throw). The global twin of

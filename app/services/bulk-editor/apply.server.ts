@@ -649,6 +649,46 @@ interface InvalidateOptions {
    * A multi-line, list or rich-text value comes back from the generic value
    * prompt corrupted (CLAUDE.md), so its type decides. Default: yes. */
   retranslatable?: (key: string) => boolean;
+  /** An image alt: what this save WROTE, handed to the repair as the value its
+   *  read-back must show (M3 - a lagging read is waited for, not translated). */
+  expectedAlt?: string;
+  /** A sub-resource: what this save WROTE, so the own-save baseline is recorded only if the read-back shows it. */
+  expectedValue?: string;
+}
+
+/**
+ * `removeAndVerifyAcrossLocales` for the §6.6 sweeps, with its `userErrors`
+ * logged. ONE call carries every changed key.
+ *
+ * MEASURED 2026-11-30 (CP_MESSBERICHT_2026-11-30.md, B6, API 2026-07):
+ * `translationsRemove` never refuses a key or a locale. A key with no
+ * translation, an unknown key (even next to a real one) and an unknown locale
+ * ("xx") all answer `userErrors: []` and `translations: null` (not `[]`), with
+ * no `field` and no index. So there is no error that names a key, and the
+ * earlier second call for "the keys that were neither named nor echoed" could
+ * never fire: it is removed (and `estimateCalls` no longer charges it). The
+ * flip side, stated: a typo in a key is silently accepted and removes nothing,
+ * so only the ECHO says what was really removed. A userError is still logged
+ * (a later API version may add refusals). Never throws more than the helper it
+ * wraps.
+ */
+async function removeAcrossLocalesResilient(
+  gateway: PersistDeps["gateway"],
+  resourceId: string,
+  keys: string[],
+  locales: string[],
+): Promise<Set<string>> {
+  const first = await removeAndVerifyAcrossLocales(gateway, resourceId, keys, locales, "");
+  const confirmed = new Set(first.confirmedPairs);
+  if (first.userErrors.length > 0) {
+    logger.warn("[BULK] translationsRemove answered userErrors", {
+      context: "Bulk",
+      resourceId,
+      keys,
+      errors: first.userErrors.map((e) => e.message).slice(0, 5),
+    });
+  }
+  return confirmed;
 }
 
 async function invalidateStaleForeignTranslations(
@@ -686,6 +726,20 @@ async function invalidateStaleForeignTranslations(
   // exactly what this surface did before.
   if (deps.policy.autoTranslateExternalChanges) {
     if (collectRepairForKeys(deps, rowType, resourceId, keys, opts)) return;
+    // Refused for an option, option value or metafield (the group cap, or no
+    // primary locale): the text this save wrote still has to reach the
+    // sub-resource baseline, or the `products/update` webhook of this very save
+    // proves our own change and starts the translation the cap refused.
+    if (resourceTypeOverride) {
+      try {
+        const { recordOwnSubResourceBaselines } = await import("../translations/stale-translation-sync.server");
+        if (opts.expectedValue !== undefined) {
+          await recordOwnSubResourceBaselines(gateway, shop, [{ id: resourceId, expected: opts.expectedValue }]);
+        }
+      } catch {
+        // best-effort
+      }
+    }
     // Refused (the group cap). Everything else falls back to the deletion,
     // but a `handle` the merchant opted into re-translating does NOT: it is
     // the one key whose stale translation is still a WORKING URL, and the
@@ -705,7 +759,7 @@ async function invalidateStaleForeignTranslations(
   // branch was unreachable on a shop with the deletion switched off — the one
   // surface where the switch would have done nothing at all.
   if (rowType === "image" && !resourceTypeOverride) {
-    await invalidateStaleImageAltTranslations(deps, resourceId);
+    await invalidateStaleImageAltTranslations(deps, resourceId, opts.expectedAlt);
     return;
   }
   if (!mayPurge) return;
@@ -729,31 +783,22 @@ async function invalidateStaleForeignTranslations(
   }
 
   try {
-    // Which (locale, key) GLOBAL foreign rows actually exist — skip Shopify
-    // entirely when there is nothing to invalidate (the common case on shops
-    // that never translated this field).
-    const existing = isMetaobject
-      ? await db.metaobjectTranslation.findMany({
-          where: { shop, metaobjectId: resourceId, marketId: "", key: { in: keys }, locale: { in: foreignLocales } },
-          select: { key: true, locale: true },
-        })
-      : await db.contentTranslation.findMany({
-          where: {
-            shop,
-            resourceType: contentResourceType,
-            resourceId,
-            marketId: "",
-            key: { in: keys },
-            locale: { in: foreignLocales },
-          },
-          select: { key: true, locale: true },
-        });
-    if (existing.length === 0) return;
-
-    const presentLocales = [...new Set(existing.map((e) => e.locale))];
-    const presentKeys = [...new Set(existing.map((e) => e.key))];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, resourceId, presentKeys, presentLocales, "");
+    // EVERY foreign locale (published AND unpublished: `foreignLocales` is
+    // `translationForeignLocales`), never only the ones the local mirror holds
+    // a row for (M6 of docs/reviews/AUTO_TRANSLATION_GAPS.md): a translation
+    // written in the Shopify admin, by another app or an importer has no mirror
+    // row, and used to survive this save. ONE `translationsRemove` carries all
+    // keys x all locales, so the call count equals what the mirror-driven
+    // lookup cost (one per resource) -- it is just no longer skipped when the
+    // mirror is empty. The echo says what Shopify REALLY deleted; a locale that
+    // held nothing echoes nothing and is not an error (this sweep reports no
+    // per-locale failure; an unconfirmed pair only leaves a stale LOCAL row the
+    // next sync corrects). `estimateCalls` charges the call.
+    const presentLocales = [...foreignLocales];
+    const presentKeys = [...keys];
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, resourceId, presentKeys, presentLocales);
     if (confirmedPairs.size === 0) return;
+    const existing = presentLocales.flatMap((locale) => presentKeys.map((key) => ({ locale, key })));
 
     // Delete ONLY the rows Shopify confirmed removed, grouped per locale to
     // keep the DB round-trips down.
@@ -798,7 +843,11 @@ async function invalidateStaleForeignTranslations(
  * (the primary write already succeeded, so a failure here logs and keeps the
  * stale rows rather than failing the cell).
  */
-async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: string): Promise<void> {
+async function invalidateStaleImageAltTranslations(
+  deps: PersistDeps,
+  mediaId: string,
+  expectedAlt?: string,
+): Promise<void> {
   const { db, gateway, foreignLocales } = deps;
   markDigestsStale(deps, mediaId);
   const autoTranslate = deps.policy.autoTranslateExternalChanges;
@@ -820,7 +869,14 @@ async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: s
     // No primary locale ⇒ no source language for the value prompt ⇒ the
     // deletion stands (see collectRepairForKeys).
     if (autoTranslate && deps.primaryLocale) {
-      const entries = [{ resourceId: mediaId, resourceType: "MediaImage", key: "alt" }];
+      const entries = [
+        {
+          resourceId: mediaId,
+          resourceType: "MediaImage",
+          key: "alt",
+          ...(expectedAlt !== undefined ? { expectedValue: expectedAlt } : {}),
+        },
+      ];
       const collected = cacheRow
         ? collectBulkRepair(deps.repairPlan, {
             surface: "productImageAlt",
@@ -835,6 +891,20 @@ async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: s
             entries,
           });
       if (collected) return;
+    }
+    // Auto-translate is on but no repair run was taken (the group cap, or no
+    // primary locale): the alt this save wrote still has to reach the baseline,
+    // or the `products/update` webhook of this very save proves our own change
+    // and starts the translation the cap refused.
+    if (autoTranslate) {
+      try {
+        const { recordOwnMediaAltBaselines } = await import("../translations/stale-translation-sync.server");
+        await recordOwnMediaAltBaselines(gateway, deps.shop, [
+          { mediaId, ...(expectedAlt !== undefined ? { expected: expectedAlt } : {}) },
+        ]);
+      } catch {
+        // best-effort
+      }
     }
     if (!deps.purgeStaleSubResourceTranslations) return;
 
@@ -855,33 +925,12 @@ async function invalidateStaleImageAltTranslations(deps: PersistDeps, mediaId: s
       );
     }
 
-    // A product medium: the locales held on ANY product's cache row of this
-    // MediaImage (a shared file has one row per product, and the rows of one
-    // medium can disagree -- e.g. one product's row lost to a sync race), so
-    // no locale the clear below would reach is left out of the removal.
-    const existing = cacheId
-      ? await db.productImageAltTranslation.findMany({
-          where: {
-            image: { mediaId, product: { shop: deps.shop } },
-            marketId: "",
-            locale: { in: foreignLocales },
-          },
-          select: { locale: true },
-        })
-      : await db.contentTranslation.findMany({
-          where: {
-            shop: deps.shop,
-            resourceType: "MediaImage",
-            resourceId: mediaId,
-            marketId: "",
-            locale: { in: foreignLocales },
-          },
-          select: { locale: true },
-        });
-    if (existing.length === 0) return;
-
-    const locales = [...new Set(existing.map((e) => e.locale))];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, mediaId, ["alt"], locales, "");
+    // EVERY foreign locale, not only those the mirror holds a row for (M6 of
+    // docs/reviews/AUTO_TRANSLATION_GAPS.md): one call carries them all and the
+    // echo says which really held a translation. Every product's row of a
+    // shared medium is cleaned below through `mirrorProductMediaAlt`.
+    const locales = [...foreignLocales];
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, mediaId, ["alt"], locales);
     const confirmedLocales = locales.filter((locale) =>
       confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`),
     );
@@ -1269,16 +1318,26 @@ async function persistProductBaseFields(
     // otherwise leave the product cached as a member of NOTHING while the save
     // reports success — and the picker would then render that as a confident
     // "in no collections".
-    if (membership) {
-      await db.$transaction(async (tx) => {
-        await tx.product.update({ where: { shop_id: { shop, id } }, data: dbData });
-        await tx.productCollection.deleteMany({ where: { shop, productId: id } });
-        if (membership.rows.length > 0) {
-          await tx.productCollection.createMany({ data: membership.rows, skipDuplicates: true });
-        }
-      });
-    } else {
-      await db.product.update({ where: { shop_id: { shop, id } }, data: dbData });
+    // The cache mirror can fail after Shopify CONFIRMED the write (a product
+    // sync recreating the row at that moment). The invalidation / repair and
+    // the redirect hang on the confirmed write, so they run regardless and the
+    // mirror's error is re-thrown afterwards (M9 of
+    // docs/reviews/AUTO_TRANSLATION_GAPS.md).
+    let mirrorError: unknown = null;
+    try {
+      if (membership) {
+        await db.$transaction(async (tx) => {
+          await tx.product.update({ where: { shop_id: { shop, id } }, data: dbData });
+          await tx.productCollection.deleteMany({ where: { shop, productId: id } });
+          if (membership.rows.length > 0) {
+            await tx.productCollection.createMany({ data: membership.rows, skipDuplicates: true });
+          }
+        });
+      } else {
+        await db.product.update({ where: { shop_id: { shop, id } }, data: dbData });
+      }
+    } catch (err: unknown) {
+      mirrorError = err;
     }
 
     // Phase 4b: the changed primary fields' foreign translations are now stale.
@@ -1287,6 +1346,7 @@ async function persistProductBaseFields(
     // §Phase 3.3 — only now, with the write confirmed: a redirect to a handle
     // Shopify never stored would point the old URL at a 404.
     await finishBulkHandleRedirect(capturedHandle, echoedProduct?.handle ?? fields.handle, group, deps);
+    if (mirrorError) throw mirrorError;
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     // productUpdate is one atomic mutation over every base cell — attribute
@@ -1424,37 +1484,47 @@ async function persistProductMetafields(
           failures.push(failureOf(group, "Shopify confirmed the metafield, but its cache row belongs to another shop.", entry.columnId));
           continue;
         }
-        if (existingMetafield) {
-          await db.productMetafield.update({
-            where: { id: echo.id },
-            data: { value: echo.value, type: echo.type },
+        // The cache mirror may fail after Shopify CONFIRMED the write; the
+        // invalidation below hangs on the confirmed write (M9 of
+        // docs/reviews/AUTO_TRANSLATION_GAPS.md), the failure is still reported.
+        try {
+          if (existingMetafield) {
+            await db.productMetafield.update({
+              where: { id: echo.id },
+              data: { value: echo.value, type: echo.type },
+            });
+          } else {
+            await db.productMetafield.create({
+              data: {
+                id: echo.id,
+                productId,
+                namespace: echo.namespace,
+                key: echo.key,
+                value: echo.value,
+                type: echo.type,
+              },
+            });
+          }
+          // A CLEARED SLOT of this namespace/key (product-metafields.shared.ts)
+          // has a real row again and goes, or the editor's card shows the
+          // field twice.
+          await dropSupersededMetafieldSlots(db, {
+            shop,
+            productId,
+            namespace: echo.namespace,
+            key: echo.key,
+            keepId: echo.id,
           });
-        } else {
-          await db.productMetafield.create({
-            data: {
-              id: echo.id,
-              productId,
-              namespace: echo.namespace,
-              key: echo.key,
-              value: echo.value,
-              type: echo.type,
-            },
-          });
+        } catch (mirrorErr: unknown) {
+          failures.push(
+            failureOf(group, mirrorErr instanceof Error ? mirrorErr.message : String(mirrorErr), entry.columnId),
+          );
         }
-        // A CLEARED SLOT of this namespace/key (product-metafields.shared.ts)
-        // has a real row again and goes, or the editor's card shows the
-        // field twice.
-        await dropSupersededMetafieldSlots(db, {
-          shop,
-          productId,
-          namespace: echo.namespace,
-          key: echo.key,
-          keepId: echo.id,
-        });
         // The metafield's own foreign translations are now stale (§6.6) — they
         // live on the METAFIELD gid, so they need their own invalidation.
         await invalidateStaleForeignTranslations(deps, "product", echo.id, ["value"], {
           resourceTypeOverride: "Metafield",
+          expectedValue: echo.value,
           // The RUN belongs to the product, not to this metafield.
           ownerId: group.rowId,
           // Only a single-line text survives the generic value prompt — a
@@ -1684,8 +1754,16 @@ async function persistProductOptions(
           }),
         );
       }
+      // A failing cache mirror (a product sync recreating the rows) must not
+      // skip the invalidation below: it hangs on the CONFIRMED Shopify write
+      // (M9 of docs/reviews/AUTO_TRANSLATION_GAPS.md). Re-thrown afterwards.
+      let optionMirrorError: unknown = null;
       if (Object.keys(dbData).length > 0) {
-        await db.productOption.update({ where: { id: option.id }, data: dbData });
+        try {
+          await db.productOption.update({ where: { id: option.id }, data: dbData });
+        } catch (mirrorErr: unknown) {
+          optionMirrorError = mirrorErr;
+        }
       }
 
       // §6.6: a renamed option (or option value) makes ITS OWN foreign
@@ -1694,15 +1772,18 @@ async function persistProductOptions(
       if (optionInput.name !== undefined) {
         await invalidateStaleForeignTranslations(deps, "product", option.id, ["name"], {
           resourceTypeOverride: "ProductOption",
+          expectedValue: optionInput.name,
           ownerId: group.rowId,
         });
       }
       for (const update of valueUpdates ?? []) {
         await invalidateStaleForeignTranslations(deps, "product", update.id, ["name"], {
           resourceTypeOverride: "ProductOptionValue",
+          expectedValue: update.name,
           ownerId: group.rowId,
         });
       }
+      if (optionMirrorError) throw optionMirrorError;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       for (const columnId of validColumnIds) failures.push(failureOf(group, message, columnId));
@@ -1839,6 +1920,26 @@ async function writeFileAltText(
   }
 }
 
+/**
+ * Runs the §6.6 alt invalidation / repair after a CONFIRMED Shopify alt write
+ * and never lets its failure (or the cache mirror's) hide it. The invalidation
+ * itself is best-effort and logs; this wrapper only guarantees the call is not
+ * skipped by an earlier cache failure and cannot throw into the cell result.
+ */
+async function invalidateAfterConfirmedWrite(deps: PersistDeps, mediaId: string, expectedAlt?: string): Promise<void> {
+  try {
+    await invalidateStaleForeignTranslations(deps, "image", mediaId, ["alt"], {
+      ...(expectedAlt !== undefined ? { expectedAlt } : {}),
+    });
+  } catch (err: unknown) {
+    logger.warn("[BULK] Alt invalidation threw after a confirmed write — stale rows kept", {
+      context: "Bulk",
+      resourceId: mediaId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 async function persistProductImageAlt(
   group: BulkDiffRowGroup,
   cells: ProductCellGroups,
@@ -1886,13 +1987,16 @@ async function persistProductImageAlt(
       where: { shop_id: { shop, id: productId } },
       data: { featuredImageAlt: imageAlt.value },
     });
-    // §6.6: the alt's foreign translations are stale now — the same
-    // invalidation the image ROW path and the single editor perform, so the
-    // medium behaves identically no matter which grid edited it.
-    await invalidateStaleForeignTranslations(deps, "image", image.mediaId, ["alt"]);
   } catch (err: unknown) {
     fail(err instanceof Error ? err.message : String(err));
   }
+  // §6.6: the alt's foreign translations are stale now — the same invalidation
+  // the image ROW path and the single editor perform, so the medium behaves
+  // identically no matter which grid edited it. It hangs on the CONFIRMED
+  // Shopify write above, never on the cache mirror: a concurrent product sync
+  // recreates the ProductImage rows, the mirror update can then fail, and the
+  // repair must still run (the translations of the OLD alt are live).
+  await invalidateAfterConfirmedWrite(deps, image.mediaId, imageAlt.value);
   return failures;
 }
 
@@ -2024,8 +2128,6 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
           where: { shop_id: { shop, id: group.rowId } },
           data: { altText: value },
         });
-        // §6.6: the alt's foreign translations are stale now.
-        await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"]);
       } catch (err: unknown) {
         failures.push(
           failureOf(
@@ -2035,6 +2137,9 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
           ),
         );
       }
+      // §6.6: the alt's foreign translations are stale now — independent of
+      // the cache mirror above (the Shopify write is confirmed).
+      await invalidateAfterConfirmedWrite(deps, group.rowId, value);
     }
     return failures;
   }
@@ -2068,8 +2173,6 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
           .update({ where: { shop_id: { shop, id: image.productId } }, data: { featuredImageAlt: value } })
           .catch(() => undefined);
       }
-      // §6.6: the alt's foreign translations are now stale.
-      await invalidateStaleForeignTranslations(deps, "image", group.rowId, ["alt"]);
     } catch (err: unknown) {
       failures.push(
         failureOf(
@@ -2079,6 +2182,10 @@ async function persistImageRow(group: BulkDiffRowGroup, deps: PersistDeps): Prom
         ),
       );
     }
+    // §6.6: the alt's foreign translations are now stale — hung on the
+    // confirmed Shopify write, not on the mirror above (M9 of
+    // docs/reviews/AUTO_TRANSLATION_GAPS.md).
+    await invalidateAfterConfirmedWrite(deps, group.rowId, value);
   }
   return failures;
 }
@@ -2338,6 +2445,12 @@ async function persistSingleMutationRow(
   // so the stored value is the only safe basis for both the cache mirror and
   // the redirect target.
   let echoedResource: EchoedResourceAttributes | null = null;
+  // The cache mirror of the confirmed write, run AFTER the switch: a mirror
+  // that fails (a product sync recreating the row at that moment) must not
+  // skip the §6.6 invalidation / repair, which hangs on the CONFIRMED Shopify
+  // write alone (M9 of docs/reviews/AUTO_TRANSLATION_GAPS.md). Its error is
+  // re-thrown at the end, so the cell failure is reported exactly as before.
+  let mirrorWrite: (() => Promise<unknown>) | null = null;
 
   switch (type) {
     case "collection": {
@@ -2368,7 +2481,7 @@ async function persistSingleMutationRow(
         ...(fields.imageAltText !== undefined ? { image: { altText: fields.imageAltText } } : {}),
         ...attributes,
       });
-      await db.collection.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
+      mirrorWrite = () => db.collection.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
       break;
     }
     case "page": {
@@ -2380,7 +2493,7 @@ async function persistSingleMutationRow(
         ...(fields.seoDescription !== undefined ? { seoDescription: fields.seoDescription } : {}),
         ...attributes,
       });
-      await db.page.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
+      mirrorWrite = () => db.page.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
       break;
     }
     case "article": {
@@ -2398,7 +2511,7 @@ async function persistSingleMutationRow(
         ...(fields.imageAltText !== undefined ? { image: { altText: fields.imageAltText } } : {}),
         ...attributes,
       });
-      await db.article.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
+      mirrorWrite = () => db.article.update({ where: { shop_id: { shop, id } }, data: withEchoedValues() });
       break;
     }
     case "blog": {
@@ -2436,10 +2549,12 @@ async function persistSingleMutationRow(
         throw new Error("This policy is not in the local cache — resync content first.");
       }
       await contentService.updateShopPolicy(policy.type, fields.body);
-      await db.shopPolicy.update({
-        where: { shop_id: { shop, id } },
-        data: { body: fields.body, lastSyncedAt: new Date() },
-      });
+      const policyBody = fields.body;
+      mirrorWrite = () =>
+        db.shopPolicy.update({
+          where: { shop_id: { shop, id } },
+          data: { body: policyBody, lastSyncedAt: new Date() },
+        });
       break;
     }
     default: {
@@ -2450,7 +2565,15 @@ async function persistSingleMutationRow(
     }
   }
 
-  // Reached only on a successful write (every branch throws on failure).
+  // Reached only on a successful Shopify write (every branch throws on failure).
+  let mirrorError: unknown = null;
+  if (mirrorWrite) {
+    try {
+      await (mirrorWrite as () => Promise<unknown>)();
+    } catch (err: unknown) {
+      mirrorError = err;
+    }
+  }
   // Phase 4b: invalidate the changed primary fields' now-stale foreign
   // translations. Columns are keyed `field.<name>` in the universe.
   await invalidateStaleForeignTranslations(
@@ -2464,7 +2587,7 @@ async function persistSingleMutationRow(
   // reach either half (§6.6 still applies: a changed primary makes the
   // existing translations stale).
   if (fields.imageAltText !== undefined && (type === "collection" || type === "article")) {
-    await invalidateStaleFeaturedImageAltTranslations(deps, type, id);
+    await invalidateStaleFeaturedImageAltTranslations(deps, type, id, fields.imageAltText);
   }
 
   // §Phase 3.3 — the write is confirmed (every branch above throws otherwise),
@@ -2499,6 +2622,9 @@ async function persistSingleMutationRow(
     });
   }
 
+  // The Shopify write succeeded and its follow-ups ran; a failed cache mirror
+  // is still reported as the row's failure (the caller words it).
+  if (mirrorError) throw mirrorError;
   // The row itself succeeded; these are the individual cells that were refused
   // before the mutation ran.
   return attributeFailures;
@@ -2513,6 +2639,7 @@ async function invalidateStaleFeaturedImageAltTranslations(
   deps: PersistDeps,
   rowType: BulkRowType,
   parentId: string,
+  expectedAlt?: string,
 ): Promise<void> {
   const { db, shop, gateway, foreignLocales } = deps;
   // The featured alt's digest lives on the IMAGE resource, which this save has
@@ -2540,7 +2667,14 @@ async function invalidateStaleFeaturedImageAltTranslations(
           surface: "featuredAlt",
           ownerId: parentId,
           rowType,
-          entries: [{ resourceId: imageResourceId, resourceType: "MediaImage", key: "alt" }],
+          entries: [
+            {
+              resourceId: imageResourceId,
+              resourceType: "MediaImage",
+              key: "alt",
+              ...(typeof expectedAlt === "string" ? { expectedValue: expectedAlt } : {}),
+            },
+          ],
         })
       ) {
         return;
@@ -2573,24 +2707,12 @@ async function invalidateStaleFeaturedImageAltTranslations(
   }
 
   try {
-    // Only touch Shopify when there is actually something to invalidate — the
-    // common case is a shop that never translated this alt text.
-    const existing = await db.contentTranslation.findMany({
-      where: {
-        shop,
-        resourceId: parentId,
-        resourceType,
-        key: "image_alt_text",
-        marketId: "",
-        locale: { in: foreignLocales },
-      },
-      select: { locale: true },
-    });
-    if (existing.length === 0) return;
+    // EVERY foreign locale, not only those the mirror holds a row for (M6 of
+    // docs/reviews/AUTO_TRANSLATION_GAPS.md); the echo says what existed.
     const imageResourceId = await fetchFeaturedImageId(deps, rowType, parentId);
     if (!imageResourceId) return;
-    const locales = [...new Set(existing.map((row) => row.locale))];
-    const { confirmedPairs } = await removeAndVerifyAcrossLocales(gateway, imageResourceId, ["alt"], locales, "");
+    const locales = [...foreignLocales];
+    const confirmedPairs = await removeAcrossLocalesResilient(gateway, imageResourceId, ["alt"], locales);
     const confirmed = locales.filter((locale) => confirmedPairs.has(`${locale}${LOCALE_KEY_SEP}alt`));
     if (confirmed.length === 0) return;
     await db.contentTranslation.deleteMany({

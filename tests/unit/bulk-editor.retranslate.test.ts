@@ -6,6 +6,7 @@ import {
 } from "~/services/bulk-editor/retranslate.server";
 import {
   altTextLockId,
+  mediaAltLockId,
   subResourceLockId,
 } from "~/services/translations/translation-locks.shared";
 
@@ -205,8 +206,10 @@ const reconcileAfterPrimarySave = vi.fn(async (_params: Record<string, unknown>)
 let mirrorRows: unknown[] = [{ resourceId: "x", locale: LOCALE, key: "value" }];
 const fakeMirror = (kind: string) => ({ kind, existing: async () => mirrorRows });
 
+const recordOwnMediaAltBaselines = vi.fn(async (..._args: unknown[]) => undefined);
 vi.mock("~/services/translations/stale-translation-sync.server", () => ({
   reconcileAfterPrimarySave: (params: Record<string, unknown>) => reconcileAfterPrimarySave(params),
+  recordOwnMediaAltBaselines: (...args: unknown[]) => recordOwnMediaAltBaselines(...args),
   contentTranslationMirror: () => fakeMirror("content"),
   metaobjectTranslationMirror: () => fakeMirror("metaobject"),
   productImageAltMirror: () => fakeMirror("productImageAlt"),
@@ -606,7 +609,54 @@ describe("applyBulkDiff with auto-translate on", () => {
 
     expect(reconcileAfterPrimarySave).toHaveBeenCalledTimes(1);
     const call = reconcileAfterPrimarySave.mock.calls[0][0] as Record<string, unknown>;
-    expect(call).toMatchObject({ resourceId: PRODUCT_ID, lockId: altTextLockId(PRODUCT_ID) });
+    // M1: a PRIVATE run key, never the product-wide altTextLockId a later save
+    // of ANOTHER image would move; the image's own per-medium key is marked
+    // with the claim and watched per entry.
+    expect(call).toMatchObject({ resourceId: PRODUCT_ID });
+    // M3: what the save WROTE rides along, so a read-back that lags is waited
+    // for (and retried later) instead of translating the old text.
+    expect(call.changed).toEqual([
+      expect.objectContaining({ resourceId: MEDIA, key: "alt", expectedValue: "Blaue Vase" }),
+    ]);
+    expect(call.lockId).toMatch(new RegExp(`^${altTextLockId(PRODUCT_ID)}:run:`));
+    expect(call.alsoMark).toEqual(expect.arrayContaining([mediaAltLockId(PRODUCT_ID, MEDIA)]));
+    expect((call.entryLockOf as (id: string) => string)(MEDIA)).toBe(mediaAltLockId(PRODUCT_ID, MEDIA));
+  });
+
+  it("an alt write whose repair is NOT taken (no primary locale / cap) still records its digest in the baseline", async () => {
+    const MEDIA = "gid://shopify/MediaImage/8";
+    const { admin } = mockAdmin((query, variables) => {
+      if (query.includes("productUpdateMedia(")) {
+        const media = (variables?.media ?? []) as { id: string; alt?: string }[];
+        return { data: { productUpdateMedia: { media: media.map((m) => ({ id: m.id, alt: m.alt ?? "" })), mediaUserErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query.slice(0, 60)}`);
+    });
+    const db = mockDb();
+    (db as Record<string, unknown>).productImage = {
+      findFirst: vi.fn(async () => ({ id: "img-row-1", productId: PRODUCT_ID, mediaId: MEDIA, position: 1 })),
+      update: vi.fn(async () => ({})),
+    };
+    recordOwnMediaAltBaselines.mockClear();
+    reconcileAfterPrimarySave.mockClear();
+    await applyBulkDiff(
+      {
+        db: db as never,
+        shop: SHOP,
+        admin: admin as never,
+        columnsByType: columnsFor([]),
+        foreignLocales: [LOCALE],
+        // no primary locale: the group is not collected
+        autoHandleRedirect: false,
+      },
+      [
+        { rowId: MEDIA, rowType: "image", locale: "", marketId: "", columnId: IMAGE_ROW_ALT_COLUMN_ID, value: "Gelbe Vase" } as BulkDiffEntry,
+      ],
+    );
+    expect(reconcileAfterPrimarySave).not.toHaveBeenCalled();
+    expect(recordOwnMediaAltBaselines).toHaveBeenCalledWith(expect.anything(), SHOP, [
+      { mediaId: MEDIA, expected: "Gelbe Vase" },
+    ]);
   });
 
   it("does NOT record a MARKET write — that would silence the repair for the global row", async () => {

@@ -656,6 +656,8 @@ export const de = {
     altTextSavePartialItem: "Änderungen gespeichert, aber der Alt-Text des Bildes ({failedImages}) konnte nicht auf Shopify gespeichert werden. Bitte versuche es erneut.",
     altTextNeedsPrimary: "Der Alt-Text von Bild {failedImages} wurde nicht gespeichert: Shopify bietet für dieses Bild keinen Alt-Text in der Hauptsprache zum Übersetzen an – meist hat es dort noch keinen. Trage dort einen ein und speichere ihn (hast du das gerade getan, versuche es in einem Moment erneut) – danach kann er übersetzt werden.",
     altTextImageMissing: "Der Alt-Text von Bild {failedImages} wurde nicht gespeichert: Das Bild wurde auf Shopify nicht mehr gefunden. Lade den Eintrag neu und prüfe, ob das Bild noch vorhanden ist.",
+    altLocalesUnreadableQueued: "Die Bildtexte wurden gespeichert, aber die Sprachen deines Shops konnten nicht gelesen werden, daher wurden ihre Übersetzungen nicht aktualisiert. Die automatische Übersetzung steht auf der Wiederholungsliste und läuft heute Nacht erneut; bis dahin können veraltete Übersetzungen online bleiben.",
+    altLocalesUnreadableNotRemoved: "Die Bildtexte wurden gespeichert, aber die Sprachen deines Shops konnten nicht gelesen werden, daher wurden die veralteten Übersetzungen nicht entfernt. Sie können noch bei Shopify sichtbar sein – bitte speichere erneut.",
     unconfirmedFieldsWarning: "Shopify hat das Speichern nicht bestätigt: {fields}. Diese Felder wurden NICHT gespeichert – dein Text steht noch in den Feldern, bitte versuche es erneut.",
     unconfirmedFieldsWarningLeft: "Shopify hat das Speichern nicht bestätigt: {fields}. Diese Felder wurden NICHT gespeichert – bitte öffne das Produkt und versuche es erneut.",
     skippedFieldsSamePrimary: "Nicht gespeichert: {fields} ist identisch mit der Hauptsprache. Eine übersetzte URL braucht einen anderen Wert.",
@@ -1284,6 +1286,7 @@ export const de = {
     autoTranslateDailyLimitPlaceholder: "Keine Grenze",
     autoTranslateDailyLimitInvalid: "Eine ganze Zahl ab 1 — oder leer für keine Grenze.",
     autoTranslateRetrySummary: "Wiederholungsliste: {pending} wartend, {exhausted} endgültig fehlgeschlagen.",
+    autoTranslateRetryAltSuffix: "(Alt-Text)",
     autoTranslateRetryErrors: {
       not_delivered: "Die KI-Übersetzung kam nicht zustande.",
       could_not_start: "Der Übersetzungslauf konnte nicht starten.",
@@ -2462,6 +2465,8 @@ export const de = {
         "Die andere Hälfte des SEO-Texts (Titel oder Beschreibung) konnte nicht aus Shopify gelesen werden, deshalb wurde nichts gespeichert. Dein Text bleibt erhalten – bitte versuche es nochmals.",
       translationsNotMirrored:
         "{count} Übersetzung(en) wurden bei Shopify gespeichert, konnten aber nicht in den Cache dieser App geschrieben werden — lade den Eintrag neu, damit sie hier erscheinen.",
+      translationRepairIncomplete:
+        "Die automatische Übersetzung konnte für {count} Feld(er) nicht ausgeführt werden, weil der geänderte Text nicht von Shopify gelesen werden konnte. Die bisherigen Übersetzungen wurden nicht gelöscht, sind aber möglicherweise veraltet — speichere den Eintrag nochmals oder lade ihn neu.",
       autoTranslateDailyLimit:
         "Automatische Erstübersetzungen für heute pausiert: Dein Tageslimit von {cap} Einträgen ist erreicht, {count} weitere Einträge stehen auf der Wiederholungsliste und werden in der nächtlichen Wiederholung übersetzt, sobald das Limit es zulässt.",
       batchSubmitRefused:

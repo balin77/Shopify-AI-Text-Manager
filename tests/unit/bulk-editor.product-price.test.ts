@@ -276,8 +276,9 @@ describe("estimateCalls", () => {
       [entry("field.title", "New"), entry(VAR_PRICE_COLUMN_ID, "9.90")],
       columns,
     );
-    // One productUpdate + one productVariantsBulkUpdate.
-    expect(calls).toBe(2);
+    // One productUpdate + one productVariantsBulkUpdate + one invalidation of
+    // the title's foreign translations.
+    expect(calls).toBe(3);
   });
 });
 

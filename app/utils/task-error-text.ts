@@ -78,6 +78,8 @@ const FALLBACK: Record<string, string> = {
     "{count} translation(s) were saved on Shopify but could not be written to this app's cache — reload the item to see them here.",
   seoOtherHalfUnreadable:
     "The other half of the SEO text (title or description) could not be read from Shopify, so nothing was saved. Your text is kept - please try again.",
+  translationRepairIncomplete:
+    "The automatic translation could not be carried out for {count} field(s) because the changed text could not be read from Shopify. Existing translations were not deleted but may be out of date — save the item again or reload it.",
   translationsNoneUsable: "The automatic re-translation produced no usable translation.",
   managedAiBudgetExceeded:
     "The AI volume included in your plan is used up for this period. Nothing was changed — your translations were left as they are.",
@@ -246,6 +248,14 @@ export function taskErrorText(raw: string | null | undefined, t: any): string | 
       const missed = count(parts[1]);
       if (missed === null) return neutral();
       return fill(phrase(t, "handleRedirectsMissing"), { count: missed });
+    }
+    // A repair that could not be carried out (the changed text could not be
+    // read back, or the repair threw before it started) on a surface no retry
+    // row can rebuild: `<count>`. Nothing was deleted.
+    case "translation_repair_incomplete": {
+      const owed = count(parts[1]);
+      if (owed === null) return neutral();
+      return fill(phrase(t, "translationRepairIncomplete"), { count: owed });
     }
     case "translations_not_mirrored": {
       const missed = count(parts[1]);

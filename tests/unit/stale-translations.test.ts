@@ -92,6 +92,26 @@ describe("findStaleTranslations — the digest gate", () => {
     expect(stale[0]).toMatchObject({ key: "meta_description", reason: "primary-empty", primaryValue: "" });
   });
 
+  it("flags a cleared field Shopify still LISTS with an empty value and the digest of the empty string (MEASURED 2026-11-30)", () => {
+    // CP_MESSBERICHT_2026-11-30.md: `{ key, value: "", digest: sha256("") }`, not an absent key.
+    const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const content = { title: { value: "Box", digest: NEW }, meta_description: { value: "", digest: emptySha } };
+    const stale = findStaleTranslations(
+      [translation({ key: "meta_description", outdated: false })],
+      content,
+      moved,
+      { fillLocales: ["fr", "de", "it"], previousPrimaryDigests: { meta_description: OLD } },
+    );
+    expect(stale).toHaveLength(1);
+    expect(stale[0]).toMatchObject({ key: "meta_description", reason: "primary-empty", primaryValue: "" });
+    // An empty source is never FILLED into a language and never moves the second entrance.
+    expect(stale.some((s) => s.filled)).toBe(false);
+    expect(primaryBaselineMovedKeys(content, { meta_description: OLD })).toEqual([]);
+    // ... and it is a removal, never a translation.
+    const parts = partitionStaleTranslations(stale, true);
+    expect(parts.retranslate ?? []).toEqual([]);
+  });
+
   it("treats a whitespace-only primary value as cleared", () => {
     const stale = findStaleTranslations(
       [translation({ outdated: false })],

@@ -163,8 +163,11 @@ describe("mergeAltLayerFallback (the one rule behind all four readers)", () => {
   });
 });
 
-describe("isLibraryOnlyMedia needs an explicit library kind", () => {
-  it.each([["unknown", false], ["product", false], ["stale-value", false], ["theme", true], ["unused", true]])(
+// L2: the media sync only ever assigns product / metaobject / unknown, so an
+// explicit-kind rule left every file that is not product media (all "unknown")
+// on neither repair path. Everything but "product" is a library file.
+describe("isLibraryOnlyMedia: every usage kind but product is a library file", () => {
+  it.each([["unknown", true], ["product", false], ["stale-value", true], ["metaobject", true], ["theme", true], ["unused", true]])(
     "usageKind %s",
     async (kind, expected) => {
       const { isLibraryOnlyMedia } = await import("~/services/translations/library-alt-repair.server");

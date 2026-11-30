@@ -331,8 +331,9 @@ describe('ProductSyncService', () => {
       });
       // The stale-translation gate's primary baseline is polymorphic and
       // FK-less too, so the same delete has to take it.
+      // (plus the baseline rows of its media and sub-resources, collected first)
       expect(mockDb.primaryDigestBaseline.deleteMany).toHaveBeenCalledWith({
-        where: { shop: testShop, resourceId: productId },
+        where: { shop: testShop, resourceId: { in: [productId] } },
       });
     });
   });
