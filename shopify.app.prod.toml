@@ -15,6 +15,21 @@ url = "https://contentpilotai.up.railway.app/proxy"
 prefix = "apps"
 subpath = "contentpilot"
 
+[network_access]
+# Every external origin the storefront code (theme app extension) loads from or
+# sends requests to. Required by Shopify for apps that run on the online store
+# (theme app extension, app proxy, write_themes); without it deploys are rejected.
+# Not listed, per Shopify's rules: the app proxy (/apps/contentpilot/*, through
+# which the extension reaches our backend) and the extension's own assets, both
+# served by Shopify. schema.org URLs in the JSON-LD are text, not requests.
+allowed_sources = [
+  "https://www.youtube.com",          # video embeds (variant gallery, localized media)
+  "https://www.youtube-nocookie.com", # privacy-mode YouTube embeds (localized media)
+  "https://img.youtube.com",          # YouTube thumbnails
+  "https://player.vimeo.com",         # Vimeo embeds
+  "https://www.gstatic.com",          # model-viewer Draco / Basis decoders for compressed 3D models
+]
+
 [auth]
 redirect_urls = [
   "https://contentpilotai.up.railway.app/auth/callback",
