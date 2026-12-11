@@ -169,6 +169,13 @@ describe('OpenAI parameters follow the MODEL family', () => {
     ['gpt-5-mini', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
     ['gpt-5', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
     ['gpt-5-nano-2025-08-07', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
+    // gpt-5-nano's successor: reasoning, rejects `minimal`, asked for `none`.
+    ['gpt-6-luna', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    ['gpt-6-luna-2026-06-11', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    ['GPT-6-Luna', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    // Other gpt-6 models: reasoning parameters, their own default effort.
+    ['gpt-6.1-terra', { max_completion_tokens: 8192 }],
+    ['gpt-6-luna-mini', { max_completion_tokens: 8192 }],
     // Not a reasoning model — the effort parameter is not its to take.
     ['gpt-5-chat-latest', { max_completion_tokens: 8192 }],
     // Later releases changed the accepted efforts; their own default stands.
@@ -183,14 +190,17 @@ describe('OpenAI parameters follow the MODEL family', () => {
     expect(openAiChatParams(model, 8192)).toEqual(expected);
   });
 
-  it('the OpenAI branch sends them — and no max_tokens or temperature to gpt-5', async () => {
+  it('the OpenAI branch sends them — and no max_tokens or temperature to a reasoning model', async () => {
     openaiCreate.mockResolvedValue(nanoAnswer());
     const { service } = managedService();
     await internals(service).replayRequest('p');
 
     const body = openaiCreate.mock.calls[0][0];
+    // The service is configured with gpt-5-nano, shut down 2026-12-11: it is
+    // sent as its successor, with the successor's parameters.
+    expect(body.model).toBe('gpt-6-luna');
     expect(body.max_completion_tokens).toBe(8192);
-    expect(body.reasoning_effort).toBe('minimal');
+    expect(body.reasoning_effort).toBe('none');
     expect(body).not.toHaveProperty('max_tokens');
     expect(body).not.toHaveProperty('temperature');
   });

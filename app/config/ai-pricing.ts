@@ -72,7 +72,11 @@ function price(usdIn: number, usdOut: number): ModelPrice {
  */
 export const MODEL_PRICING: Record<AIProvider, Record<string, ModelPrice>> = {
   openai: {
+    // gpt-5-nano was shut down on 2026-12-11; its entry stays so that usage
+    // rows recorded under it keep their price. gpt-6-luna is the successor
+    // OpenAI names, pinned as MANAGED_AI_MODEL since then.
     "gpt-5-nano": price(0.05, 0.4),
+    "gpt-6-luna": price(0.1, 0.5),
     "gpt-5-mini": price(0.25, 2.0),
     "gpt-4o-mini": price(0.15, 0.6),
     "gpt-4o": price(2.5, 10.0),

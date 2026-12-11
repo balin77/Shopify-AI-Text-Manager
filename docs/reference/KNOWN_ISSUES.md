@@ -156,6 +156,7 @@ Dieses Repo ist öffentlich: Sicherheitsrelevante Details gehören nicht in dies
 
 ## Bekannt: Server und Betrieb
 
+- `gpt-5-mini` und `gpt-5` hat OpenAI am 2026-12-11 zusammen mit `gpt-5-nano` abgeschaltet. Nur `gpt-5-nano` wird auf seinen Nachfolger umgeleitet (`gpt-6-luna`). Ein Händler mit eigenem OpenAI-Schlüssel, der `gpt-5-mini` oder `gpt-5` gewählt hat, bekommt bei jedem Aufruf einen 404, bis er in den Einstellungen ein anderes Modell wählt. Die Nachfolger (`gpt-6.1-terra`, `gpt-6.2-sol`) sind in `ai-pricing.ts` noch nicht eingetragen und kosten deutlich mehr.
 - Ob ein Abbruch durch den Railway-Proxy weitergereicht wird, ist nicht geprüft.
 - Nach einem Datenbankausfall von über 10 Minuten kann eine laufende Konvertierung fälschlich geschlossen werden.
 - Die 90-Tage-Annahme beim Keep-alive sollte Mitte Januar 2027 geprüft werden.
@@ -196,6 +197,7 @@ Dieses Repo ist öffentlich: Sicherheitsrelevante Details gehören nicht in dies
 
 ## Bekannt: Tests
 
+- Die Tests der enthaltenen KI (Marge, Probierkontingent, Zugangsdaten, Zähler) rechnen noch mit `gpt-5-nano` als festem Modell. Für `gpt-6-luna` gibt es keinen eigenen Margentest; bei ihm kostet das Probierkontingent etwa 0.17 € statt 0.12 €, die Grenze von 0.375 € hält. `PRICES_CHECKED_ON` steht noch auf 2026-09-17.
 - Alt-Text-Tests können unter Last in das 10-Sekunden-Timeout laufen.
 - Ohne Tests: die Verdrahtung in `ItemSidebar`, `SettingsUsageLimitsTab` und der Namens-Cache in `TaxonomyField`.
 - Der Test «nothing is set after unmount» in `background-reads.test.tsx` prüft nur den Abbruch, nicht das, was sein Titel sagt.

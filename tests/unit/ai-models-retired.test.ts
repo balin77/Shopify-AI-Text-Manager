@@ -5,6 +5,8 @@ import { MODEL_PRICING } from '~/config/ai-pricing';
 describe('retired model ids', () => {
   it('a retired stored model resolves to its successor', () => {
     expect(resolveModelId('claude', 'claude-3-5-haiku-20241022')).toBe('claude-haiku-4-5');
+    expect(resolveModelId('openai', 'gpt-5-nano')).toBe('gpt-6-luna');
+    expect(resolveModelId('openai', 'gpt-5-nano-2025-08-07')).toBe('gpt-6-luna');
   });
 
   it('an unknown id passes through unchanged', () => {
