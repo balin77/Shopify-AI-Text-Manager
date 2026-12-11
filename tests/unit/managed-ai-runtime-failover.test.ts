@@ -169,6 +169,13 @@ describe('OpenAI parameters follow the MODEL family', () => {
     ['gpt-5-mini', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
     ['gpt-5', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
     ['gpt-5-nano-2025-08-07', { max_completion_tokens: 8192, reasoning_effort: 'minimal' }],
+    // gpt-5-nano's successor: reasoning, rejects `minimal`, asked for `none`.
+    ['gpt-6-luna', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    ['gpt-6-luna-2026-06-11', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    ['GPT-6-Luna', { max_completion_tokens: 8192, reasoning_effort: 'none' }],
+    // Other gpt-6 models: reasoning parameters, their own default effort.
+    ['gpt-6.1-terra', { max_completion_tokens: 8192 }],
+    ['gpt-6-luna-mini', { max_completion_tokens: 8192 }],
     // Not a reasoning model — the effort parameter is not its to take.
     ['gpt-5-chat-latest', { max_completion_tokens: 8192 }],
     // Later releases changed the accepted efforts; their own default stands.
