@@ -192,7 +192,7 @@ const CONSENTED_MANAGED_PROVIDERS = ['openai', 'claude'];
 // this list is metered at that provider's unknown-model CEILING — a guess,
 // and on the managed path a guess the budget is then enforced against.
 const PRICED_AI_MODELS = {
-  openai: ['gpt-5-nano', 'gpt-5-mini', 'gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo', 'o3-mini'],
+  openai: ['gpt-6-luna', 'gpt-5-nano', 'gpt-5-mini', 'gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo', 'o3-mini'],
   claude: [
     'claude-haiku-4-5',
     'claude-3-5-haiku-20241022',

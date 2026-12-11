@@ -150,7 +150,9 @@ export async function runManagedAiSmokeTest(): Promise<SmokeResult[]> {
           ? `🚨 Enthaltene KI: Das HAUPTMODELL ${result.provider}/${result.model} antwortet nicht.\n` +
               `Fehler: ${result.error}\n` +
               `Händler auf der enthaltenen KI laufen jetzt über den teureren Ausweichanbieter (solange dessen Budget reicht). ` +
-              `Ist das Modell abgeschaltet, in Railway MANAGED_AI_MODEL auf den Nachfolger setzen und neu deployen.`
+              `Ist das Modell abgeschaltet: den Nachfolger zuerst im Code eintragen (Preis in app/config/ai-pricing.ts, ` +
+              `scripts/validate-env.js, Parameter in openAiChatParams), das deployen, ` +
+              `und erst dann in Railway MANAGED_AI_MODEL umstellen — sonst startet die App nicht oder jeder Aufruf scheitert.`
           : `⚠️ Enthaltene KI: Der AUSWEICHANBIETER ${result.provider}/${result.model} antwortet nicht.\n` +
               `Fehler: ${result.error}\n` +
               `Das Hauptmodell läuft noch, aber ein Ausfall davon wäre jetzt ein Ausfall der enthaltenen KI. ` +

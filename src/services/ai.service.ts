@@ -287,19 +287,28 @@ class AIRequestTimeoutError extends Error {
  * releases changed the accepted effort values and already default to the
  * lowest, so guessing a value there is how a 400 comes back.
  *
+ * `gpt-6*` is a reasoning family too (measured 2026-12-11 on `gpt-6-luna`,
+ * the successor of `gpt-5-nano`: `max_tokens` and `temperature: 0.7` are a
+ * 400, `minimal` is not an accepted effort). `gpt-6-luna` is asked for `none`:
+ * at its default effort a short product text spent 64 reasoning tokens and
+ * more than twice the output, at `none` it spent 0 with the same translation.
+ * Other gpt-6 models keep their own default, for the same reason as gpt-5.x.
+ *
  * Every other model keeps `max_tokens`, byte-identical to before.
  */
 export function openAiChatParams(
   model: string,
   maxOutputTokens: number,
-): { max_tokens: number } | { max_completion_tokens: number; reasoning_effort?: 'minimal' } {
+): { max_tokens: number } | { max_completion_tokens: number; reasoning_effort?: 'minimal' | 'none' } {
   const id = (model || '').toLowerCase().trim();
-  const reasoningFamily = id.startsWith('gpt-5') || /^o\d/.test(id);
+  const reasoningFamily = id.startsWith('gpt-5') || id.startsWith('gpt-6') || /^o\d/.test(id);
   if (!reasoningFamily) return { max_tokens: maxOutputTokens };
-  const minimalEffort = /^gpt-5(-mini|-nano)?(-\d{4}-\d{2}-\d{2})?$/.test(id);
+  let effort: 'minimal' | 'none' | undefined;
+  if (/^gpt-5(-mini|-nano)?(-\d{4}-\d{2}-\d{2})?$/.test(id)) effort = 'minimal';
+  else if (/^gpt-6-luna(-\d{4}-\d{2}-\d{2})?$/.test(id)) effort = 'none';
   return {
     max_completion_tokens: maxOutputTokens,
-    ...(minimalEffort ? { reasoning_effort: 'minimal' as const } : {}),
+    ...(effort ? { reasoning_effort: effort } : {}),
   };
 }
 
