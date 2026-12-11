@@ -129,7 +129,8 @@ function masterCommitsMissingFromHead(cwd) {
     ['fetch', '--quiet', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
     { cwd, stdio: 'inherit', timeout: 60_000 },
   );
-  if (fetch.signal) return { containsMaster: 'interrupted', missing: [] };
+  // A timeout also kills git with a signal; that is "GitHub unreachable", not Ctrl-C.
+  if (fetch.signal && !fetch.error) return { containsMaster: 'interrupted', missing: [] };
   if (fetch.status !== 0) return { containsMaster: 'unknown', missing: [] };
   const log = spawnSync(
     'git',
@@ -153,7 +154,9 @@ async function preflight(passthrough) {
   const prod = Boolean(config && isProdConfig(config));
   let dirty = [];
   if (prod) {
-    const status = spawnSync('git', ['status', '--porcelain', '--', tomlFileForConfig(config), 'extensions/'], {
+    // Lower case: git pathspecs are case-sensitive, the file system here is not.
+    const tomlPath = tomlFileForConfig(config).toLowerCase();
+    const status = spawnSync('git', ['status', '--porcelain', '--', tomlPath, 'extensions/'], {
       cwd,
       encoding: 'utf8',
     });
