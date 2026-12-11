@@ -190,14 +190,17 @@ describe('OpenAI parameters follow the MODEL family', () => {
     expect(openAiChatParams(model, 8192)).toEqual(expected);
   });
 
-  it('the OpenAI branch sends them — and no max_tokens or temperature to gpt-5', async () => {
+  it('the OpenAI branch sends them — and no max_tokens or temperature to a reasoning model', async () => {
     openaiCreate.mockResolvedValue(nanoAnswer());
     const { service } = managedService();
     await internals(service).replayRequest('p');
 
     const body = openaiCreate.mock.calls[0][0];
+    // The service is configured with gpt-5-nano, shut down 2026-12-11: it is
+    // sent as its successor, with the successor's parameters.
+    expect(body.model).toBe('gpt-6-luna');
     expect(body.max_completion_tokens).toBe(8192);
-    expect(body.reasoning_effort).toBe('minimal');
+    expect(body.reasoning_effort).toBe('none');
     expect(body).not.toHaveProperty('max_tokens');
     expect(body).not.toHaveProperty('temperature');
   });

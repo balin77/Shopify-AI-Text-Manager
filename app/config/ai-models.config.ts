@@ -62,6 +62,14 @@ export const CURATED_MODELS: Record<AIProvider, ModelInfo[]> = {
  * retirement; an id missing from it simply passes through unchanged.
  */
 export const RETIRED_MODEL_REPLACEMENTS: Partial<Record<AIProvider, Record<string, string>>> = {
+  openai: {
+    // Shut down 2026-12-11; OpenAI names gpt-6-luna as the successor. Also
+    // covers a MANAGED_AI_MODEL still set to gpt-5-nano in some environment.
+    // (gpt-5-mini and gpt-5 went the same day; their successors, gpt-6.1-terra
+    // and gpt-6.2-sol, are not priced here yet, so they are not mapped.)
+    'gpt-5-nano': 'gpt-6-luna',
+    'gpt-5-nano-2025-08-07': 'gpt-6-luna',
+  },
   gemini: {
     'gemini-1.5-flash': 'gemini-2.0-flash',
     'gemini-1.5-pro': 'gemini-2.5-pro',
