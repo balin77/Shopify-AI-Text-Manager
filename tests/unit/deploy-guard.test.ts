@@ -67,7 +67,7 @@ describe("config names", () => {
     expect(tomlFileForConfig("my_dev")).toBe("shopify.app.my-dev.toml");
   });
   it("recognises prod however the CLI would resolve it", () => {
-    for (const name of ["prod", "Prod", "PROD", " prod", "prod!", "shopify.app.prod.toml"]) {
+    for (const name of ["prod", "Prod", "PROD", " prod", "prod!", "shopify.app.prod.toml", "shopify.app.PROD.toml"]) {
       expect(isProdConfig(name)).toBe(true);
     }
     expect(isProdConfig("dev")).toBe(false);

@@ -76,7 +76,9 @@ export function tomlFileForConfig(config) {
 
 /** True when the config resolves to the production TOML, however it was spelled. */
 export function isProdConfig(config) {
-  return tomlFileForConfig(config) === 'shopify.app.prod.toml';
+  // Case-insensitive: `-c shopify.app.PROD.toml` passes through the CLI
+  // unchanged and opens the prod TOML on Windows and macOS file systems.
+  return tomlFileForConfig(config).toLowerCase() === 'shopify.app.prod.toml';
 }
 
 /**

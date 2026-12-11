@@ -121,7 +121,7 @@ function runShopify(args) {
  * The explicit refspec updates origin/master even in a single-branch clone.
  *
  * @param {string} cwd  the app directory being deployed
- * @returns {{ containsMaster: 'yes' | 'no' | 'unknown', missing: string[] }}
+ * @returns {{ containsMaster: 'yes' | 'no' | 'unknown' | 'interrupted', missing: string[] }}
  */
 function masterCommitsMissingFromHead(cwd) {
   const fetch = spawnSync(
@@ -129,6 +129,7 @@ function masterCommitsMissingFromHead(cwd) {
     ['fetch', '--quiet', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
     { cwd, stdio: 'inherit', timeout: 60_000 },
   );
+  if (fetch.signal) return { containsMaster: 'interrupted', missing: [] };
   if (fetch.status !== 0) return { containsMaster: 'unknown', missing: [] };
   const log = spawnSync(
     'git',
@@ -140,8 +141,11 @@ function masterCommitsMissingFromHead(cwd) {
   return { containsMaster: missing.length === 0 ? 'yes' : 'no', missing };
 }
 
-/** Run the pre-flight checks of deploy-guard.mjs. Returns false when the deploy must stop. */
-function preflight(passthrough) {
+/** Let pending signal handlers run: Node delivers SIGINT only from the event loop. */
+const yieldToSignals = () => new Promise((resolveYield) => setImmediate(resolveYield));
+
+/** Run the pre-flight checks of deploy-guard.mjs. Resolves false when the deploy must stop. */
+async function preflight(passthrough) {
   const cwd = pathFromArgs(passthrough) || process.cwd();
   const config = configFromArgs(passthrough);
   const file = config ? join(cwd, tomlFileForConfig(config)) : null;
@@ -159,7 +163,8 @@ function preflight(passthrough) {
     ? masterCommitsMissingFromHead(cwd)
     : { containsMaster: null, missing: [] };
   // Ctrl-C during the fetch must stop the deploy, also with the override set.
-  if (signalled) {
+  await yieldToSignals();
+  if (signalled || containsMaster === 'interrupted') {
     console.error('\n[deploy-minified] interrupted before the deploy. Nothing was minified or deployed.\n');
     return false;
   }
@@ -175,7 +180,7 @@ function preflight(passthrough) {
 async function main() {
   const passthrough = process.argv.slice(2);
 
-  if (!preflight(passthrough)) return 1;
+  if (!(await preflight(passthrough))) return 1;
 
   const report = buildReport();
   if (report.blocks.length === 0) {
@@ -211,6 +216,12 @@ async function main() {
   try {
     for (const block of report.blocks) {
       if (block.minified !== block.original) writeFileSync(block.path, block.minified, 'utf8');
+    }
+    // A Ctrl-C between the checks and here stops before anything is released.
+    await yieldToSignals();
+    if (signalled) {
+      console.error('\n[deploy-minified] interrupted before the deploy. Nothing was deployed.\n');
+      return 130;
     }
     return await runShopify(passthrough);
   } finally {
