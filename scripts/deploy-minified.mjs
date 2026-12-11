@@ -21,14 +21,21 @@
  *   npm run deploy -- -c prod
  * Every argument is passed straight through to `shopify app deploy`.
  *
+ * Before anything is minified, deploy-guard.mjs checks that a config is named,
+ * that its TOML declares `[network_access] allowed_sources`, and that a prod
+ * deploy has every commit of origin/master: the CLI releases the whole app
+ * config from this checkout, so an older branch would roll the live app back.
+ *
  * Set SHOPIFY_CLI_BIN to override the executable (used by tooling/tests to
  * exercise the minify → restore cycle without releasing a version).
  *
  * All filesystem work is synchronous on purpose: the restore path has to be
  * safe to run from a signal handler and from `process.on('exit')`.
  */
-import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checkDeploy, configFromArgs, isProdConfig, pathFromArgs, tomlFileForConfig } from './deploy-guard.mjs';
 import {
   LIQUID_DIRS,
   LIQUID_LIMIT_BYTES,
@@ -104,8 +111,71 @@ function runShopify(args) {
   });
 }
 
+/**
+ * Fetch origin/master and list its commits whose change is not in HEAD.
+ * Compared by patch (`--cherry-pick`), not by ancestry: master's fixes reach
+ * develop as cherry-picks and master's "Merge develop into master" commits
+ * never do, so an ancestry check would refuse every deploy from develop.
+ * Merge commits are skipped; their content arrives through their parents.
+ *
+ * The explicit refspec updates origin/master even in a single-branch clone.
+ *
+ * @param {string} cwd  the app directory being deployed
+ * @returns {{ containsMaster: 'yes' | 'no' | 'unknown', missing: string[] }}
+ */
+function masterCommitsMissingFromHead(cwd) {
+  const fetch = spawnSync(
+    'git',
+    ['fetch', '--quiet', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
+    { cwd, stdio: 'inherit', timeout: 60_000 },
+  );
+  if (fetch.status !== 0) return { containsMaster: 'unknown', missing: [] };
+  const log = spawnSync(
+    'git',
+    ['log', '--oneline', '--no-merges', '--cherry-pick', '--right-only', 'HEAD...origin/master'],
+    { cwd, encoding: 'utf8' },
+  );
+  if (log.status !== 0) return { containsMaster: 'unknown', missing: [] };
+  const missing = log.stdout.split(/\r?\n/).filter(Boolean);
+  return { containsMaster: missing.length === 0 ? 'yes' : 'no', missing };
+}
+
+/** Run the pre-flight checks of deploy-guard.mjs. Returns false when the deploy must stop. */
+function preflight(passthrough) {
+  const cwd = pathFromArgs(passthrough) || process.cwd();
+  const config = configFromArgs(passthrough);
+  const file = config ? join(cwd, tomlFileForConfig(config)) : null;
+  const toml = file && existsSync(file) ? readFileSync(file, 'utf8') : null;
+  const prod = Boolean(config && isProdConfig(config));
+  let dirty = [];
+  if (prod) {
+    const status = spawnSync('git', ['status', '--porcelain', '--', tomlFileForConfig(config), 'extensions/'], {
+      cwd,
+      encoding: 'utf8',
+    });
+    dirty = status.status === 0 ? status.stdout.split(/\r?\n/).filter(Boolean) : ['(git status failed)'];
+  }
+  const { containsMaster, missing } = prod
+    ? masterCommitsMissingFromHead(cwd)
+    : { containsMaster: null, missing: [] };
+  // Ctrl-C during the fetch must stop the deploy, also with the override set.
+  if (signalled) {
+    console.error('\n[deploy-minified] interrupted before the deploy. Nothing was minified or deployed.\n');
+    return false;
+  }
+  const verdict = checkDeploy({ config, toml, containsMaster, missing, dirty, env: process.env });
+  if (!verdict.ok) {
+    console.error(`\n❌ [deploy-minified] ${verdict.message}\n   Nothing was minified and nothing was deployed.\n`);
+    return false;
+  }
+  if (verdict.warning) console.warn(`\n⚠️  [deploy-minified] ${verdict.warning}\n`);
+  return true;
+}
+
 async function main() {
   const passthrough = process.argv.slice(2);
+
+  if (!preflight(passthrough)) return 1;
 
   const report = buildReport();
   if (report.blocks.length === 0) {
