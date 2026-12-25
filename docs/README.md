@@ -94,6 +94,7 @@ die Doku korrigieren.
 |----------|--------------|
 | [PLAN_SEO_SUITE_COMPLETION.md](plans/PLAN_SEO_SUITE_COMPLETION.md) | Fertigstellung der SEO-Suite |
 | [PLAN_EXTRA_LANGUAGES.md](plans/PLAN_EXTRA_LANGUAGES.md) | Zusatzsprachen über Shopifys Limit hinaus — Stufe 1 Browser, Stufe 2 Proxy |
+| [PLAN_MESSAGE_CENTER.md](plans/PLAN_MESSAGE_CENTER.md) | Nachrichtencenter: E-Mail-Posteingang, Spamfilter, Werbemails, Chatbot |
 
 ---
 
