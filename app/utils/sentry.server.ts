@@ -101,6 +101,8 @@ export function initSentryServer(): void {
           i.name !== 'LocalVariablesAsync',
       ),
     beforeSend: (event) => scrubEvent(event),
+    // beforeSend does not run for transactions.
+    beforeSendTransaction: (event) => scrubEvent(event),
     beforeBreadcrumb: (breadcrumb) => scrubBreadcrumb(breadcrumb),
   });
 }

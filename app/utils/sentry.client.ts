@@ -50,6 +50,8 @@ export function initSentryClient(): void {
     // same shared redaction as the server — the embedded-app URL carries
     // id_token/hmac/shop, and console breadcrumbs leak the same.
     beforeSend: (event) => scrubEvent(event),
+    // beforeSend does not run for transactions.
+    beforeSendTransaction: (event) => scrubEvent(event),
     beforeBreadcrumb: (breadcrumb) => scrubBreadcrumb(breadcrumb),
   });
 }

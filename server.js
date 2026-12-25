@@ -136,6 +136,8 @@ if (sentryScrub && sentryScrub.sentryEnabled()) {
         ),
       // R2/B1/B2: identical redaction to the app's beforeSend.
       beforeSend: (event) => sentryScrub.scrubEvent(event),
+      // beforeSend does not run for transactions.
+      beforeSendTransaction: (event) => sentryScrub.scrubEvent(event),
       beforeBreadcrumb: (breadcrumb) => sentryScrub.scrubBreadcrumb(breadcrumb),
     });
     // After an uncaughtException the process is in an undefined state — Node
