@@ -520,6 +520,11 @@ export async function action({ request }: ActionFunctionArgs) {
     const { runAltTimingProbeRoute } = await import("../services/localized-media/alt-timing-probe.server");
     return runAltTimingProbeRoute({ admin, formData, shop: session.shop });
   }
+  // `kind=messages`: the message-center probes (mailbox, quality, facts, proxy).
+  if (formData?.get("kind") === "messages") {
+    const { runMessagesProbeRoute } = await import("../services/messages/probes/messages-probe.server");
+    return runMessagesProbeRoute({ admin, session, formData });
+  }
   const wantsWriteTest = formData?.get("writeTest") === "true";
 
   logger.info("[TRANSLATION-PROBE] Starting", { context: "TranslationProbe", shop: session.shop, writeTest: wantsWriteTest });

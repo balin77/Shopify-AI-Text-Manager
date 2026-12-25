@@ -65,6 +65,8 @@ die Doku korrigieren.
 |----------|--------------|
 | [DATABASE_MAINTENANCE.md](operations/DATABASE_MAINTENANCE.md) | Runbook: DB-Größe prüfen, Cleanup fahren, Disk-Full beheben |
 | [TESTING_GUIDE.md](operations/TESTING_GUIDE.md) | Test-Setup, Mock-Factories, Workflows |
+| [RAILWAY_REGION_MOVE_EU.md](operations/RAILWAY_REGION_MOVE_EU.md) | Runbook: Serverumzug in die EU, ohne dass Shopify die App aussperrt (noch nicht durchgeführt) |
+| [MESSAGE_CENTER_PHASE0.md](operations/MESSAGE_CENTER_PHASE0.md) | Messungen vor dem Bau des Nachrichtencenters, Schritt für Schritt |
 
 ## 🛒 App Store — [app-store/](app-store/)
 
@@ -75,6 +77,7 @@ die Doku korrigieren.
 | [SHOPIFY_APPROVAL_REQUIREMENTS.md](app-store/SHOPIFY_APPROVAL_REQUIREMENTS.md) | Genehmigungs-Pflichten inkl. Schwellenwerte und Quellen |
 | [SHOPIFY_APP_STORE_REQUIREMENTS.md](app-store/SHOPIFY_APP_STORE_REQUIREMENTS.md) | Anforderungs-Kurzreferenz nach Kategorie |
 | [SHOPIFY-PUBLIC-APP-GUIDE.md](app-store/SHOPIFY-PUBLIC-APP-GUIDE.md) | Public-App-Distribution von Development bis Listing |
+| [PROTECTED_CUSTOMER_DATA_REQUEST.md](app-store/PROTECTED_CUSTOMER_DATA_REQUEST.md) | Entwurf des Antrags auf geschützte Kundendaten (Nachrichtencenter Phase 4, nicht eingereicht) |
 
 ## 📚 Referenz — [reference/](reference/)
 

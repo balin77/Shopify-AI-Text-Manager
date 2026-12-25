@@ -28,16 +28,16 @@ Eine Warnung zum Chatbot: **Shopify Inbox hat inzwischen einen eigenen KI-Agente
 
 | # | Frage | Empfehlung | Warum |
 |---|---|---|---|
-| E1 | Womit anfangen? | **E-Mail-Posteingang**, dann Spamfilter, dann Chatbot, dann Bestelldaten, zuletzt Werbemails | Mehrsprachige Mails sind dein stärkster Unterschied. Der Posteingang braucht keine neue Shopify-Berechtigung und keine Freigabe. Werbemails brauchen am meisten Neues. |
+| E1 | Womit anfangen? **Entschieden am 2026-12-25.** | **E-Mail-Posteingang**, dann Spamfilter, dann Chatbot, dann Bestelldaten, zuletzt Werbemails | Mehrsprachige Mails sind dein stärkster Unterschied. Der Posteingang braucht keine neue Shopify-Berechtigung und keine Freigabe. Werbemails brauchen am meisten Neues. |
 | E2 | Welche Postfächer zuerst? | **Jeder Hoster über IMAP/SMTP** (auch Gmail mit App-Passwort). Microsoft 365 danach. «Mit Google anmelden» erst bei Nachfrage. | Google verlangt für das Lesen von Mails eine jährliche Sicherheitsprüfung durch ein Labor, je nach Stufe etwa 500 bis 5400 USD. Microsoft 365 nimmt kein Passwort an und braucht eine eigene Anmeldung. |
 | E3 | Flow ersetzen? | **Nein** | Siehe §1. |
 | E4 | Wo sitzt der Chatbot? | **Eigenes Widget**, gleiche Standortauswahl wie der Sprachwähler, beide stapeln sich sauber in derselben Ecke | §5.4 |
 | E5 | Darf die KI selbst senden? | **E-Mails nie ohne deinen Klick.** Der Chatbot antwortet selbst, weil er sonst keiner ist. | Eine falsche Mail lässt sich nicht zurückholen. |
-| E6 | Wo liegen Kundennachrichten? | **Server in Europa, vor dem Start von Phase 1** | Unser Server steht heute in den USA (Railway `us-west2`). Für Kundenmails von Schweizer und EU-Shops ist das ein Verkaufs- und Datenschutzhindernis. Der Umzug ändert unsere festen IP-Adressen. Die Shopify-Freigabeliste muss vorher ergänzt werden, sonst steht die App still. |
+| E6 | Wo liegen Kundennachrichten? | **Server in Europa, vor dem Start von Phase 1** | Unser Server steht heute in den USA (Railway `us-west2`). Für Kundenmails von Schweizer und EU-Shops ist das ein Verkaufs- und Datenschutzhindernis. Der Umzug ändert unsere festen IP-Adressen, auf die Shopify prüft. Deshalb gibt es dafür ein [Runbook](../operations/RAILWAY_REGION_MOVE_EU.md) mit Generalprobe. |
 | E7 | Wie lange aufbewahren? | Mails 12 Monate, Spam 30 Tage, Chats 90 Tage, vom Händler kürzer stellbar | Die Originale bleiben im Postfach des Händlers. Wir löschen dort nie etwas. |
 | E8 | In welchem Plan? | Posteingang ab **Basic** (1 Postfach), Spamfilter und Chatbot ab **Pro**, automatische Entwürfe, Bestelldaten und Werbemails in **Max** | Vorschlag, die Grenzen legen wir nach den ersten Messungen fest (§6). |
 
-Ohne E1 und E6 kann Phase 1 nicht beginnen. Die übrigen haben Zeit bis zu ihrer Phase.
+E1 ist entschieden. Ohne **E6** kann Phase 1 nicht beginnen. Die übrigen haben Zeit bis zu ihrer Phase.
 
 ## 3. Was in deiner Liste noch fehlte
 
@@ -155,11 +155,11 @@ Bestellstatus, Kundendaten in Flow und das Prüfen der Werbeeinwilligung brauche
 
 | Phase | Inhalt | Umfang | Braucht von dir |
 |---|---|---|---|
-| **0** | Messungen (§12), Entscheidungen, Antrag bei Shopify | klein | E1, E6, ein Testpostfach, 40 echte Beispielmails ohne Namen |
+| **0** | Messungen (§12), Entscheidungen | klein | E6, ein Testpostfach, die Messungen aus der [Anleitung](../operations/MESSAGE_CENTER_PHASE0.md) |
 | **1** | Posteingang: verbinden, lesen, übersetzen, per Prompt antworten | gross | Serverumzug nach Europa |
 | **2** | Spamfilter, Status, Benachrichtigungsmail | mittel | — |
 | **3** | Wissen, Chatbot, Übergabe in den Posteingang | gross | Extension-Deploy, Test im echten Shop |
-| **4** | Bestelldaten in Mail und Chat | mittel | neue Zustimmung aller Händler, Shopify-Freigabe |
+| **4** | Bestelldaten in Mail und Chat | mittel | neue Zustimmung aller Händler, Shopify-Freigabe ([Antrag im Entwurf](../app-store/PROTECTED_CUSTOMER_DATA_REQUEST.md)) |
 | **5** | Werbemails Stufe 1, dann Stufe 2 | gross | Versanddienst wählen, Prüfung durch Shopify |
 | **6** | Microsoft 365, Google-Anmeldung, automatische Entwürfe, Auswertung, Newsletter | nach Nachfrage | — |
 
@@ -235,11 +235,11 @@ app/services/campaigns/        Phase 5
 
 ### 8.1 Verbindung
 
-- Bibliotheken: `imapflow`, `nodemailer`, `mailparser`. Keine davon ist heute im Projekt.
+- Bibliotheken: `imapflow`, `nodemailer`, `mailparser` (seit Phase 0 im Projekt). Die Verbindungsschicht steht und ist für den Posteingang gedacht: `mail-host.server.ts` (Prüfung des Hostnamens) und `mail-connection.server.ts` (Verbindung, Anmeldebremse, Grenzen für Datenmenge und Zeit). **Kein zweiter Weg zu IMAP oder SMTP daran vorbei.**
 - **Nur mit TLS.** Ports: IMAP 993 und 143 mit STARTTLS, SMTP 465 und 587 mit STARTTLS.
 - **Der Hostname kommt vom Händler, also SSRF-Schutz:** `private-host.ts` auf den Namen **und** auf die aufgelöste Adresse, verbunden wird mit genau dieser Adresse.
-- **Falsches Passwort stoppt das Postfach nach zwei Versuchen**, bis der Händler es neu eingibt. Alle Shops teilen sich unsere festen IP-Adressen. Sperrt ein Hoster uns wegen eines Shops, sind alle Shops bei diesem Hoster betroffen.
-- **Laufzeit:** Abholen im bestehenden Webprozess, alle drei Minuten, höchstens 5 Postfächer gleichzeitig, Zeitgrenze pro Postfach, eigener Kill-Switch. Das Modul importiert nichts aus der Admin-API. So lässt es sich später in einen eigenen Dienst verschieben, ohne die IP-Freigabeliste von Shopify zu berühren.
+- **Falsches Passwort stoppt das Postfach nach zwei Versuchen**, bis der Händler es neu eingibt. Alle Shops teilen sich unsere festen IP-Adressen. Sperrt ein Hoster uns wegen eines Shops, sind alle Shops bei diesem Hoster betroffen. Der Zähler lebt heute im Prozess, für den Posteingang gehört er zusätzlich in die Datenbank (`MessageAccount`), sonst vergisst ihn jeder Neustart.
+- **Laufzeit:** Abholen im bestehenden Webprozess, alle drei Minuten, höchstens 5 Postfächer gleichzeitig, Zeitgrenze pro Postfach, eigener Kill-Switch. **Datengrenze pro Abruf viel kleiner als die 64 MB der Probe:** Ein bösartiger Server bringt eine einzelne Verbindung damit auf bis zu 720 MB Arbeitsspeicher (gemessen), bei fünf gleichzeitig stünde der Webprozess still. Das Modul importiert nichts aus der Admin-API. So lässt es sich später in einen eigenen Dienst verschieben, ohne die IP-Freigabeliste von Shopify zu berühren.
 - **Erster Abruf:** nur die letzten 30 Tage, höchstens 500 Mails. Ältere werden weder geladen noch von der KI gelesen.
 - Gelesen wird nur `INBOX`, ohne den Gelesen-Status zu ändern (`BODY.PEEK`). Gesendete Antworten legen wir im Gesendet-Ordner des Postfachs ab, damit der Händler sie überall sieht.
 
@@ -314,7 +314,7 @@ Zwei feste Aufrufe statt Werkzeugaufrufen, weil unser `AIService` heute nur Text
 | `customers/redact`, `customers/data_request` | Heute durchsuchen beide nur Sessions. Neu müssen sie Gespräche über `customerKey` finden, löschen und exportieren. **Teil von Phase 1**, nicht nachträglich. Wer nur geschrieben, aber nie bestellt hat, ist für Shopify kein Kunde, dafür kommt keine Löschanfrage. Deshalb gibt es im Gespräch zusätzlich «Alle Daten dieser Person löschen». |
 | Aufbewahrung | Eigener Schritt im stündlichen Cleanup, Eintrag in [DATA_RETENTION_AND_CLEANUP.md](../architecture/DATA_RETENTION_AND_CLEANUP.md). Datenbank-Backups halten gelöschte Texte bis zu ihrem eigenen Ablauf, verschlüsselt. |
 | Deinstallation | Zugangsdaten sofort löschen (wie jede Tabelle mit Zugangsdaten), Inhalte mit `redactShopData`. |
-| Geschützte Kundendaten, Stufe 2 | Zugriffsprotokoll, verschlüsselte Backups, getrennte Testdaten, Plan für Vorfälle. Meldung eines Lecks innert 24 Stunden. Unterlagen in Phase 0 vorbereiten. |
+| Geschützte Kundendaten, Stufe 2 | Zugriffsprotokoll, verschlüsselte Backups, getrennte Testdaten, Plan für Vorfälle. Meldung eines Lecks innert 24 Stunden. Entwurf: [PROTECTED_CUSTOMER_DATA_REQUEST.md](../app-store/PROTECTED_CUSTOMER_DATA_REQUEST.md). |
 | Auftragsverarbeitung | Vertragstext und Liste der Unterauftragnehmer auf der Website, `privacy.tsx` und `terms.tsx` anpassen. Den Text sollte jemand Rechtskundiges prüfen. |
 | Eigener Schlüssel, Anbieter ausserhalb der EU | Vor dem Einschalten benennen, wohin die Mails gehen. Bei DeepSeek (China) Warnung mit eigener Bestätigung. |
 | KI-Training | Shopify verbietet das Trainieren mit Händler- und Kundendaten. Wir trainieren nicht. Die Bedingungen der Anbieter je Tarif prüfen und dokumentieren. Korrekturen des Spamfilters sind Beispiele im Prompt **desselben** Shops, kein Training. |
@@ -332,6 +332,8 @@ Zwei feste Aufrufe statt Werkzeugaufrufen, weil unser `AIService` heute nur Text
 
 ## 12. Phase 0: Messungen
 
+**Stand 2026-12-25:** Die Werkzeuge für M1, M2, M3, M4, M7 und M8 sind gebaut (Einstellungen → Probes → Messages, nur im Development-Build), gemessen ist noch nichts. Bedienung: [MESSAGE_CENTER_PHASE0.md](../operations/MESSAGE_CENTER_PHASE0.md). M5 ist dort eine Anleitung, M6 wandert an den Anfang von Phase 5, weil es eine ausgelieferte Flow-Erweiterung braucht.
+
 | # | Frage | Blockiert |
 |---|---|---|
 | M1 | App Proxy: längste erlaubte Antwortzeit, Pufferung, Verhalten unter Sprachpfaden | Phase 3 |
@@ -341,8 +343,8 @@ Zwei feste Aufrufe statt Werkzeugaufrufen, weil unser `AIService` heute nur Text
 | M5 | Shopify Messaging: Gibt es die Kundensprache in eigenem Liquid bei Kampagnen und Automatisierungen? | Phase 5 |
 | M6 | Flow-Aktion: Zeitgrenze, Wiederholungen, Nutzdaten, Prüfungsumfang, nötige Berechtigungen | Phase 5 |
 | M7 | IMAP und SMTP gegen Hostpoint, Infomaniak, IONOS, Gmail mit App-Passwort | Phase 1 |
-| M8 | Qualität: 40 echte Mails in 6 Sprachen, 60 Chatfragen je Sprache, pro Modell. Rückübersetzung auf Bedeutungsfehler prüfen. | Phasen 1 und 3 |
-| M9 | Serverumzug in eine EU-Region: neue IP-Adressen **zuerst** auf Shopifys Liste, dann umziehen, `403` überwachen | Phase 1 |
+| M8 | Qualität: 40 erfundene Mails in 6 Sprachen (echte folgen in Phase 1 über das Testpostfach), vor Phase 3 dazu 60 Chatfragen je Sprache, pro Modell. Rückübersetzung auf Bedeutungsfehler prüfen. | Phasen 1 und 3 |
+| M9 | Serverumzug in eine EU-Region nach [Runbook](../operations/RAILWAY_REGION_MOVE_EU.md). Die neuen Adressen zeigt Railway erst in der neuen Region, also Durchsetzung der Freigabeliste für die Dauer des Umzugs aus. | Phase 1 |
 
 ## 13. Umsetzung in Schritten
 

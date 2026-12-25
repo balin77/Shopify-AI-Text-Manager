@@ -40,6 +40,13 @@ function normalizeMarketParam(raw: string | null): string {
 export async function loader({ request }: LoaderFunctionArgs) {
   const { session } = await authenticate.public.appProxy(request);
 
+  // Dev-build measurement (M1, message centre): sits AFTER the signature check
+  // and changes nothing for any other request.
+  if (process.env.APP_ENV === "development" && new URL(request.url).searchParams.get("cp_probe") === "timing") {
+    const { handleProxyTimingProbe } = await import("../services/messages/probes/proxy-timing-endpoint.server");
+    return handleProxyTimingProbe(request);
+  }
+
   // No offline session (app not installed / token gone) → harmless empty dict.
   if (!session) {
     return json(EMPTY, { headers: { "Cache-Control": "no-store" } });

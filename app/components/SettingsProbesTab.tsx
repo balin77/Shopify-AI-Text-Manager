@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
+import { useHydrated } from "../hooks/useHydrated";
 import { BlockStack, Card, InlineStack, Text } from "@shopify/polaris";
 import { SettingsTranslationProbeTab } from "./SettingsTranslationProbeTab";
 import { SettingsPageSpeedProbeTab } from "./SettingsPageSpeedProbeTab";
@@ -9,6 +10,13 @@ import { SettingsUnitPriceProbeTab } from "./SettingsUnitPriceProbeTab";
 import { SettingsPublicationProbeTab } from "./SettingsPublicationProbeTab";
 import { SettingsTaxonomyProbeTab } from "./SettingsTaxonomyProbeTab";
 
+// Lazy on purpose: the messages probes carry the invented mail corpus, and a
+// static import put all of it into the settings chunk every merchant downloads,
+// for a dev-only tab.
+const SettingsMessagesProbeTab = lazy(() =>
+  import("./SettingsMessagesProbeTab").then((m) => ({ default: m.SettingsMessagesProbeTab })),
+);
+
 export type ProbeSubTab =
   | "translationprobe"
   | "pagespeedprobe"
@@ -16,7 +24,8 @@ export type ProbeSubTab =
   | "metaobjectprobe"
   | "unitpriceprobe"
   | "publicationprobe"
-  | "taxonomyprobe";
+  | "taxonomyprobe"
+  | "messagesprobe";
 
 interface Props {
   /** Same per-probe gates as before — one flag per sub-tab, not one for the group. */
@@ -27,6 +36,7 @@ interface Props {
   showUnitPriceProbe: boolean;
   showPublicationProbe: boolean;
   showTaxonomyProbe: boolean;
+  showMessagesProbe: boolean;
   initialSubTab?: ProbeSubTab;
 }
 
@@ -50,8 +60,10 @@ export function SettingsProbesTab({
   showUnitPriceProbe,
   showPublicationProbe,
   showTaxonomyProbe,
+  showMessagesProbe,
   initialSubTab,
 }: Props) {
+  const hydrated = useHydrated();
   const subTabs: { id: ProbeSubTab; label: string }[] = [
     ...(showTranslationProbe ? [{ id: "translationprobe" as ProbeSubTab, label: "Translation" }] : []),
     ...(showPageSpeedProbe ? [{ id: "pagespeedprobe" as ProbeSubTab, label: "PageSpeed" }] : []),
@@ -60,6 +72,7 @@ export function SettingsProbesTab({
     ...(showUnitPriceProbe ? [{ id: "unitpriceprobe" as ProbeSubTab, label: "Unit price" }] : []),
     ...(showPublicationProbe ? [{ id: "publicationprobe" as ProbeSubTab, label: "Publications" }] : []),
     ...(showTaxonomyProbe ? [{ id: "taxonomyprobe" as ProbeSubTab, label: "Taxonomy" }] : []),
+    ...(showMessagesProbe ? [{ id: "messagesprobe" as ProbeSubTab, label: "Messages" }] : []),
   ];
 
   // Hooks must run unconditionally, so the fallback tolerates an empty list and
@@ -136,6 +149,14 @@ export function SettingsProbesTab({
       {selected === "publicationprobe" && showPublicationProbe && <SettingsPublicationProbeTab />}
       {/* Taxonomy probe — what the category picker can be built on. */}
       {selected === "taxonomyprobe" && showTaxonomyProbe && <SettingsTaxonomyProbeTab />}
+      {/* Message-center probes (PLAN_MESSAGE_CENTER §12). */}
+      {/* Not on the server or in the first client render: a lazy boundary there
+          can mismatch on hydration. */}
+      {hydrated && selected === "messagesprobe" && showMessagesProbe && (
+        <Suspense fallback={null}>
+          <SettingsMessagesProbeTab />
+        </Suspense>
+      )}
     </BlockStack>
   );
 }

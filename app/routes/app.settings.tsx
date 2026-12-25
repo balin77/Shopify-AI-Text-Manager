@@ -582,6 +582,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // fans out introspection queries is not a feature, and the route refuses
     // itself outside development because it takes a direct GET.
     const showTaxonomyProbeTab = showTranslationProbeTab;
+    // Message-center probes: they log in to a real mailbox and send a test mail,
+    // so dev build only; the route refuses itself outside development too.
+    const showMessagesProbeTab = showTranslationProbeTab;
 
     const groupedFieldTranslations = await db.groupedFieldTranslation.findMany({
       where: { shop: session.shop },
@@ -647,6 +650,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       showUnitPriceProbeTab,
       showPublicationProbeTab,
       showTaxonomyProbeTab,
+      showMessagesProbeTab,
       showPageSpeedProbeTab,
       shopifyApiKey: (process.env.SHOPIFY_API_KEY || "").trim(),
       groupedFieldTranslations,
@@ -1967,7 +1971,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function SettingsPage() {
-  const { shop, shopDisplayName, settings, instructions, productCount, translationCount, webhookCount, collectionCount, articleCount, pageCount, themeTranslationCount, imageOperationCount, localeCount, subscriptionPlan, inTrial, trialRemainingDays, isTestStore, devPlanMode, imageManagerSettings, showImageManagerTab, showSkuTab, showTranslationProbeTab, showPageSpeedProbeTab, showCollectionProbeTab, showMetaobjectProbeTab, showUnitPriceProbeTab, showPublicationProbeTab, showTaxonomyProbeTab, shopifyApiKey, groupedFieldTranslations, optionValueMemory, primaryShopLocale, shopLocales = [], availableShopLocales = null, marketWebPresences = null, marketAddresses = null, glossaryEntries = [], corruptedApiKeys = [], enabledMetafieldDefinitions = [], metafieldsLastScanAt = null, autoTranslateRetrySummary = null, managedAiOffered = false, managedAiTasterActions = 0, managedAiConsentedAt = null, managedAiConsentVersion = null, managedAiBudget = null } = useLoaderData<typeof loader>();
+  const { shop, shopDisplayName, settings, instructions, productCount, translationCount, webhookCount, collectionCount, articleCount, pageCount, themeTranslationCount, imageOperationCount, localeCount, subscriptionPlan, inTrial, trialRemainingDays, isTestStore, devPlanMode, imageManagerSettings, showImageManagerTab, showSkuTab, showTranslationProbeTab, showPageSpeedProbeTab, showCollectionProbeTab, showMetaobjectProbeTab, showUnitPriceProbeTab, showPublicationProbeTab, showTaxonomyProbeTab, showMessagesProbeTab, shopifyApiKey, groupedFieldTranslations, optionValueMemory, primaryShopLocale, shopLocales = [], availableShopLocales = null, marketWebPresences = null, marketAddresses = null, glossaryEntries = [], corruptedApiKeys = [], enabledMetafieldDefinitions = [], metafieldsLastScanAt = null, autoTranslateRetrySummary = null, managedAiOffered = false, managedAiTasterActions = 0, managedAiConsentedAt = null, managedAiConsentVersion = null, managedAiBudget = null } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const revalidator = useRevalidator();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -1991,7 +1995,8 @@ export default function SettingsPage() {
     showMetaobjectProbeTab ||
     showUnitPriceProbeTab ||
     showPublicationProbeTab ||
-    showTaxonomyProbeTab;
+    showTaxonomyProbeTab ||
+    showMessagesProbeTab;
 
   const getInitialSection = (): Section => {
     const tabParam = searchParams.get("tab");
@@ -2022,6 +2027,7 @@ export default function SettingsPage() {
     if (tabParam === "unitpriceprobe") return showUnitPriceProbeTab ? "probes" : "setup";
     if (tabParam === "publicationprobe") return showPublicationProbeTab ? "probes" : "setup";
     if (tabParam === "taxonomyprobe") return showTaxonomyProbeTab ? "probes" : "setup";
+    if (tabParam === "messagesprobe") return showMessagesProbeTab ? "probes" : "setup";
     if (tabParam === "probes") return showProbesTab ? "probes" : "setup";
     if (tabParam && ["setup", "languages", "ai", "instructions", "other", "seo", "plan"].includes(tabParam)) {
       return tabParam as Section;
@@ -2040,6 +2046,7 @@ export default function SettingsPage() {
     if (tabParam === "unitpriceprobe" && showUnitPriceProbeTab) return "unitpriceprobe";
     if (tabParam === "publicationprobe" && showPublicationProbeTab) return "publicationprobe";
     if (tabParam === "taxonomyprobe" && showTaxonomyProbeTab) return "taxonomyprobe";
+    if (tabParam === "messagesprobe" && showMessagesProbeTab) return "messagesprobe";
     return undefined;
   };
 
@@ -2539,6 +2546,7 @@ export default function SettingsPage() {
                   showUnitPriceProbe={showUnitPriceProbeTab}
                   showPublicationProbe={showPublicationProbeTab}
                   showTaxonomyProbe={showTaxonomyProbeTab}
+                  showMessagesProbe={showMessagesProbeTab}
                   initialSubTab={initialProbeSubTab}
                 />
               )}
