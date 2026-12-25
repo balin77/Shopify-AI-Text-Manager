@@ -983,6 +983,16 @@ in Kauf genommen wird, dass die oben genannten Altlasten bleiben; danach wieder 
 - Prüfe Allowed Redirect URLs in Shopify Partners
 - Prüfe API Keys sind korrekt
 
+### Viele Speicherungen antworten mit 400 (Bad Request):
+- React Router vergleicht bei Formular- und Fetcher-Speicherungen die Adresse der Seite mit
+  der Adresse der Anfrage, seit 7.18.3 einschliesslich `https://`. Direkte Aufrufe von
+  `/api/...` prüft es nicht, sie laufen weiter.
+- Der Server erfährt das Schema nur über den Header `X-Forwarded-Proto`, den Railway setzt.
+  Fehlt er oder ist der `Host` verändert, kommt 400. Steht darin `http`, leitet `server.js`
+  auf https um; bleibt es dabei, entsteht eine Endlos-Weiterleitung.
+- Steht neu ein eigener Proxy oder ein CDN davor: beim Server müssen `X-Forwarded-Proto: https`
+  und der unveränderte `Host` ankommen.
+
 ## Nächste Schritte
 
 1. ☐ Railway Environments wie oben beschrieben einrichten

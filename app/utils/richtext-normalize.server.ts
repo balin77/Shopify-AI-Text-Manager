@@ -12,8 +12,8 @@
  * tags through unchanged, and unwrap <div> (treating it as a line/block boundary)
  * so contentEditable's per-line <div> wrappers become individual <p> paragraphs.
  *
- * Uses isomorphic-dompurify (a prod dependency; jsdom is dev-only) to get a DOM to
- * traverse on both server and client.
+ * Uses isomorphic-dompurify (a prod dependency, which brings jsdom along on the server)
+ * to get a DOM to traverse on both server and client.
  */
 
 import DOMPurify from "isomorphic-dompurify";

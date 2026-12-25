@@ -14,7 +14,10 @@
  * in production while the whole unit suite stayed green.
  *
  * Anything added to app/utils/sanitizer.ts belongs here, not in a DOM-environment
- * test.
+ * test. Since DOMPurify 3.4.8 that is not only about globals: happy-dom's DOM is
+ * not good enough for it any more (it drops the wrong node, so a `<script>` comes
+ * back out), while jsdom, which the server uses, and real browsers are correct. A
+ * sanitizer assertion in happy-dom therefore says nothing about production.
  */
 
 import { describe, it, expect } from "vitest";
@@ -89,5 +92,86 @@ describe("the other exported sanitizers run server-side too", () => {
 
   it("escapeHTML needs no DOM at all", () => {
     expect(escapeHTML('<a href="x">')).toBe("&lt;a href=&quot;x&quot;&gt;");
+  });
+});
+
+// Moved unchanged from utils2.test.ts, which runs in happy-dom.
+describe('sanitizer', () => {
+  describe('sanitizeHTML', () => {
+    it('returns empty string for empty input', () => {
+      expect(sanitizeHTML('')).toBe('');
+    });
+
+    it('allows safe HTML tags', () => {
+      const result = sanitizeHTML('<p>Hello <strong>World</strong></p>');
+      expect(result).toContain('<p>');
+      expect(result).toContain('<strong>');
+    });
+
+    it('removes script tags', () => {
+      const result = sanitizeHTML('<p>Safe</p><script>alert("xss")</script>');
+      expect(result).not.toContain('<script>');
+      expect(result).not.toContain('alert');
+    });
+
+    it('removes onerror attributes', () => {
+      const result = sanitizeHTML('<img onerror="alert(1)" src="x">');
+      expect(result).not.toContain('onerror');
+    });
+  });
+
+  describe('sanitizeFormatExample', () => {
+    it('returns empty string for empty input', () => {
+      expect(sanitizeFormatExample('')).toBe('');
+    });
+
+    it('allows heading tags', () => {
+      const result = sanitizeFormatExample('<h1>Title</h1>');
+      expect(result).toContain('<h1>');
+    });
+
+    it('strips script tags', () => {
+      const result = sanitizeFormatExample('<script>evil()</script><p>text</p>');
+      expect(result).not.toContain('<script>');
+    });
+  });
+
+  describe('stripHTML', () => {
+    it('returns empty string for empty input', () => {
+      expect(stripHTML('')).toBe('');
+    });
+
+    it('strips top-level block tags returning plain text content', () => {
+      const result = stripHTML('<p>Hello World</p>');
+      // isomorphic-dompurify with ALLOWED_TAGS:[] strips block-level wrappers
+      // The text content should always be preserved
+      expect(result).toContain('Hello World');
+    });
+
+    it('strips script tags', () => {
+      const result = stripHTML('<script>evil()</script>safe text');
+      expect(result).not.toContain('<script>');
+      expect(result).not.toContain('evil');
+    });
+  });
+
+  describe('escapeHTML', () => {
+    it('returns empty string for empty input', () => {
+      expect(escapeHTML('')).toBe('');
+    });
+
+    it('escapes & < > " \'', () => {
+      const result = escapeHTML('a & b < c > d " e \'');
+      expect(result).toContain('&amp;');
+      expect(result).toContain('&lt;');
+      expect(result).toContain('&gt;');
+      expect(result).toContain('&quot;');
+      expect(result).toContain('&#39;');
+    });
+
+    it('does not escape normal text', () => {
+      const result = escapeHTML('hello world');
+      expect(result).toBe('hello world');
+    });
   });
 });

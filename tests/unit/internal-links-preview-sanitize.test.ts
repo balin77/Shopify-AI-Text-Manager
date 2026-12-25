@@ -1,9 +1,13 @@
+// @vitest-environment node
 /**
  * The internal-links preview modal renders the source resource's STORED HTML
  * (a product/collection descriptionHtml or a page/article body) before and
  * after the link insertion. That HTML was not authored by this app (Shopify
  * admin, other apps, importers), so it must be sanitized before it reaches
  * `dangerouslySetInnerHTML` — and the inserted link must survive that.
+ *
+ * Runs in node (jsdom behind isomorphic-dompurify), not happy-dom: see the note
+ * in sanitizer.node-env.test.ts.
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
