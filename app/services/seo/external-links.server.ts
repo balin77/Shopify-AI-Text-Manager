@@ -26,6 +26,7 @@ import {
   EXTERNAL_NOT_CHECKED,
   type ExternalTarget,
   type ExternalCheckResult,
+  MAX_CRAWL_URL_LENGTH,
 } from "./external-links.shared";
 
 // Re-exported so callers need only one import; the definitions live in the
@@ -103,7 +104,8 @@ export function normalizeExternalUrl(
   u.hash = "";
   u.username = "";
   u.password = "";
-  return u.toString();
+  const out = u.toString();
+  return out.length > MAX_CRAWL_URL_LENGTH ? null : out;
 }
 
 interface CheckDeps {

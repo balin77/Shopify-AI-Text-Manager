@@ -116,7 +116,7 @@ interface SuggestionRow {
 interface ActionResult {
   success: boolean;
   error?: string;
-  /** "STALE" — the anchor text is gone from the current content. */
+  /** e.g. "STALE" (the anchor text is gone), "TOO_COMPLEX", "TRY_AGAIN". */
   code?: string;
   /** previewAccept */
   before?: string;
@@ -504,12 +504,19 @@ export default function SeoInternalLinks() {
   const reportSuccess = (message: string) =>
     setBanner((prev) => (prev?.tone === "critical" ? prev : { tone: "success", message }));
 
-  // A vanished anchor is the one failure with a real explanation for the
-  // merchant ("regenerate"), so it keeps its own message in both flows.
-  const previewErrorMessage = (result: ActionResult | null) =>
-    result?.code === "STALE" ? c.previewStaleError : result?.error || c.previewLoadError;
-  const acceptErrorMessage = (result: ActionResult | null) =>
-    result?.code === "STALE" ? c.previewStaleError : result?.error || c.acceptSaveError;
+  /** The server's codes the page words itself, in both flows: a changed or
+   *  vanished anchor ("regenerate"), content that cannot be processed and
+   *  "try again"; anything else is shown in the server's own sentence. */
+  const codedError = (result: ActionResult | null) =>
+    result?.code === "STALE"
+      ? c.previewStaleError
+      : result?.code === "TOO_COMPLEX"
+        ? c.tooComplexError
+        : result?.code === "TRY_AGAIN"
+          ? c.tryAgainError
+          : result?.error;
+  const previewErrorMessage = (result: ActionResult | null) => codedError(result) || c.previewLoadError;
+  const acceptErrorMessage = (result: ActionResult | null) => codedError(result) || c.acceptSaveError;
 
   /** "Link gespeichert." plus, when the carry step ran, what happened to the
    *  translations — the whole point of the toggle is that the merchant can see

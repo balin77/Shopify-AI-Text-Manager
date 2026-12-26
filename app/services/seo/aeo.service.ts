@@ -32,6 +32,9 @@ import {
   AI_DISCOVERY_INTRO_MAX_CHARS,
   normalizeDiscoveryIntro,
 } from "./ai-discovery-intro.shared";
+import { stripTags } from "../../utils/text-bounds.js";
+import { readResponseCapped } from "./capped-body.server";
+import { logger } from "../../utils/logger.server";
 
 // Re-exported so the service stays the one import for everything about these
 // files; the editor imports them from the shared module directly.
@@ -110,7 +113,7 @@ function baseUrl(domain: string): string {
 
 function oneLine(text: string | null | undefined, max = 160): string {
   if (!text) return "";
-  const flat = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const flat = stripTags(text, " ").replace(/\s+/g, " ").trim();
   return flat.length > max ? flat.slice(0, max - 1).trimEnd() + "…" : flat;
 }
 
@@ -300,7 +303,10 @@ export function parseRobots(txt: string): RobotsGroup[] {
   let lastWasRule = false;
 
   for (const rawLine of txt.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
+    // Cut at the first "#" without a regex: `/#.*$/` is quadratic on a line
+    // holding a character `.` does not match.
+    const hash = rawLine.indexOf("#");
+    const line = (hash === -1 ? rawLine : rawLine.slice(0, hash)).trim();
     if (!line) {
       // A blank line separates robots.txt records — close the current group so
       // the next User-agent starts a fresh one (instead of being absorbed).
@@ -514,6 +520,9 @@ export interface RobotsCrawlerStatus {
   verdict: RobotsVerdict;
 }
 
+/** Rules of one matched group that are listed and classified. */
+export const MAX_AUDITED_ROBOTS_RULES = 2000;
+
 /**
  * Audit live robots.txt content for AI crawlers, per crawler and per rule.
  *
@@ -525,6 +534,12 @@ export interface RobotsCrawlerStatus {
  */
 export function auditRobotsTxt(robotsTxt: string): RobotsCrawlerStatus[] {
   const groups = parseRobots(robotsTxt || "");
+  const assessments = new Map<string, RobotsRuleAssessment>();
+  const assess = (path: string): RobotsRuleAssessment => {
+    let known = assessments.get(path);
+    if (!known) assessments.set(path, (known = classifyDisallowPath(path)));
+    return known;
+  };
   const matchFor = (crawler: string): { group: RobotsGroup | null; matchedBy: RobotsCrawlerStatus["matchedBy"] } => {
     const c = crawler.toLowerCase();
     const exact = groups.find((g) => g.agents.includes(c));
@@ -533,6 +548,7 @@ export function auditRobotsTxt(robotsTxt: string): RobotsCrawlerStatus[] {
     return wildcard ? { group: wildcard, matchedBy: "wildcard" } : { group: null, matchedBy: "none" };
   };
 
+  const reported = new Set<RobotsGroup>();
   return AI_CRAWLERS.map((crawler) => {
     const { group, matchedBy } = matchFor(crawler);
     if (!group) {
@@ -561,9 +577,16 @@ export function auditRobotsTxt(robotsTxt: string): RobotsCrawlerStatus[] {
     // An `Allow` for the same path un-does the `Disallow` (most-specific-wins is
     // an approximation here, but an exact-path Allow is unambiguous).
     const allowed = new Set(group.rules.filter((r) => r.type === "allow").map((r) => r.path.trim()));
-    const rules = disallows
-      .filter((r) => !allowed.has(r.path.trim()))
-      .map((r) => classifyDisallowPath(r.path));
+    const open = disallows.filter((r) => !allowed.has(r.path.trim()));
+    if (open.length > MAX_AUDITED_ROBOTS_RULES && !reported.has(group)) {
+      reported.add(group);
+      logger.warn("[AEO] a robots.txt group has more rules than are listed", {
+        context: "SEO",
+        listed: MAX_AUDITED_ROBOTS_RULES,
+        notListed: open.length - MAX_AUDITED_ROBOTS_RULES,
+      });
+    }
+    const rules = open.slice(0, MAX_AUDITED_ROBOTS_RULES).map((r) => assess(r.path));
 
     const contentRestricted = !blocked && rules.some((r) => r.impact === "content");
     const verdict: RobotsVerdict = blocked
@@ -1378,7 +1401,7 @@ async function fetchLiveRobots(shop: string): Promise<string | null> {
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    return res.ok ? await res.text() : null;
+    return res.ok ? await readWholeFile(res) : null;
   } catch {
     return null;
   }
@@ -1579,6 +1602,15 @@ export interface AeoAnalysis {
 /** Fetches involved in the AEO audit must not hang the route forever. */
 const FETCH_TIMEOUT_MS = 10_000;
 
+/** Most that is read of a storefront robots.txt, llms.txt or agents.md. */
+const MAX_DISCOVERY_FILE_BYTES = 512 * 1024;
+
+/** The whole body, or null when it could not be read in full. */
+async function readWholeFile(res: Response): Promise<string | null> {
+  const read = await readResponseCapped(res, MAX_DISCOVERY_FILE_BYTES);
+  return read && !read.truncated ? read.text : null;
+}
+
 /**
  * Just the robots.txt half of the audit. Callers that only need the crawler
  * groups (the AI advice handler) use this instead of `analyzeAeo`, which would
@@ -1613,7 +1645,8 @@ export async function probeAiDiscoveryDelivery(
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) return { available: false, servedByUs: false, excerpt: "" };
-    const body = await res.text();
+    const body = await readWholeFile(res);
+    if (body === null) return { available: false, servedByUs: false, excerpt: "" };
     return {
       available: body.trim().length > 0,
       // Liquid strips the {% raw %} wrapper before serving, so the served bytes
@@ -1705,8 +1738,8 @@ export async function analyzeAeo(
       redirect: "follow",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    if (res.ok) {
-      const txt = await res.text();
+    const txt = res.ok ? await readWholeFile(res) : null;
+    if (txt !== null) {
       const statuses = auditRobotsTxt(txt);
       blockedCrawlers = statuses.filter((s) => s.blocked).map((s) => s.crawler);
       partiallyBlockedCrawlers = statuses.filter((s) => s.partiallyBlocked).map((s) => s.crawler);

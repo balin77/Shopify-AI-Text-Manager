@@ -20,6 +20,8 @@
  * that teaches merchants to ignore the panel.
  */
 
+import { stripTags } from "./text-bounds.js";
+
 /** Below this many words there is nothing to judge. */
 export const MIN_WORDS_FOR_ANALYSIS = 40;
 
@@ -126,17 +128,58 @@ export function hasReadingEaseFormula(locale: string | null | undefined): boolea
  * Block-level tags whose boundaries end a paragraph. Kept explicit rather than
  * "any tag": an inline <strong> inside a sentence must not split it.
  */
-const BLOCK_TAGS = /<\/?(p|div|br|li|ul|ol|h[1-6]|table|tr|blockquote|section|article)[^>]*>/gi;
+const BLOCK_TAG_START = /<\/?(p|div|br|li|ul|ol|h[1-6]|table|tr|blockquote|section|article)/gi;
 
-const SUBHEADING_TAGS = /<h[2-6][^>]*>/i;
+const SUBHEADING_START = /<h[2-6]/i;
+
+// The three helpers below give the results of `<...[^>]*>`-shaped regexes in one
+// pass: those are quadratic on many tag starts without a closing ">".
+
+function hasSubheading(html: string): boolean {
+  const start = SUBHEADING_START.exec(html);
+  return !!start && html.indexOf(">", start.index + start[0].length) >= 0;
+}
+
+/** `<(script|style)[^>]*>[\s\S]*?</\1>` replaced by a space. */
+function stripScriptAndStyle(html: string): string {
+  const open = /<(script|style)/gi;
+  const unclosed = new Set<string>();
+  let out = "";
+  let copied = 0;
+  for (let m = open.exec(html); m; m = open.exec(html)) {
+    const name = m[1].toLowerCase();
+    if (unclosed.has(name)) continue;
+    const gt = html.indexOf(">", open.lastIndex);
+    if (gt < 0) break;
+    const closing = name === "script" ? /<\/script>/gi : /<\/style>/gi;
+    closing.lastIndex = gt + 1;
+    if (!closing.exec(html)) {
+      unclosed.add(name);
+      continue;
+    }
+    out += html.slice(copied, m.index) + " ";
+    copied = open.lastIndex = closing.lastIndex;
+  }
+  return out + html.slice(copied);
+}
+
+function breakAtBlockTags(html: string): string {
+  const start = new RegExp(BLOCK_TAG_START);
+  let out = "";
+  let copied = 0;
+  for (let m = start.exec(html); m; m = start.exec(html)) {
+    const gt = html.indexOf(">", start.lastIndex);
+    if (gt < 0) break;
+    out += html.slice(copied, m.index) + "\n";
+    copied = start.lastIndex = gt + 1;
+  }
+  return out + html.slice(copied);
+}
 
 /** Plain-text blocks of an HTML string, one entry per block-level chunk. */
 export function textBlocks(html: string | null | undefined): string[] {
   if (!html) return [];
-  return html
-    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .replace(BLOCK_TAGS, "\n")
-    .replace(/<[^>]*>/g, " ")
+  return stripTags(breakAtBlockTags(stripScriptAndStyle(html)), " ")
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .split("\n")
@@ -195,7 +238,7 @@ export function analyzeReadability(
 
   const wordCount = allWords.length;
   const paragraphCount = blocks.length;
-  const hasSubheadings = SUBHEADING_TAGS.test(html || "");
+  const hasSubheadings = hasSubheading(html || "");
 
   const avgSentenceWords =
     sentenceCount > 0 ? Math.round((wordCount / sentenceCount) * 10) / 10 : 0;

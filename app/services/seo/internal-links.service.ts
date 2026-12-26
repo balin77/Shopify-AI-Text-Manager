@@ -78,16 +78,29 @@
  *     build ahead of evidence).
  */
 
-import * as cheerio from "cheerio";
-import type { AnyNode } from "domhandler";
 import type { PrismaClient } from "@prisma/client";
 import { listAssignments } from "./keywords.service";
 import { MAX_AUDIT_ITEMS_PER_TYPE } from "./audit.service";
+import { matchSourceInWorker, HtmlAnalysisError } from "./html-worker.server";
+import {
+  MAX_SUGGESTIONS_PER_SOURCE,
+  collectTextNodes,
+  eligibleAnchorText,
+  htmlAlreadyLinksTo,
+  insertLinkIntoHtml,
+  matchSourceAgainstTargets,
+  targetUrlPath,
+  type AnchorCandidate,
+  type AnchorKind,
+  type InsertLinkResult,
+  type LinkMatch,
+  type TargetItem,
+  type TargetResourceType,
+} from "../../utils/internal-links-html.js";
+import { logger } from "../../utils/logger.server";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-/** §4.1 "Cap": at most this many suggestions surface per source item per run. */
-export const MAX_SUGGESTIONS_PER_SOURCE = 3;
 /** §4.1 "Cap": at most this many `pending` suggestions open per shop at once. */
 export const MAX_PENDING_PER_SHOP = 200;
 /**
@@ -108,46 +121,29 @@ export const MAX_SYNONYM_TARGETS = 200;
  * mapping — see AIService.generateSynonymsBatch).
  */
 export const SYNONYM_BATCH_SIZE = 25;
+/** Failed sources after which a run skips the remaining ones. */
+export const MAX_SOURCE_STRIKES = 20;
+/** Analysis-worker time one run may spend; past it the remaining sources are skipped. */
+export const MAX_RUN_WORKER_MS = 30 * 60 * 1000;
 /** §4.3 heartbeat cadence. */
 export const HEARTBEAT_EVERY_SOURCES = 20;
 
-export type TargetResourceType = "Product" | "Collection";
-export type SourceResourceType = "Product" | "Article" | "Page";
-export type AnchorKind = "title" | "primary" | "secondary" | "synonym";
-
-const KIND_BASE_CONFIDENCE: Record<AnchorKind, number> = {
-  title: 0.95,
-  primary: 0.85,
-  secondary: 0.7,
-  synonym: 0.55,
+export type { AnchorCandidate, AnchorKind, TargetItem, TargetResourceType, LinkMatch, InsertLinkResult };
+export {
+  MAX_SUGGESTIONS_PER_SOURCE,
+  collectTextNodes,
+  eligibleAnchorText,
+  htmlAlreadyLinksTo,
+  insertLinkIntoHtml,
+  matchSourceAgainstTargets,
+  targetUrlPath,
 };
-
-export interface AnchorCandidate {
-  text: string;
-  kind: AnchorKind;
-}
-
-export interface TargetItem {
-  resourceType: TargetResourceType;
-  resourceId: string;
-  handle: string;
-  title: string;
-  /** Priority-ordered: title, then primary keyword, then secondaries, then synonyms. */
-  anchors: AnchorCandidate[];
-}
+export type SourceResourceType = "Product" | "Article" | "Page";
 
 export interface SourceItem {
   resourceType: SourceResourceType;
   resourceId: string;
   html: string;
-}
-
-export interface LinkMatch {
-  toResourceType: TargetResourceType;
-  toResourceId: string;
-  anchorText: string; // the exact substring found in the source
-  confidence: number;
-  matchKind: AnchorKind;
 }
 
 // ── Anchor candidates (pure) ────────────────────────────────────────────────
@@ -180,251 +176,6 @@ export function buildAnchorCandidates(input: {
   return out;
 }
 
-/** `/products/<handle>` or `/collections/<handle>` — the storefront path
- *  used both for the "already linked" check and the Accept-time href. */
-export function targetUrlPath(target: { resourceType: TargetResourceType; handle: string }): string {
-  const segment = target.resourceType === "Product" ? "products" : "collections";
-  return `/${segment}/${target.handle}`;
-}
-
-// ── cheerio text-node traversal (pure) ──────────────────────────────────────
-
-const EXCLUDED_ANCESTOR_SELECTOR = "a, h1, h2, h3, h4, h5, h6, script, style, title";
-
-interface TextNodeRef {
-  el: AnyNode; // cheerio/domhandler text node
-  text: string;
-}
-
-/**
- * Every non-empty text node in the document EXCEPT ones nested inside an
- * `<a>`, a heading, or `<script>`/`<style>`/`<title>` — the eligible surface
- * for both matching (§4.1 "nur Text-Knoten... nicht innerhalb bestehender
- * <a>, nicht in Headings") and insertion (Accept flow, §4.2).
- */
-function collectTextNodes($: cheerio.CheerioAPI): TextNodeRef[] {
-  const out: TextNodeRef[] = [];
-  $("*")
-    .addBack()
-    .contents()
-    .each((_i, el) => {
-      if (el.type !== "text") return;
-      const text = el.data;
-      if (!text || !text.trim()) return;
-      const parent = $(el).parent();
-      if (parent.length && parent.closest(EXCLUDED_ANCESTOR_SELECTOR).length > 0) return;
-      out.push({ el, text });
-    });
-  return out;
-}
-
-function collectHrefs($: cheerio.CheerioAPI): string[] {
-  const hrefs: string[] = [];
-  $("a[href]").each((_i, el) => {
-    const href = $(el).attr("href");
-    if (href) hrefs.push(href);
-  });
-  return hrefs;
-}
-
-/** Exact handle-segment comparison (§ fix 7) — a naive `h.includes(needle)`
- *  would treat `/products/vase-large` as already linking to `/products/vase`
- *  (prefix collision). Parses the href's path and compares the final
- *  segment exactly, tolerant of a trailing slash and of relative/absolute
- *  hrefs (a bare `new URL(href)` would throw on `/products/vase`). */
-function isAlreadyLinked(hrefs: string[], target: { resourceType: TargetResourceType; handle: string }): boolean {
-  const needle = targetUrlPath(target);
-  const needleSegments = needle.split("/").filter(Boolean);
-  return hrefs.some((h) => {
-    let pathname: string;
-    try {
-      pathname = new URL(h, "https://placeholder.invalid").pathname;
-    } catch {
-      return false;
-    }
-    const segments = pathname.split("/").filter(Boolean);
-    if (segments.length < needleSegments.length) return false;
-    const tail = segments.slice(segments.length - needleSegments.length);
-    return tail.every((seg, i) => seg === needleSegments[i]);
-  });
-}
-
-/**
- * The plain text an anchor could actually be placed in — the concatenated
- * ELIGIBLE text nodes, i.e. exactly what matching and insertion see (no text
- * from inside an existing `<a>`, a heading, `<script>`/`<style>`/`<title>`).
- *
- * Used to show a translated body to the AI when asking which wording it uses
- * for an anchor: feeding it the raw HTML would let it pick a phrase that sits
- * in a heading or an existing link, which insertLinkIntoHtml then refuses —
- * a suggestion that can never be applied.
- */
-export function eligibleAnchorText(html: string | null | undefined): string {
-  if (!html || !html.trim()) return "";
-  const $ = cheerio.load(html, null, false);
-  return collectTextNodes($)
-    .map((node) => node.text)
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * True when `html` already contains a link to the target's storefront path —
- * the standalone form of the skip rule above, for callers that hold one HTML
- * string rather than a parsed source (the translation carry step, which must
- * not add a second link to a translation that already has one). Exact
- * handle-segment comparison, so `/products/vase-large` is not treated as a
- * link to `/products/vase`; a localized prefix like `/de/products/vase` still
- * matches, since only the trailing segments are compared.
- */
-export function htmlAlreadyLinksTo(
-  html: string | null | undefined,
-  target: { resourceType: TargetResourceType; handle: string },
-): boolean {
-  if (!html || !html.trim()) return false;
-  const $ = cheerio.load(html, null, false);
-  return isAlreadyLinked(collectHrefs($), target);
-}
-
-/**
- * Unicode-aware whole-word/whole-phrase, case-insensitive match (same
- * boundary trick as keywords.service's private `buildWordBoundaryRegex` —
- * re-implemented rather than imported/exported because this one needs the
- * match INDEX for position-based confidence and insertion, which the
- * presence/counting use case in keywords.service never needed).
- */
-function buildAnchorRegex(anchorText: string): RegExp {
-  const escaped = anchorText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<=^|[^\\p{L}\\p{N}])(${escaped})(?=$|[^\\p{L}\\p{N}])`, "iu");
-}
-
-/** First occurrence of `anchorText` across the text nodes, in document order,
- *  plus its character offset into the concatenated eligible text (for the
- *  position-based confidence penalty). Null when no eligible node matches. */
-function findFirstMatch(textNodes: TextNodeRef[], anchorText: string): { matchedText: string; charOffset: number } | null {
-  if (!anchorText.trim()) return null;
-  const re = buildAnchorRegex(anchorText);
-  let offset = 0;
-  for (const node of textNodes) {
-    const m = node.text.match(re);
-    if (m && typeof m.index === "number") {
-      return { matchedText: m[1], charOffset: offset + m.index };
-    }
-    offset += node.text.length;
-  }
-  return null;
-}
-
-function computeConfidence(kind: AnchorKind, positionRatio: number): number {
-  const base = KIND_BASE_CONFIDENCE[kind];
-  const positionPenalty = Math.min(0.15, Math.max(0, positionRatio) * 0.15);
-  const raw = base - positionPenalty;
-  return Math.max(0, Math.min(1, Math.round(raw * 100) / 100));
-}
-
-// ── Per-source matching (pure — no DB, no network) ──────────────────────────
-
-/**
- * Match every candidate target against one source's HTML, returning up to
- * `MAX_SUGGESTIONS_PER_SOURCE` matches sorted by confidence. `targets` must
- * already exclude the source item itself (target === source is a §4.1 skip
- * the caller applies before calling this, since it needs no HTML parsing).
- */
-export function matchSourceAgainstTargets(
-  sourceHtml: string | null | undefined,
-  targets: TargetItem[],
-  maxPerSource: number = MAX_SUGGESTIONS_PER_SOURCE,
-): LinkMatch[] {
-  if (!sourceHtml || !sourceHtml.trim() || targets.length === 0) return [];
-
-  const $ = cheerio.load(sourceHtml);
-  const textNodes = collectTextNodes($);
-  if (textNodes.length === 0) return [];
-  const totalLength = textNodes.reduce((sum, n) => sum + n.text.length, 0) || 1;
-  const hrefs = collectHrefs($);
-
-  const candidates: LinkMatch[] = [];
-  for (const target of targets) {
-    if (isAlreadyLinked(hrefs, target)) continue;
-    for (const anchor of target.anchors) {
-      const match = findFirstMatch(textNodes, anchor.text);
-      if (!match) continue;
-      candidates.push({
-        toResourceType: target.resourceType,
-        toResourceId: target.resourceId,
-        anchorText: match.matchedText,
-        confidence: computeConfidence(anchor.kind, match.charOffset / totalLength),
-        matchKind: anchor.kind,
-      });
-      break; // priority order already encoded in target.anchors — first hit wins for this target
-    }
-  }
-
-  candidates.sort((a, b) => b.confidence - a.confidence);
-  return candidates.slice(0, maxPerSource);
-}
-
-// ── Accept-time insertion (pure) ────────────────────────────────────────────
-
-export interface InsertLinkResult {
-  html: string;
-  inserted: boolean;
-}
-
-function escapeHtmlText(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function escapeHtmlAttr(s: string): string {
-  return escapeHtmlText(s).replace(/"/g, "&quot;");
-}
-
-/**
- * cheerio-based link insertion for the Accept flow (§4.2) — finds the FIRST
- * eligible text node (same exclusion rules as matching: not inside an `<a>`
- * or heading) containing `anchorText` and wraps just that substring in
- * `<a href="href">`, leaving every surrounding tag untouched. NEVER a regex
- * replace over the raw HTML string (would silently strip/garble the rest of
- * the markup on any real-world rich-text body).
- *
- * Returns `{ inserted: false }` unchanged when the anchor text is no longer
- * present (content changed since the suggestion was generated) — callers
- * must treat that as "suggestion stale", not silently save unrelated HTML.
- */
-export function insertLinkIntoHtml(sourceHtml: string, anchorText: string, href: string): InsertLinkResult {
-  if (!sourceHtml || !sourceHtml.trim() || !anchorText.trim()) {
-    return { html: sourceHtml, inserted: false };
-  }
-
-  // Fragment mode (§ fix 3): `cheerio.load(sourceHtml)` (document mode)
-  // hoists a leading `<style>`/`<meta>`/`<title>`/`<link>`/`<base>` into a
-  // synthesized `<head>`, and `$("body").html()` then excludes it —
-  // silently DELETING those elements from the saved content. Loading as a
-  // fragment (`cheerio.load(sourceHtml, null, false)`) + serializing the
-  // fragment root directly (`$.html()`, not `$("body").html()`) keeps
-  // every element exactly where it was.
-  const $ = cheerio.load(sourceHtml, null, false);
-  const textNodes = collectTextNodes($);
-  const re = buildAnchorRegex(anchorText);
-
-  for (const { el, text } of textNodes) {
-    const m = text.match(re);
-    if (!m || typeof m.index !== "number") continue;
-
-    const matchedText = m[1];
-    const before = text.slice(0, m.index);
-    const after = text.slice(m.index + matchedText.length);
-    const linkHtml = `<a href="${escapeHtmlAttr(href)}">${escapeHtmlText(matchedText)}</a>`;
-    const replacementHtml = `${escapeHtmlText(before)}${linkHtml}${escapeHtmlText(after)}`;
-
-    $(el).replaceWith(replacementHtml);
-    return { html: $.html(), inserted: true };
-  }
-
-  return { html: sourceHtml, inserted: false };
-}
-
 // ── DB orchestration ─────────────────────────────────────────────────────────
 
 export interface InternalLinksSummary {
@@ -435,6 +186,8 @@ export interface InternalLinksSummary {
    *  result so the AI cost of a run is visible without reading logs. */
   synonymRequests: number;
   sourcesScanned: number;
+  /** Sources whose HTML is too large or too nested to be processed here. */
+  sourcesSkipped: number;
   created: number;
   updated: number;
   /** True if the shop's MAX_PENDING_PER_SHOP cap was hit before every source
@@ -680,13 +433,45 @@ export async function runInternalLinkSuggestions(shop: string, deps: RunInternal
   let updated = 0;
   let cappedByPendingLimit = false;
   let processed = 0;
+  let sourcesSkipped = 0;
+
+  /** Failed sources and worker time spent; past either limit the rest is skipped. */
+  let strikes = 0;
+  let workerMs = 0;
+  /** Matching runs in the analysis worker, never on this thread. */
+  const matchInPool = async (source: SourceItem): Promise<LinkMatch[]> => {
+    if (!source.html || !source.html.trim() || targets.length === 0) return [];
+    if (strikes >= MAX_SOURCE_STRIKES || workerMs >= MAX_RUN_WORKER_MS) {
+      sourcesSkipped++;
+      return [];
+    }
+    try {
+      return await matchSourceInWorker(
+        source.html,
+        targets,
+        { resourceType: source.resourceType, resourceId: source.resourceId },
+        { owner: shop, interactive: false, onTiming: (ms) => (workerMs += ms) },
+      );
+    } catch (err) {
+      // No worker is our fault, not the source's: the run fails with a code.
+      if (err instanceof HtmlAnalysisError && err.reason === "unavailable") {
+        throw new Error("links_analysis_unavailable");
+      }
+      strikes++;
+      sourcesSkipped++;
+      logger.warn("[SEO-Links] Source skipped, could not be processed", {
+        context: "SEO",
+        resourceType: source.resourceType,
+        resourceId: source.resourceId,
+        reason: err instanceof HtmlAnalysisError ? err.reason : String(err),
+      });
+      return [];
+    }
+  };
 
   for (const source of sources) {
     processed++;
-    const eligibleTargets = targets.filter(
-      (t) => !(t.resourceType === source.resourceType && t.resourceId === source.resourceId),
-    );
-    const matches = matchSourceAgainstTargets(source.html, eligibleTargets);
+    const matches = await matchInPool(source);
 
     for (const match of matches) {
       const candidateKey = suggestionKey({
@@ -809,6 +594,7 @@ export async function runInternalLinkSuggestions(shop: string, deps: RunInternal
     targetsWithSynonyms,
     synonymRequests,
     sourcesScanned: sources.length,
+    sourcesSkipped,
     created,
     updated,
     cappedByPendingLimit,

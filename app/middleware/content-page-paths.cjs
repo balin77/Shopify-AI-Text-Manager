@@ -29,10 +29,17 @@ const CONTENT_PAGE_PATHS = [
   '/app/content',
 ];
 
+// A loop, not `/\/+$/`: that regex is quadratic on a long run of slashes.
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 // React Router's single fetch posts a page action to `<path>.data`.
 function isContentPagePath(reqPath) {
   let p = reqPath.endsWith('.data') ? reqPath.slice(0, -'.data'.length) : reqPath;
-  if (p.length > 1) p = p.replace(/\/+$/, '');
+  if (p.length > 1) p = stripTrailingSlashes(p);
   return CONTENT_PAGE_PATHS.some((base) => p === base || p.startsWith(base + '/'));
 }
 

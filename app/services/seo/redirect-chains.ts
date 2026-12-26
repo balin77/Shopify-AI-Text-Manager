@@ -18,6 +18,7 @@
  */
 
 import type { UrlRedirect } from "./redirects.service";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 /** Beyond this a chain is, for every practical purpose, a loop — and Google
  *  gives up long before. Also the guard that keeps a cyclic list from spinning. */
@@ -44,7 +45,7 @@ export interface RedirectChain {
 export function normalizeRedirectPath(raw: string): string {
   let p = (raw ?? "").trim().toLowerCase();
   if (!p) return "";
-  if (p.length > 1 && p.endsWith("/")) p = p.replace(/\/+$/, "");
+  if (p.length > 1 && p.endsWith("/")) p = stripTrailingSlashes(p);
   return p;
 }
 

@@ -14,6 +14,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
+import { htmlWorkerPath } from "~/services/seo/html-worker.server";
 
 const ROOT = path.resolve(__dirname, "../..");
 
@@ -74,6 +75,25 @@ describe("Dockerfile runtime modules", () => {
     }
 
     expect(missing).toEqual([]);
+  });
+
+  it("ships the HTML analysis worker and what it imports", () => {
+    // Loaded from the source tree at runtime (the built server is one bundle),
+    // so nothing but this would notice a file the image does not carry.
+    const { dirs } = dockerfileCopies();
+    const worker = path.relative(ROOT, htmlWorkerPath()).replace(/\\/g, "/");
+    const queue = [worker];
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const file = queue.shift()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      expect(existsSync(path.join(ROOT, file)), file).toBe(true);
+      expect(dirs.some((d) => file.startsWith(`${d}/`)), `${file} is not copied`).toBe(true);
+      // These use extension-full specifiers, matched by the shared helper.
+      queue.push(...relativeJsImports(file, path.dirname(file)));
+    }
+    expect(seen.size).toBeGreaterThanOrEqual(3);
   });
 
   it("ships the orphan-run recovery the stuck-task reaper imports", () => {

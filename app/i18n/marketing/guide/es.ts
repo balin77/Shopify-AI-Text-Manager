@@ -898,6 +898,7 @@ export const guideEs: GuideCopy = {
           paragraphs: [
             "El segundo informe lee el mismo rastreo: ¿puede Google indexar una página (noindex, canonical)? ¿Tiene H1, meta descripción, contenido suficiente, imágenes con texto alternativo? ¿Hay títulos duplicados?",
             "Los informes filtran las falsas alarmas — páginas de políticas que técnicamente no admiten meta descripción, por ejemplo, o páginas que excluiste a propósito. Cuando un hallazgo pertenece a un contenido, un clic abre el editor correspondiente.",
+            "El informe no evalúa las páginas extremadamente grandes o extremadamente anidadas; en ese caso faltan en los resultados, en lugar de darse por correctas. El análisis lo indica entonces y no muestra la lista de páginas sin enlaces internos.",
           ],
         },
         {
@@ -992,7 +993,7 @@ export const guideEs: GuideCopy = {
         {
           heading: "Aplicar",
           paragraphs: [
-            "Antes de aceptar ves una vista previa del texto con el nuevo enlace; al confirmar, se inserta y se guarda en Shopify. Las sugerencias rechazadas no vuelven en rastreos posteriores. Los enlaces internos ayudan a los visitantes y muestran a los buscadores qué páginas van juntas.",
+            "Antes de aceptar ves una vista previa del texto con el nuevo enlace; al confirmar, se inserta y se guarda en Shopify. Las sugerencias rechazadas no vuelven en rastreos posteriores. Los enlaces internos ayudan a los visitantes y muestran a los buscadores qué páginas van juntas. Los textos extremadamente grandes o extremadamente anidados se omiten; en ellos puedes poner el enlace a mano en el editor.",
           ],
         },
       ],

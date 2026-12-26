@@ -114,6 +114,7 @@ import {
   type SyncedTranslation,
   valueSurfacePreviousDigests,
 } from "./stale-translations.shared";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 export type { PrimaryContentEntry, SyncedTranslation } from "./stale-translations.shared";
 
@@ -3717,7 +3718,7 @@ async function pathHasRedirect(gateway: ShopifyApiGateway, path: string): Promis
   try {
     const { listRedirects } = await import("../seo/redirects.service");
     const { redirects } = await listRedirects(gateway as never, { first: 10, query: `path:${path}` });
-    const norm = (value: string) => value.trim().replace(/\/+$/, "").toLowerCase();
+    const norm = (value: string) => stripTrailingSlashes(value.trim()).toLowerCase();
     return redirects.some((redirect) => norm(redirect.path ?? "") === norm(path));
   } catch {
     return null;

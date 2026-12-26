@@ -5,6 +5,7 @@ import { useI18n } from "../contexts/I18nContext";
 import { HtmlFormattingToolbar } from "./HtmlFormattingToolbar";
 import { sanitizeHTML } from "../utils/sanitizer";
 import "../styles/AIEditableField.css";
+import { stripTags } from "../utils/text-bounds.js";
 
 interface AIInstructionFieldGroupProps {
   fieldName: string;
@@ -149,7 +150,7 @@ export function AIInstructionFieldGroup({
                 />
               )}
               <Text as="p" variant="bodySm" tone="subdued">
-                {formatValue.replace(/<[^>]*>/g, "").length} {t.products.characters}
+                {stripTags(formatValue, "").length} {t.products.characters}
               </Text>
             </>
           )}

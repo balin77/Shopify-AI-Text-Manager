@@ -78,6 +78,7 @@ import { getCachedShopLocales } from "../utils/shop-locales-cache.server";
 import type { WebVitalDevice } from "../services/seo/web-vitals.types";
 import { buildAltImageMatches, type AltImageMatch } from "../services/seo/alt-image-matches";
 import type { DataResponse } from "~/types/data-response";
+import { stripTrailingSlashes } from "../utils/text-bounds.js";
 
 const SHOP_HOST_QUERY = `#graphql
   query seoPerformanceShopHost {
@@ -2177,7 +2178,7 @@ export default function SeoPerformance() {
    * "you just measured this" confirmation.
    */
   const recentRun = useMemo(() => {
-    const normalize = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+    const normalize = (u: string) => stripTrailingSlashes(u.trim()).toLowerCase();
     const target = normalize(targetUrl);
     const candidates: { id: string | null; at: number }[] = [];
 

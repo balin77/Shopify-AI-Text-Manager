@@ -28,7 +28,6 @@ import {
   selfCanonicalPages,
   type OnPageRow,
 } from "../services/seo/onpage.service";
-import { isAuditType, type AuditType } from "../services/seo/resource-types.shared";
 
 const SHOP_NAME_QUERY = `#graphql
   query seoOnPageExportShopName {
@@ -238,24 +237,9 @@ async function buildRows(
     case "images":
       return findImagesWithoutAlt(pages).map((r) => flat(r, "images_without_alt", r.detail ?? ""));
     case "headDrift": {
-      const { computeHeadDrift } = await import("../services/seo/crawl.service");
+      const { computeHeadDrift, buildHeadDriftCandidates } = await import("../services/seo/crawl.service");
       const shopName = await fetchShopName(ctx.admin, ctx.shop);
-      const candidates = pages
-        .filter(
-          (p) =>
-            p.resourceId &&
-            // Policies resolve to a real id but store no SEO title — same
-            // narrowing the report applies (onpage-report.server.ts).
-            isAuditType(p.resourceType) &&
-            p.locale === "" &&
-            p.statusCode >= 200 &&
-            p.statusCode < 300,
-        )
-        .map((p) => ({
-          resourceType: p.resourceType as AuditType,
-          resourceId: p.resourceId as string,
-          crawledTitle: p.title,
-        }));
+      const candidates = buildHeadDriftCandidates(pages);
       // `locale === ""` matches the candidate filter above — see the note in
       // onpage-report.server.ts.
       const urlByResource = new Map(

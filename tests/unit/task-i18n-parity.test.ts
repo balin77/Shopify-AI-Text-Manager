@@ -48,6 +48,7 @@ const MAXIMAL: [string, unknown][] = [
       pagesBroken: 1,
       pagesServerError: 1,
       pagesBlocked: 1,
+      pagesNotAnalyzed: 1,
       orphanCount: 1,
       headDriftCount: 1,
       externalFound: 1,
@@ -86,6 +87,7 @@ const MAXIMAL: [string, unknown][] = [
     "seoInternalLinks",
     {
       sourcesScanned: 1,
+      sourcesSkipped: 1,
       targetsConsidered: 1,
       created: 1,
       updated: 1,

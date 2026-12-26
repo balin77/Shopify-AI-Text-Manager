@@ -43,6 +43,7 @@ import type {
   QualityIssue,
   QualityResult,
 } from "./pagespeed.types";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 /**
  * How long a stored audit may still answer a plain (non-forced) run.
@@ -504,7 +505,7 @@ function parsePageSpeedResponseInner(
 
 /** Compare two URLs ignoring a trailing slash, so `/x` vs `/x/` is not reported as a redirect. */
 function sameUrl(a: string, b: string): boolean {
-  const norm = (u: string) => u.replace(/\/+$/, "");
+  const norm = (u: string) => stripTrailingSlashes(u);
   return norm(a) === norm(b);
 }
 

@@ -21,9 +21,13 @@
  * The link GRAPH is not persisted (§2 — would be ~200k rows on a 2000-page
  * crawl): inbound/outbound counts are aggregated in-memory, and only broken
  * edges are written to `SeoCrawlBrokenLink`.
+ *
+ * HTML, XML and the link sweep are analysed in a worker thread with a hard
+ * limit (`html-worker.server.ts`), never on this thread: the process is shared
+ * by every merchant. A page that cannot be analysed keeps its row but stays
+ * "not judged".
  */
 
-import * as cheerio from "cheerio";
 import type { PrismaClient } from "@prisma/client";
 import { Semaphore } from "../../utils/semaphore";
 import { parseRobots, type RobotsGroup } from "./aeo.service";
@@ -40,9 +44,34 @@ import {
   type ExternalTarget,
 } from "./external-links.server";
 import { isAuditType, type AuditType, type DeepLinkType } from "./resource-types.shared";
-// Cap on recorded @type values per page. Shared with the live audit, which
-// refuses to read a truncated list as proof — see crawl.shared.ts.
-import { MAX_JSON_LD_TYPES_PER_PAGE } from "./crawl.shared";
+import { SITEMAP_PAGE_URL_CAP } from "../../utils/html-analysis-limits";
+import {
+  analyzeStorefrontPageInWorker,
+  parseSitemapXmlInWorker,
+  HtmlAnalysisError,
+  type HtmlJobOptions,
+  type SitemapXml,
+  type StorefrontPageAnalysis,
+} from "./html-worker.server";
+import {
+  readResponseCapped,
+  BODY_READ_TIMEOUT_MS,
+  BODY_READ_TOTAL_MS,
+  type BodyReadBudget,
+} from "./capped-body.server";
+import { PAGES_NOT_ANALYZED_CODE, snapshotKnowsParseState } from "./crawl.shared";
+import { MAX_CRAWL_URL_LENGTH } from "./external-links.shared";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
+
+// The pure extractors live beside the worker that runs them.
+export {
+  extractJsonLdTypes,
+  extractAppJsonLdTypes,
+  extractSocialTags,
+  extractMetaRobots,
+  countImagesWithoutAlt,
+  type SocialTagExtract,
+} from "../../utils/html-analysis.js";
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -71,6 +100,23 @@ export const CRAWL_BFS_MAX_DEPTH = 5;
 const REDIRECT_MAX_HOPS = 3;
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2MB stream cap
+/** robots.txt cap, like Google's 500 KiB. */
+const MAX_ROBOTS_BYTES = 512 * 1024;
+/** Bounds of the compiled robots matcher (Shopify's default file is about 5 KB). */
+const MAX_ROBOTS_RULES = 2000;
+const MAX_ROBOTS_RULE_CHARS = 64 * 1024;
+/** Distinct URLs the crawl remembers, and their total length: memory is bounded
+ *  in bytes, not only in entries. */
+const MAX_DISCOVERED_URLS = 200_000;
+const MAX_URL_CHARS_PER_RUN = 40_000_000;
+/** Pages that failed or were slow to analyse before the rest of the run is no
+ *  longer analysed, so one storefront cannot occupy the shared pool for hours. */
+export const MAX_ANALYSIS_FAILURES = 20;
+/** A page that took longer than this counts towards that limit (an ordinary
+ *  page takes about 0.1 s, a 2 MB one 0.3 s). */
+const SLOW_ANALYSIS_MS = 2000;
+/** Time limit of one page's analysis. */
+const PAGE_ANALYSIS_TIMEOUT_MS = 5000;
 /** Consecutive 403/429 before the crawler backs all the way off. */
 const BOT_BLOCK_THRESHOLD = 3;
 /** How long everything pauses when that threshold is hit. Shopify's storefront
@@ -120,30 +166,6 @@ const CRAWL_CONCURRENCY = 2;
 const RETRY_AFTER_MAX_MS = 5_000;
 /** Fallback pause before the single 429 retry when no `Retry-After` was sent. */
 const RATE_LIMIT_BACKOFF_MS = 2_000;
-/**
- * How long a response BODY may go WITHOUT delivering a byte, armed once the
- * headers are in. Same order as REQUEST_TIMEOUT_MS: this is the second half of
- * one request.
- *
- * Idle, not total, and the distinction is the whole point. The failure this
- * guards is a host that sends headers and then falls silent — no bytes, ever.
- * A total budget would also cut off a page that is arriving steadily but
- * slowly and report it as unreachable, which is a healthy page turned into a
- * broken-link finding: exactly the class of false positive the rest of this
- * report filters out.
- */
-const BODY_READ_TIMEOUT_MS = 10_000;
-/**
- * Ceiling on the whole body read regardless of progress. The idle timer alone
- * cannot bound a trickle (a byte every nine seconds resets it forever), and
- * this must not be able to hold one of only CRAWL_CONCURRENCY slots
- * indefinitely — the hang it exists to prevent. Generous on purpose: at the
- * 2 MB body cap this is under 35 KB/s, slower than any storefront CDN serves.
- */
-const BODY_READ_TOTAL_MS = 60_000;
-/** Race marker for that deadline — a symbol, so it can never be confused with a
- *  legitimate `ReadableStreamReadResult` or with a body that read as `""`. */
-const TIMED_OUT = Symbol("body-read-timeout");
 /** Bytes of a non-HTML block page read purely to identify the blocker. */
 const BLOCK_BODY_SNIFF_BYTES = 8 * 1024;
 /** Request spacing: the starting floor, the ceiling the adaptive backoff
@@ -174,14 +196,14 @@ export function decaySpacingMs(current: number, base = BASE_SPACING_MS): number 
  *  must not grow unbounded memory; not in the plan text, defensive only. */
 const MAX_EDGES_TRACKED = 100_000;
 const MAX_BROKEN_LINKS_PERSISTED = 1000;
-const MAX_SITEMAP_SEED_URLS = 5000;
+const MAX_SITEMAP_SEED_URLS = SITEMAP_PAGE_URL_CAP;
 /** Sub-sitemaps expanded from a sitemap index. Same bound as the sitemap
  *  section's MAX_SUB_SITEMAPS — a shop with more than 25 sub-sitemaps is past
  *  the point where seeding adds anything the BFS won't find. */
 const MAX_SUB_SITEMAPS_SEEDED = 25;
 
 export function crawlUserAgent(appUrl: string): string {
-  return `ContentPilotSEO/1.0 (+${appUrl.replace(/\/+$/, "")}/bot)`;
+  return `ContentPilotSEO/1.0 (+${stripTrailingSlashes(appUrl)}/bot)`;
 }
 
 // ── URL normalization (§3.2, pure + unit-tested) ────────────────────────────
@@ -271,11 +293,12 @@ export function normalizeCrawlUrl(
   }
 
   if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
-    u.pathname = u.pathname.replace(/\/+$/, "");
+    u.pathname = stripTrailingSlashes(u.pathname);
   }
   if (u.pathname === "") u.pathname = "/";
 
-  return u.toString();
+  const out = u.toString();
+  return out.length > MAX_CRAWL_URL_LENGTH ? null : out;
 }
 
 // The private/loopback IP guard lives in app/utils/private-host.ts since the
@@ -316,9 +339,7 @@ export function isSameOriginCrawlTarget(url: string, canonicalHost: string, alia
  * convention.
  */
 export function isAllowedByRobots(groups: RobotsGroup[], pathname: string, userAgent: string): boolean {
-  const ua = userAgent.toLowerCase();
-  const specific = groups.find((g) => g.agents.some((a) => a !== "*" && ua.includes(a)));
-  const group = specific ?? groups.find((g) => g.agents.includes("*")) ?? null;
+  const group = selectRobotsGroup(groups, userAgent);
   if (!group) return true;
 
   let bestLen = -1;
@@ -331,6 +352,60 @@ export function isAllowedByRobots(groups: RobotsGroup[], pathname: string, userA
     }
   }
   return allowed;
+}
+
+/** The group that applies to our user agent: a specific one, else `*`. */
+function selectRobotsGroup(groups: RobotsGroup[], userAgent: string): RobotsGroup | null {
+  const ua = userAgent.toLowerCase();
+  const specific = groups.find((g) => g.agents.some((a) => a !== "*" && ua.includes(a)));
+  return specific ?? groups.find((g) => g.agents.includes("*")) ?? null;
+}
+
+interface RobotsTrieNode {
+  next: Map<number, RobotsTrieNode>;
+  /** Set where a rule ends. */
+  allow?: boolean;
+}
+
+/**
+ * `isAllowedByRobots` compiled once, for a run that asks once per link: the one
+ * applying group's rules become a prefix tree, so a question costs the length of
+ * its path and not the number of rules. Same answers (first rule wins between
+ * equal prefixes, an empty path is no rule) for any file within the bounds; rules
+ * past them are ignored.
+ */
+export function createRobotsMatcher(groups: RobotsGroup[], userAgent: string): (pathname: string) => boolean {
+  const root: RobotsTrieNode = { next: new Map() };
+  let rules = 0;
+  let chars = 0;
+  for (const rule of selectRobotsGroup(groups, userAgent)?.rules ?? []) {
+    if (rule.path === "") continue;
+    if (rules >= MAX_ROBOTS_RULES || chars + rule.path.length > MAX_ROBOTS_RULE_CHARS) break;
+    rules += 1;
+    chars += rule.path.length;
+    let node = root;
+    for (let i = 0; i < rule.path.length; i++) {
+      const code = rule.path.charCodeAt(i);
+      let child = node.next.get(code);
+      if (!child) {
+        child = { next: new Map() };
+        node.next.set(code, child);
+      }
+      node = child;
+    }
+    node.allow ??= rule.type === "allow";
+  }
+
+  return (pathname) => {
+    let node: RobotsTrieNode | undefined = root;
+    let allowed = true;
+    for (let i = 0; i < pathname.length; i++) {
+      node = node.next.get(pathname.charCodeAt(i));
+      if (!node) break;
+      if (node.allow !== undefined) allowed = node.allow;
+    }
+    return allowed;
+  };
 }
 
 // ── Broken-link classification (§3.1, pure + unit-tested) ──────────────────
@@ -541,15 +616,25 @@ export function dominantBlockSource(counts: Map<BlockSource, number>): BlockSour
 }
 
 /**
- * `SeoCrawlSnapshot.error` carries the bot-block attribution appended as
- * `bot_blocked:<source>` so the UI can name the blocker without a schema
- * change. Both forms parse — rows written before the attribution existed are
- * plain `bot_blocked`.
+ * `SeoCrawlSnapshot.error` carries its details appended to the code, so the UI
+ * can show them without a schema change: `bot_blocked:<source>` (rows written
+ * before the attribution existed are plain `bot_blocked`) and
+ * `pages_not_analyzed:<n>[:page_limit]` (a `capped` run, not a failure: n pages
+ * were not or not completely evaluated; `page_limit` = it also hit the cap).
  */
-export function parseCrawlError(error: string | null): { code: string | null; blockedBy: BlockSource | null } {
-  if (!error) return { code: null, blockedBy: null };
-  const [code, source] = error.split(":");
-  return { code, blockedBy: (source as BlockSource) || null };
+export function parseCrawlError(error: string | null): {
+  code: string | null;
+  blockedBy: BlockSource | null;
+  notAnalyzed?: number;
+  pageLimitHit?: boolean;
+} {
+  const [code, detail, extra] = error ? error.split(":") : [];
+  const partial = code === PAGES_NOT_ANALYZED_CODE;
+  return {
+    code: code || null,
+    blockedBy: partial ? null : (detail as BlockSource) || null,
+    ...(partial ? { notAnalyzed: Number(detail) || 0, pageLimitHit: extra === "page_limit" } : {}),
+  };
 }
 
 /** 403 (WAF/bot rule) and 429 (rate limit) mean "a bot filter refused us", NOT
@@ -582,140 +667,6 @@ export function classifyLinkStatus(statusCode: number): LinkStatusClass {
   if (statusCode >= 500) return "server_error";
   if (statusCode >= 400) return "broken";
   return "ok";
-}
-
-// ── JSON-LD detection (§ live structured-data coverage) ────────────────────
-
-/** Defensive bound on a single @type string before it reaches the DB. */
-const MAX_JSON_LD_TYPE_LENGTH = 64;
-
-/** Collect `@type` from one parsed JSON-LD node, following `@graph`. */
-function collectJsonLdTypes(node: unknown, out: string[]): void {
-  if (out.length >= MAX_JSON_LD_TYPES_PER_PAGE) return;
-  if (Array.isArray(node)) {
-    for (const entry of node) collectJsonLdTypes(entry, out);
-    return;
-  }
-  if (!node || typeof node !== "object") return;
-  const obj = node as Record<string, unknown>;
-
-  const rawType = obj["@type"];
-  // `@type` is a string or an array of strings (a node can be several types).
-  for (const t of Array.isArray(rawType) ? rawType : [rawType]) {
-    if (typeof t !== "string") continue;
-    const clean = t.trim().slice(0, MAX_JSON_LD_TYPE_LENGTH);
-    if (clean && out.length < MAX_JSON_LD_TYPES_PER_PAGE) out.push(clean);
-  }
-
-  // A `@graph` wrapper is one script block holding many nodes — Shopify's own
-  // `structured_data` filter and several themes emit that shape, so ignoring it
-  // would report "no markup" for pages that are fully marked up.
-  const graph = obj["@graph"];
-  if (graph) collectJsonLdTypes(graph, out);
-}
-
-/**
- * Every schema.org `@type` served by the page, in document order, REPEATS
- * INCLUDED — two `Product` entries mean two blocks claim to describe the same
- * page, which is the single most common structured-data defect on a Shopify
- * storefront (the theme emits one and an app emits another).
- *
- * Nested types are deliberately NOT collected: an `Offer` inside a `Product`
- * or a `ListItem` inside a `BreadcrumbList` is part of that node, not markup
- * in its own right, and counting it would make every coverage number
- * meaningless. `@graph` members ARE collected — there the nesting is just a
- * container for several top-level nodes.
- */
-export function extractJsonLdTypes($: cheerio.CheerioAPI): string[] {
-  return typesFromScripts($, 'script[type="application/ld+json"]');
-}
-
-/**
- * Only the blocks THIS app emitted, identified by the `data-contentpilot`
- * attribute its storefront block writes on every script tag. A data attribute
- * is inert for JSON-LD consumers, so marking costs nothing and buys the one
- * thing the delivered HTML otherwise cannot tell a merchant: when the same
- * type appears twice on a page, which copy is ours and which is the theme's.
- *
- * Empty on a shop whose theme still runs an older version of the block — the
- * summary treats "app emitted nothing anywhere" as unknown, not as proof the
- * embed is off.
- */
-export function extractAppJsonLdTypes($: cheerio.CheerioAPI): string[] {
-  return typesFromScripts($, 'script[type="application/ld+json"][data-contentpilot]');
-}
-
-/** Cap per page, same purpose as MAX_JSON_LD_TYPES_PER_PAGE: a hostile or
- *  broken page must not be able to grow one DB row without bound. */
-const MAX_SOCIAL_TAGS_PER_PAGE = 60;
-const MAX_SOCIAL_TAG_LENGTH = 64;
-
-export interface SocialTagExtract {
-  /** Every `og:*` property served, in document order, REPEATS INCLUDED. */
-  og: string[];
-  /** Every `twitter:*` name served, same rule. */
-  twitter: string[];
-  /** …of both, the subset THIS app emitted (data-contentpilot). */
-  app: string[];
-}
-
-/**
- * Open Graph / Twitter Card property names served by the page — the social
- * half of the same question `extractJsonLdTypes` answers for schema.org, and
- * for the same reason: most themes set `og:title` and `og:image` themselves,
- * and two `og:image` tags on one page are for Facebook and LinkedIn exactly
- * what two `Product` nodes are for Google.
- *
- * REPEATS ARE KEPT. Collapsing them would throw away the only thing this
- * measurement exists for.
- *
- * Both attribute spellings are read. Open Graph is defined on `property=` and
- * Twitter on `name=`, but real themes mix the two constantly (and both work in
- * practice), so keying off the attribute would report a shop's tags as absent
- * on the basis of a spelling nobody notices. The NAMESPACE decides which
- * bucket a tag lands in, never the attribute it arrived on.
- */
-export function extractSocialTags($: cheerio.CheerioAPI): SocialTagExtract {
-  const og: string[] = [];
-  const twitter: string[] = [];
-  const app: string[] = [];
-
-  $("meta[property], meta[name]").each((_, el) => {
-    if (og.length + twitter.length >= MAX_SOCIAL_TAGS_PER_PAGE) return;
-    const el$ = $(el);
-    const raw = (el$.attr("property") || el$.attr("name") || "").trim().toLowerCase();
-    if (!raw) return;
-    const isOg = raw.startsWith("og:");
-    const isTwitter = raw.startsWith("twitter:");
-    if (!isOg && !isTwitter) return;
-    // A tag with no content is not a delivered tag — an empty `og:image` gives
-    // a scraper nothing, and counting it would report a card that never renders
-    // as covered. It is also how a theme leaves a placeholder behind.
-    if (!(el$.attr("content") || "").trim()) return;
-    const clean = raw.slice(0, MAX_SOCIAL_TAG_LENGTH);
-    (isOg ? og : twitter).push(clean);
-    if (el$.attr("data-contentpilot") !== undefined && app.length < MAX_SOCIAL_TAGS_PER_PAGE) {
-      app.push(clean);
-    }
-  });
-
-  return { og, twitter, app };
-}
-
-function typesFromScripts($: cheerio.CheerioAPI, selector: string): string[] {
-  const out: string[] = [];
-  $(selector).each((_, el) => {
-    if (out.length >= MAX_JSON_LD_TYPES_PER_PAGE) return;
-    const raw = $(el).contents().text().trim();
-    if (!raw) return;
-    try {
-      collectJsonLdTypes(JSON.parse(raw), out);
-    } catch {
-      // Invalid JSON in a script block is a real defect, but this crawl pass
-      // reports what IS served — the in-app validator covers correctness.
-    }
-  });
-  return out;
 }
 
 // `SLOW_PAGE_WARN_MS` lives in crawl.shared.ts — the crawl report renders it in
@@ -784,66 +735,12 @@ export function normalizeHeadTitle(title: string | null | undefined, shopName: s
   let t = decodeHtmlEntities(title || "").trim();
   const name = shopName.trim();
   if (name) {
-    const suffixRe = new RegExp(`[\\s]*[-–—|][\\s]*${escapeRegExp(name)}\\s*$`, "i");
-    t = t.replace(suffixRe, "");
+    // No leading `\s*`: unanchored on its left it is quadratic on a run of
+    // whitespace. The blanks before the dash are trimmed afterwards instead.
+    const suffix = new RegExp(`[-–—|]\\s*${escapeRegExp(name)}$`, "i").exec(t);
+    if (suffix) t = t.slice(0, suffix.index).trimEnd();
   }
   return t.replace(/\s+/g, " ").trim().toLowerCase();
-}
-
-// ── Word count (§3.1) ───────────────────────────────────────────────────────
-
-// ── Indexability + on-page capture (§2.2 / §2.3, pure + unit-tested) ────────
-
-/** Defensive bound before these strings reach the DB. */
-const MAX_META_ROBOTS_LENGTH = 300;
-/** Bound on the stored H1 text (§1.1). */
-const MAX_H1_TEXT_LENGTH = 300;
-
-/**
- * The page's robots meta directives (§2.2), as served.
- *
- * `name` is matched case-insensitively (`[name="robots" i]`) because the
- * attribute value is not case-sensitive in HTML and themes write `ROBOTS` /
- * `Robots` often enough to matter. A `name="googlebot"` tag is collected IN
- * ADDITION and appended with a comma: it OVERRIDES the generic tag for Google
- * and is the more common place for an accidental `noindex`, so dropping it
- * would hide exactly the finding this column exists for. The verdict is
- * derived later (`deriveIndexability`) — nothing is interpreted here.
- */
-export function extractMetaRobots($: cheerio.CheerioAPI): string {
-  const parts: string[] = [];
-  for (const selector of ['meta[name="robots" i]', 'meta[name="googlebot" i]']) {
-    const raw = $(selector).attr("content")?.trim();
-    if (raw) parts.push(raw);
-  }
-  return parts.join(",").slice(0, MAX_META_ROBOTS_LENGTH);
-}
-
-/**
- * Image count and how many of them carry no usable alt text (§2.3). Costs no
- * extra request — the HTML is already parsed.
- *
- * `alt=""` counts as MISSING here, deliberately: it is valid HTML for a
- * decorative image, so this number is a "worth a look" signal, never an error
- * count. The UI must label it "without alt text" — a theme full of decorative
- * icons would otherwise produce hundreds of false alarms.
- */
-export function countImagesWithoutAlt($: cheerio.CheerioAPI): { imgCount: number; imgMissingAlt: number } {
-  const imgs = $("img");
-  let missing = 0;
-  imgs.each((_, el) => {
-    if (!($(el).attr("alt") || "").trim()) missing += 1;
-  });
-  return { imgCount: imgs.length, imgMissingAlt: missing };
-}
-
-function countWords($: cheerio.CheerioAPI): number {
-  const hasBody = $("body").length > 0;
-  const root = (hasBody ? $("body") : $.root()) as cheerio.Cheerio<any>;
-  const clone = root.clone();
-  clone.find("nav, footer, script, style, noscript").remove();
-  const text = clone.text().replace(/\s+/g, " ").trim();
-  return text ? text.split(" ").length : 0;
 }
 
 // ── Fetch layer (redirects, timeout, retry, stream cap) ────────────────────
@@ -868,128 +765,6 @@ interface FetchOutcome {
    * comma-joined from `Headers.get()`, which is exactly what we store.
    */
   xRobotsTag: string;
-}
-
-/**
- * Read a response body, capped at `maxBytes`.
- *
- * Returns `null` when the read FAILED — a stalled connection, an abort from
- * the request timeout, a decode error. That is deliberately not the same value
- * as `""`: a partial body is worse than no body here, because a `<head>` cut
- * halfway through parses cleanly and reports a page as missing its canonical
- * or its title. The caller turns a null into the same status-0 outcome a
- * network error produces, which the retry already covers.
- */
-/** The two clocks a body read runs against — see BODY_READ_TIMEOUT_MS. Passed
- *  as one value so the fetch layer threads a budget, not a pair of numbers. */
-interface BodyReadBudget {
-  /** Longest gap between two chunks. */
-  idleMs: number;
-  /** Ceiling on the whole read regardless of progress. */
-  totalMs: number;
-}
-
-const DEFAULT_BODY_READ_BUDGET: BodyReadBudget = {
-  idleMs: BODY_READ_TIMEOUT_MS,
-  totalMs: BODY_READ_TOTAL_MS,
-};
-
-async function readBodyCapped(
-  res: Response,
-  maxBytes: number,
-  /**
-   * The request's abort controller, aborted when the deadline below expires so
-   * the connection is actually torn down rather than left downloading into a
-   * body nobody will read.
-   */
-  controller?: AbortController,
-  budget: BodyReadBudget = DEFAULT_BODY_READ_BUDGET,
-): Promise<string | null> {
-  // The deadline is enforced HERE rather than left to the abort alone: whether
-  // an abort errors an already-returned body stream is up to the fetch
-  // implementation, and this must free the worker either way — that slot is one
-  // of only CRAWL_CONCURRENCY, so two stalled bodies is a crawl that stops
-  // making progress at all.
-  let expired = false;
-  let fire: () => void = () => {};
-  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
-    fire = () => {
-      expired = true;
-      resolve(TIMED_OUT);
-    };
-  });
-  // Two clocks: `idle` is re-armed by every chunk that arrives, `total` never
-  // is. A steadily-arriving large page trips neither; a silent one trips the
-  // first within `timeoutMs`; a trickle that would reset the first forever
-  // trips the second.
-  let idle = setTimeout(fire, budget.idleMs);
-  const total = setTimeout(fire, budget.totalMs);
-  const rearmIdle = () => {
-    clearTimeout(idle);
-    idle = setTimeout(fire, budget.idleMs);
-  };
-  const clearClocks = () => {
-    clearTimeout(idle);
-    clearTimeout(total);
-  };
-  const giveUp = () => {
-    controller?.abort();
-    return null;
-  };
-
-  const reader = res.body?.getReader?.();
-  // No readable stream (a mocked or non-standard fetch): one buffered read,
-  // under the same deadline — an unbounded `text()` is the stall this guards.
-  if (!reader) {
-    try {
-      const text = await Promise.race([res.text().catch(() => null), deadline]);
-      if (text === TIMED_OUT || expired) return giveUp();
-      if (text === null) return null;
-      return text.length > maxBytes ? text.slice(0, maxBytes) : text;
-    } finally {
-      clearClocks();
-    }
-  }
-
-  const decoder = new TextDecoder();
-  let received = 0;
-  let out = "";
-  try {
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const read = reader.read();
-      // The losing side of the race is abandoned, and it rejects as soon as the
-      // abort below lands — with nothing attached that surfaces as an
-      // unhandledRejection from a read nobody is waiting for any more.
-      read.catch(() => {});
-      const next = await Promise.race([read, deadline]);
-      if (next === TIMED_OUT || expired) return giveUp();
-      if (next.done) break;
-      // Progress: the connection is alive, so the idle clock starts over.
-      rearmIdle();
-      received += next.value.byteLength;
-      out += decoder.decode(next.value, { stream: true });
-      if (received >= maxBytes) {
-        try {
-          await reader.cancel();
-        } catch {
-          /* best-effort */
-        }
-        break;
-      }
-    }
-  } catch {
-    // Uncaught, this rejected all the way out of `fetchAndProcess`, whose
-    // promise nothing catches: the page was dropped without a record and
-    // without incrementing the counter the progress bar reads.
-    return null;
-  } finally {
-    clearClocks();
-    // Tear the stream down too: the abort in `giveUp` closes the connection,
-    // this releases the reader we walked away from.
-    if (expired) reader.cancel().catch(() => {});
-  }
-  return out;
 }
 
 async function fetchOnceWithRedirects(
@@ -1101,7 +876,7 @@ async function fetchOnceWithRedirects(
     // Discard non-HTML content types after the headers (§3.1) — never buffer
     // the body of an image/PDF/etc, and never traverse links out of it.
     if (contentType.toLowerCase().includes("text/html")) {
-      body = await readBodyCapped(res, MAX_BODY_BYTES, controller, bodyBudget);
+      body = (await readResponseCapped(res, MAX_BODY_BYTES, controller, bodyBudget))?.text ?? null;
       // A read that failed is not an empty page: a `<head>` cut halfway
       // through parses cleanly and would be reported as a page missing its
       // title or its canonical. Report it as the network failure it is — the
@@ -1125,7 +900,7 @@ async function fetchOnceWithRedirects(
       // it's what tells a Cloudflare interstitial apart from a bare 403. Never
       // parsed as content (the cheerio path is 2xx-only). A failed read only
       // costs the attribution here, so the status stands either way.
-      body = await readBodyCapped(res, BLOCK_BODY_SNIFF_BYTES, controller, bodyBudget);
+      body = (await readResponseCapped(res, BLOCK_BODY_SNIFF_BYTES, controller, bodyBudget))?.text ?? null;
     }
     return {
       status: res.status,
@@ -1198,33 +973,18 @@ async function fetchWithRetry(
   return once();
 }
 
-interface SitemapDoc {
-  /** `<url><loc>` — real storefront pages. */
-  pageUrls: string[];
-  /** `<sitemap><loc>` — sub-sitemaps of an index, to expand one level. */
-  subSitemaps: string[];
-}
-
 /**
- * Parse one sitemap document, keeping page entries and sub-sitemap references
- * apart.
- *
- * This used to collect every `<loc>` indiscriminately. Shopify's
- * `/sitemap.xml` is ALWAYS an index, so what got seeded were the sub-sitemap
- * XML files themselves — never the pages they list. Two consequences: the
- * sitemap seed contributed no pages at all (an XML file has no `<a href>`, so
- * the BFS found nothing in it), and every sub-sitemap was crawled and
- * persisted as if it were a storefront page — a 4xx on one (a locale-prefixed
- * sitemap of a market that doesn't serve it, say) then showed up in the report
- * as a broken page of the shop, while the sitemap section, which only ever
- * looked at `<url><loc>` entries, correctly reported nothing.
+ * Fetch and parse one sitemap document; `null` when it cannot be read or
+ * analysed. A read sitemap keeps page entries and sub-sitemap references apart
+ * (see `parseSitemapXml`).
  */
 async function fetchSitemapDoc(
   fetchImpl: typeof fetch,
   sitemapUrl: string,
   userAgent: string,
   bodyBudget: BodyReadBudget,
-): Promise<SitemapDoc | null> {
+  parseImpl: (xml: string) => Promise<SitemapXml>,
+): Promise<SitemapXml | null> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -1241,23 +1001,17 @@ async function fetchSitemapDoc(
     // Same capped-read helper as page fetches (§ cheap fix 9) — an
     // unbounded `res.text()` here let a pathological/malicious sitemap
     // buffer an arbitrarily large response into memory.
-    const text = await readBodyCapped(res, MAX_BODY_BYTES, controller, bodyBudget);
+    const read = await readResponseCapped(res, MAX_BODY_BYTES, controller, bodyBudget);
     // A half-read sitemap is not a short sitemap: parsing it would seed a
-    // truncated URL list and look like a complete one.
-    if (text === null) return null;
-    const $ = cheerio.load(text, { xmlMode: true });
-    const pageUrls: string[] = [];
-    $("url > loc").each((_, el) => {
-      const loc = $(el).text().trim();
-      if (loc) pageUrls.push(loc);
+    // truncated URL list and look like a complete one. (A body cut off at the
+    // size cap is still parsed, as before.)
+    if (read === null) return null;
+    return await parseImpl(read.text);
+  } catch (err) {
+    logger.warn("[SeoCrawl] Sitemap could not be read", {
+      url: sitemapUrl,
+      error: err instanceof Error ? err.message : String(err),
     });
-    const subSitemaps: string[] = [];
-    $("sitemap > loc").each((_, el) => {
-      const loc = $(el).text().trim();
-      if (loc) subSitemaps.push(loc);
-    });
-    return { pageUrls, subSitemaps };
-  } catch {
     return null;
   }
 }
@@ -1314,6 +1068,9 @@ export interface RunCrawlDeps {
   /** Used to build the crawler's User-Agent (bot info URL). */
   appUrl: string;
   fetchImpl?: typeof fetch;
+  /** The HTML/XML analysis (default: the worker pool). Injectable for tests. */
+  analyzePageImpl?: (html: string, opts?: HtmlJobOptions) => Promise<StorefrontPageAnalysis>;
+  parseSitemapImpl?: (xml: string) => Promise<SitemapXml>;
   /** Injectable NS lookup for `detectMerchantCloudflare` (tests). */
   resolveNsImpl?: (host: string) => Promise<string[]>;
   /** Pause after a run of blocks before resuming. Tests shorten it. */
@@ -1322,6 +1079,9 @@ export interface RunCrawlDeps {
    *  take real wall-clock throttling out of the picture. */
   spacingMs?: number;
   maxPages?: number;
+  /** Memory bounds of a run; tests set them small. */
+  maxDiscoveredUrls?: number;
+  maxUrlCharsPerRun?: number;
   /**
    * Progress heartbeat.
    *
@@ -1387,6 +1147,9 @@ export interface CrawlSummary {
   /** Pages a bot firewall refused (403/429) — deliberately NOT counted as
    *  broken, and never persisted as SeoCrawlBrokenLink rows. */
   pagesBlocked: number;
+  /** Pages whose HTML could not be analysed (too large or too nested, or the
+   *  run's failure limit was reached). Their rows stay "not judged". */
+  pagesNotAnalyzed: number;
   /** The blocker behind the majority of `pagesBlocked`, best-effort from the
    *  response headers. Only surfaced to the UI when the crawl aborted (it is
    *  encoded into `error` as `bot_blocked:<source>`); on a completed crawl the
@@ -1441,6 +1204,8 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     shopName,
     appUrl,
     fetchImpl = fetch,
+    analyzePageImpl = analyzeStorefrontPageInWorker,
+    parseSitemapImpl: parseSitemapInput,
     resolveNsImpl,
     coolDownMs = BLOCK_COOLDOWN_MS,
     spacingMs: spacingOverride,
@@ -1470,6 +1235,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
       pagesBroken: 0,
       pagesServerError: 0,
       pagesBlocked: 0,
+      pagesNotAnalyzed: 0,
       blockedBy: null,
       orphanCount: 0,
       headDriftCount: 0,
@@ -1482,9 +1248,11 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     };
   }
 
+  const parseSitemapImpl =
+    parseSitemapInput ?? ((xml: string) => parseSitemapXmlInWorker(xml, { owner: shop }));
   // robots.txt — best-effort; a fetch failure means "allow everything"
   // rather than blocking the whole crawl.
-  let robotsGroups: RobotsGroup[] = [];
+  let robotsAllows: (pathname: string) => boolean = () => true;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -1493,20 +1261,32 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
         headers: { "User-Agent": userAgent },
         signal: controller.signal,
       });
-      if (res.ok) robotsGroups = parseRobots(await res.text());
+      clearTimeout(timer);
+      if (res.ok) {
+        const read = await readResponseCapped(res, MAX_ROBOTS_BYTES, controller, bodyBudget);
+        // A failed read = allow all.
+        if (read) robotsAllows = createRobotsMatcher(parseRobots(read.text), userAgent);
+      }
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    robotsGroups = [];
+    // Unreachable robots.txt = allow everything.
   }
 
   const pages = new Map<string, PageRecord>();
-  const visited = new Set<string>();
-  const discovered = new Set<string>();
+  /** Every URL seen, mapped to its ONE string instance, which edges, counters
+   *  and sets share. */
+  const visited = new Map<string, string>();
+  let urlChars = 0;
+  /** False once the run has no room for another distinct URL string. */
+  const takeUrlChars = (url: string): boolean => {
+    if (urlChars + url.length > (deps.maxUrlCharsPerRun ?? MAX_URL_CHARS_PER_RUN)) return false;
+    urlChars += url.length;
+    return true;
+  };
   const inboundCounts = new Map<string, number>();
   const outboundCounts = new Map<string, number>();
-  const edgeSeen = new Set<string>();
   const edges: { from: string; to: string; anchor: string | null }[] = [];
 
   let pagesStarted = 0;
@@ -1526,6 +1306,11 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
   /** Longest `Retry-After` seen since the last cool-down, in seconds. */
   let askedRetryAfterSec: number | null = null;
   let outstanding = 0;
+  /** Failed or slow analyses, see MAX_ANALYSIS_FAILURES. */
+  let analysisStrikes = 0;
+  let pagesNotAnalyzed = 0;
+  /** Pages of which only a part of the links was followed. */
+  let pagesTruncated = 0;
   /** True until the sitemap seed is finished and the root URL is queued — see
    *  the note in `spawn`'s `finally`. */
   let seeding = true;
@@ -1561,7 +1346,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
       }
       return;
     }
-    if (externalTargets.size >= MAX_EXTERNAL_TARGETS) {
+    if (externalTargets.size >= MAX_EXTERNAL_TARGETS || !takeUrlChars(target)) {
       // Past the bound we stop recording NEW urls. Flagged, logged and shown —
       // a truncation nobody mentions reads as "we checked everything".
       externalTruncated = true;
@@ -1571,13 +1356,16 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     externalLastSource.set(target, fromUrl);
   };
 
-  const recordEdge = (from: string, to: string, anchor: string | null) => {
+  /**
+   * `linked` holds the targets this page already has an edge to: a page's links
+   * are swept once, synchronously, so a per-page set is "one edge per pair".
+   */
+  const recordEdge = (from: string, to: string, anchor: string | null, linked: Set<string>) => {
     if (from === to) return; // self-links don't count as inbound (§3.1)
     outboundCounts.set(from, (outboundCounts.get(from) ?? 0) + 1);
-    const key = `${from}::${to}`;
-    if (edgeSeen.has(key)) return; // one increment per (from,to) pair, not per repeated <a>
+    if (linked.has(to)) return; // one increment per (from,to) pair, not per repeated <a>
     if (edges.length >= MAX_EDGES_TRACKED) return;
-    edgeSeen.add(key);
+    linked.add(to);
     edges.push({ from, to, anchor });
     inboundCounts.set(to, (inboundCounts.get(to) ?? 0) + 1);
   };
@@ -1646,7 +1434,6 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     await awaitCoolDown();
     if (abortedError) return;
     const outcome = await fetchWithRetry(fetchImpl, url, userAgent, primaryDomain, [myshopifyDomain], bodyBudget);
-    pagesCompleted += 1;
 
     if (isBotBlockStatus(outcome.status)) {
       const source = outcome.block?.source ?? "unknown";
@@ -1752,59 +1539,82 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
       if (abortedError) return;
 
       if (outcome.body && outcome.status >= 200 && outcome.status < 300 && depth < CRAWL_BFS_MAX_DEPTH) {
-        let $: cheerio.CheerioAPI;
-        try {
-          $ = cheerio.load(outcome.body);
-        } catch {
+        if (analysisStrikes >= MAX_ANALYSIS_FAILURES) {
+          pagesNotAnalyzed += 1;
           return;
         }
-        record.title = $("title").first().text().trim() || null;
-        record.metaDesc = $('meta[name="description"]').attr("content")?.trim() || null;
-        record.canonical = $('link[rel="canonical"]').attr("href")?.trim() || null;
-        record.h1Count = $("h1").length;
-        record.wordCount = countWords($);
-        // §2.2-§2.3 — free: the HTML is parsed either way.
-        record.metaRobots = extractMetaRobots($);
-        record.indexabilityKnown = true;
-        record.h1First =
-          $("h1").first().text().replace(/\s+/g, " ").trim().slice(0, MAX_H1_TEXT_LENGTH) || null;
-        const images = countImagesWithoutAlt($);
-        record.imgCount = images.imgCount;
-        record.imgMissingAlt = images.imgMissingAlt;
-        // Free: the HTML is already fetched and parsed. This is the only place in
-        // the app that sees what the storefront actually serves — the JSON-LD
-        // section otherwise only validates what the app WOULD emit.
-        record.jsonLdTypes = extractJsonLdTypes($);
-        record.jsonLdAppTypes = extractAppJsonLdTypes($);
-        // The social half of the same question, off the same parsed HTML.
-        const social = extractSocialTags($);
-        record.ogTags = social.og;
-        record.twitterTags = social.twitter;
-        record.ogAppTags = social.app;
-        record.socialKnown = true;
+        let analysis: StorefrontPageAnalysis;
+        try {
+          let ms = 0;
+          analysis = await analyzePageImpl(outcome.body, {
+            owner: shop,
+            timeoutMs: PAGE_ANALYSIS_TIMEOUT_MS,
+            onTiming: (t) => (ms = t),
+          });
+          if (ms > SLOW_ANALYSIS_MS) analysisStrikes += 1;
+        } catch (err: unknown) {
+          if (err instanceof HtmlAnalysisError && err.reason === "unavailable") {
+            // Our fault, not the page's: stop the run instead of reporting
+            // every page as unread. Same brake release as the bot-block abort.
+            if (!abortedError) logger.error("[SeoCrawl] HTML analysis unavailable", { shop, error: err.message });
+            abortedError ??= "analysis_unavailable";
+            coolDownUntil = 0;
+            semaphore.setMinSpacing(0);
+            return;
+          }
+          analysisStrikes += 1;
+          pagesNotAnalyzed += 1;
+          logger.warn("[SeoCrawl] Page could not be analysed", {
+            url,
+            reason: err instanceof HtmlAnalysisError ? err.reason : String(err),
+          });
+          return;
+        }
+        // Another worker may have aborted the run while this page was analysed.
+        if (abortedError) return;
 
-        $("a[href]").each((_, el) => {
-          const href = $(el).attr("href");
-          if (!href) return;
-          const anchor = $(el).text().replace(/\s+/g, " ").trim().slice(0, 200) || null;
-          tryEnqueue(href, depth + 1, url, anchor);
+        // From here to the end of the link sweep everything is synchronous.
+        record.title = analysis.title;
+        record.metaDesc = analysis.metaDesc;
+        record.canonical = analysis.canonical;
+        record.h1Count = analysis.h1Count;
+        record.wordCount = analysis.wordCount;
+        record.metaRobots = analysis.metaRobots;
+        record.indexabilityKnown = true;
+        record.h1First = analysis.h1First;
+        record.imgCount = analysis.imgCount;
+        record.imgMissingAlt = analysis.imgMissingAlt;
+        record.jsonLdTypes = analysis.jsonLdTypes;
+        record.jsonLdAppTypes = analysis.jsonLdAppTypes;
+        record.ogTags = analysis.ogTags;
+        record.twitterTags = analysis.twitterTags;
+        record.ogAppTags = analysis.ogAppTags;
+        record.socialKnown = true;
+        if (analysis.linksTruncated) {
+          pagesTruncated += 1;
+          logger.warn("[SeoCrawl] Page has more links than are followed", { url, followed: analysis.links.length });
+        }
+
+        const linked = new Set<string>();
+        for (const { href, anchor } of analysis.links) {
+          tryEnqueue(href, depth + 1, url, anchor, linked);
           // §6.1 — the same sweep, the other direction. `normalizeCrawlUrl`
           // (inside tryEnqueue) keeps discarding foreign origins; this collects
           // them instead of changing that rule.
           if (checkExternalLinks) trackExternalTarget(href, url, anchor);
-        });
+        }
       }
     } finally {
-      // AFTER this page's own links are queued, never before. `pagesStarted` is
-      // the denominator, so a beat placed between the counter bump and the
-      // enqueues reports a frontier that is exactly this page's links too
-      // small: the last page of a level then reads as "everything queued is
-      // done", i.e. the phase complete, and the next beat drops back to single
-      // digits. With no sitemap seed that was the FIRST page — 90% and then 4%.
-      //
-      // It also makes the window unobservable to the other worker: this was the
-      // only await between `pagesCompleted += 1` and the enqueue sweep, so with
-      // it moved here that whole stretch is synchronous.
+      // The page counts as completed only AFTER its own links are queued, on
+      // every path (early returns and aborts included, exactly once).
+      // `pagesStarted` is the denominator, so a counter bumped before the
+      // enqueues reports a frontier that is this page's links too small: the
+      // last page of a level then reads as "everything queued is done", i.e.
+      // the phase complete, and the next beat drops back to single digits. With
+      // no sitemap seed that was the FIRST page — 90% and then 4%. Counting
+      // here, not after the fetch, also covers the await on the analysis, during
+      // which the other worker can beat.
+      pagesCompleted += 1;
       await maybeHeartbeat();
     }
   };
@@ -1837,11 +1647,25 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
       });
   };
 
-  function tryEnqueue(rawUrl: string, depth: number, fromUrl: string | null, anchor: string | null): void {
+  function tryEnqueue(
+    rawUrl: string,
+    depth: number,
+    fromUrl: string | null,
+    anchor: string | null,
+    linked: Set<string>,
+  ): void {
     if (abortedError) return;
     if (depth > CRAWL_BFS_MAX_DEPTH) return;
     const norm = normalizeCrawlUrl(rawUrl, origin, primaryDomain, [myshopifyDomain]);
     if (!norm) return;
+
+    // A URL already in `visited` passed the denylist/feed/robots checks
+    // before: only the edge is new (the header/footer links of every page).
+    const known = visited.get(norm);
+    if (known !== undefined) {
+      if (fromUrl) recordEdge(fromUrl, known, anchor, linked);
+      return;
+    }
 
     let pathname: string;
     try {
@@ -1853,13 +1677,17 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     // Same treatment as a denylisted path — no page row, and no edge either:
     // a link to a feed is not a broken link to report.
     if (isFeedPath(pathname)) return;
-    if (!isAllowedByRobots(robotsGroups, pathname, userAgent)) return;
+    if (!robotsAllows(pathname)) return;
 
-    if (fromUrl) recordEdge(fromUrl, norm, anchor);
-
-    if (visited.has(norm)) return;
-    visited.add(norm);
-    discovered.add(norm);
+    if (visited.size >= (deps.maxDiscoveredUrls ?? MAX_DISCOVERED_URLS) || !takeUrlChars(norm)) {
+      // Not remembered, so no edge may hold the string either; the link still
+      // counts as outgoing.
+      capped = true;
+      if (fromUrl) outboundCounts.set(fromUrl, (outboundCounts.get(fromUrl) ?? 0) + 1);
+      return;
+    }
+    visited.set(norm, norm);
+    if (fromUrl) recordEdge(fromUrl, norm, anchor, linked);
 
     if (pagesStarted >= maxPages) {
       capped = true;
@@ -1874,17 +1702,23 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
   // SeoCrawlPage rows (they're a data feed, not a storefront page) — that's
   // what `isFeedPath` guarantees for the sub-sitemaps too.
   const sitemapUrl = normalizeCrawlUrl("/sitemap.xml", origin, primaryDomain, [myshopifyDomain]);
-  if (sitemapUrl && isAllowedByRobots(robotsGroups, "/sitemap.xml", userAgent)) {
+  if (sitemapUrl && robotsAllows("/sitemap.xml")) {
     let seeded = 0;
     const seed = (locs: string[]) => {
       for (const loc of locs) {
         if (seeded >= MAX_SITEMAP_SEED_URLS) return;
         seeded += 1;
-        tryEnqueue(loc, 0, null, null);
+        tryEnqueue(loc, 0, null, null, new Set());
       }
     };
 
-    const root = await fetchSitemapDoc(fetchImpl, sitemapUrl, userAgent, bodyBudget);
+    // Analysing sitemaps can wait on the shared pool, and no page completes
+    // meanwhile: keep the task row alive here too.
+    const beatIfSilent = async () => {
+      if (Date.now() - lastHeartbeatAt >= heartbeatMaxIntervalMs) await heartbeat();
+    };
+    const root = await fetchSitemapDoc(fetchImpl, sitemapUrl, userAgent, bodyBudget, parseSitemapImpl);
+    await beatIfSilent();
     if (root) {
       seed(root.pageUrls);
       // Expand the index one level. Routed through the semaphore like every
@@ -1896,7 +1730,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
           const norm = normalizeCrawlUrl(sub, origin, primaryDomain, [myshopifyDomain]);
           if (!norm) return false;
           try {
-            return isAllowedByRobots(robotsGroups, new URL(norm).pathname, userAgent);
+            return robotsAllows(new URL(norm).pathname);
           } catch {
             return false;
           }
@@ -1904,9 +1738,12 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
         .slice(0, MAX_SUB_SITEMAPS_SEEDED);
       const docs = await Promise.all(
         subs.map((sub) =>
-          semaphore.run(() =>
-            abortedError ? Promise.resolve(null) : fetchSitemapDoc(fetchImpl, sub, userAgent, bodyBudget),
-          ),
+          semaphore.run(async () => {
+            if (abortedError) return null;
+            const doc = await fetchSitemapDoc(fetchImpl, sub, userAgent, bodyBudget, parseSitemapImpl);
+            await beatIfSilent();
+            return doc;
+          }),
         ),
       );
       for (const doc of docs) {
@@ -1915,7 +1752,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     }
   }
   seeding = false;
-  tryEnqueue(rootUrl, 0, null, null);
+  tryEnqueue(rootUrl, 0, null, null, new Set());
 
   // Checked AFTER the flag is cleared: everything seeded may already have
   // finished, in which case there is nothing left to wait for and `done` was
@@ -1972,8 +1809,6 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     redirectHops: number;
   }[] = [];
 
-  const headDriftCandidates: { resourceType: AuditType; resourceId: string; crawledTitle: string | null }[] = [];
-
   for (const [url, page] of pages) {
     const cls = classifyLinkStatus(page.statusCode);
     if (cls === "ok") pagesOk += 1;
@@ -2019,30 +1854,24 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
       redirectHops: page.redirectHops,
     });
 
-    // statusCode must be 2xx (§ fix 5): a broken resolved page never had its
-    // body parsed, so `title` is always null there — comparing that against
-    // the DB title is a spurious drift finding, not a real one.
-    // `isAuditType`, not `!== "unknown"`: a policy page now resolves to a real
-    // ShopPolicy id, but that record stores no SEO title to drift against.
-    if (
-      resourceId &&
-      isAuditType(resourceType) &&
-      page.locale === "" &&
-      page.statusCode >= 200 &&
-      page.statusCode < 300
-    ) {
-      headDriftCandidates.push({ resourceType, resourceId, crawledTitle: page.title });
-    }
   }
+
+  // A run of this code always knows its parse state, even if no page at all
+  // could be analysed.
+  const headDriftCandidates = buildHeadDriftCandidates(persistablePages, { knowsParseState: true });
 
   // `isAuditType`, not just `resourceId`: policy pages now resolve to a real id,
   // and the dashboard's orphanPages bucket narrows to the four audit types (its
   // items feed Record<AuditType, …> maps). Counting them here would make the
   // crawl tile disagree with the dashboard on the same snapshot — the exact
   // double-counting the brokenLinks/serverErrors split was introduced to stop.
-  const orphanCount = persistablePages.filter(
-    (p) => p.resourceId && isAuditType(p.resourceType) && p.inboundCount === 0,
-  ).length;
+  // Links of an unread page were never counted, so pages linked only from it
+  // would look orphaned: such a run is reported as incomplete and states none.
+  const incomplete = pagesNotAnalyzed + pagesTruncated;
+  const orphanCount =
+    incomplete > 0
+      ? 0
+      : persistablePages.filter((p) => p.resourceId && isAuditType(p.resourceType) && p.inboundCount === 0).length;
   const headDrift = await computeHeadDrift(db, shop, headDriftCandidates, shopName, Infinity);
   await heartbeat();
 
@@ -2138,7 +1967,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     }
   }
 
-  const status: CrawlSummary["status"] = abortedError ? "failed" : capped ? "capped" : "completed";
+  const status: CrawlSummary["status"] = abortedError ? "failed" : capped || incomplete > 0 ? "capped" : "completed";
 
   // Attribute the blocker. The DNS lookup only runs when a Cloudflare verdict
   // actually needs an owner — a clean crawl never pays for it.
@@ -2150,17 +1979,21 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     const merchantCloudflare = await detectMerchantCloudflare(primaryDomain, resolveNsImpl);
     blockedBy = attributeBlockSource(blockedBy, merchantCloudflare);
   }
-  const error = abortedError === "bot_blocked" && blockedBy ? `bot_blocked:${blockedBy}` : abortedError;
+  let error = abortedError === "bot_blocked" && blockedBy ? `bot_blocked:${blockedBy}` : abortedError;
+  if (!error && incomplete > 0) {
+    error = `${PAGES_NOT_ANALYZED_CODE}:${incomplete}${capped ? ":page_limit" : ""}`;
+  }
 
   return {
     status,
     error: error ?? undefined,
     pagesCrawled: pagesCompleted,
-    totalDiscovered: discovered.size,
+    totalDiscovered: visited.size,
     pagesOk,
     pagesBroken,
     pagesServerError,
     pagesBlocked,
+    pagesNotAnalyzed,
     blockedBy,
     orphanCount,
     headDriftCount: headDrift.count,
@@ -2188,6 +2021,46 @@ export interface HeadDriftItem {
   title: string;
   crawledTitle: string;
   dbTitle: string;
+}
+
+/** The crawl-row columns head drift needs. */
+export interface HeadDriftSourceRow {
+  resourceType: string | null;
+  resourceId: string | null;
+  locale: string;
+  statusCode: number;
+  title: string | null;
+  indexabilityKnown: boolean;
+}
+
+/**
+ * The pages whose <title> can be compared with the stored one — the ONE rule
+ * behind the crawl run, the dashboard bucket, the on-page report and its CSV.
+ *
+ * Primary locale, 2xx (a broken page never had its body parsed, so comparing
+ * its `null` title is a spurious finding), a resource with an SEO title
+ * (`isAuditType`: a policy resolves to an id but stores none), and — in a
+ * snapshot that records its parse state — only pages that were actually read.
+ */
+export function buildHeadDriftCandidates(
+  rows: HeadDriftSourceRow[],
+  options: { knowsParseState?: boolean } = {},
+): HeadDriftCandidate[] {
+  const knows = options.knowsParseState ?? snapshotKnowsParseState(rows);
+  const out: HeadDriftCandidate[] = [];
+  for (const p of rows) {
+    if (
+      p.resourceId &&
+      isAuditType(p.resourceType as DeepLinkType | null) &&
+      p.locale === "" &&
+      p.statusCode >= 200 &&
+      p.statusCode < 300 &&
+      (p.indexabilityKnown || !knows)
+    ) {
+      out.push({ resourceType: p.resourceType as AuditType, resourceId: p.resourceId, crawledTitle: p.title });
+    }
+  }
+  return out;
 }
 
 const AUDIT_TYPE_TO_DELEGATE: Record<AuditType, "product" | "collection" | "article" | "page"> = {

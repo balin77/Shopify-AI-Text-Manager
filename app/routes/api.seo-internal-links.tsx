@@ -40,10 +40,11 @@ import { meetsPlan } from "../utils/planUtils";
 import type { Plan } from "../config/plans";
 import { getCachedShopLocales } from "../utils/shop-locales-cache.server";
 import {
-  insertLinkIntoHtml,
   targetUrlPath,
   groupSuggestionsBySource,
 } from "../services/seo/internal-links.service";
+import { insertLinkInWorker, HtmlAnalysisError } from "../services/seo/html-worker.server";
+import type { InsertLinkResult } from "../services/seo/internal-links.service";
 import { RESOURCE_ROUTE, BULK_ACCEPT_LIMIT } from "../services/seo/internal-links-routes";
 import { suggestionWhere, parseView, parseTypeFilter } from "../services/seo/internal-links-query";
 import { carryLinkIntoTranslations, type CarryOutcome } from "../services/seo/internal-links-translate.server";
@@ -83,7 +84,33 @@ type Insertion =
        *  build the localized href and the localized anchor wording. */
       target: { resourceId: string; resourceType: "Product" | "Collection"; handle: string; title: string };
     }
-  | { ok: false; code: "UNSUPPORTED" | "STALE" | "SOURCE_MISSING" | "TARGET_MISSING"; error: string };
+  | {
+      ok: false;
+      code: "UNSUPPORTED" | "STALE" | "SOURCE_MISSING" | "TARGET_MISSING" | "TOO_COMPLEX" | "TRY_AGAIN";
+      error: string;
+    };
+
+/** The source's field the link would be written into; null when it is gone. */
+async function readSourceHtml(db: any, shop: string, suggestion: SuggestionRecord): Promise<string | null> {
+  const where = { id: suggestion.fromResourceId, shop };
+  if (suggestion.fromResourceType === "Product") {
+    const row = await db.product.findFirst({ where, select: { descriptionHtml: true } });
+    return row?.descriptionHtml ?? null;
+  }
+  if (suggestion.fromResourceType === "Collection") {
+    const row = await db.collection.findFirst({ where, select: { descriptionHtml: true } });
+    return row?.descriptionHtml ?? null;
+  }
+  if (suggestion.fromResourceType === "Article") {
+    const row = await db.article.findFirst({ where, select: { body: true } });
+    return row?.body ?? null;
+  }
+  if (suggestion.fromResourceType === "Page") {
+    const row = await db.page.findFirst({ where, select: { body: true } });
+    return row?.body ?? null;
+  }
+  return null;
+}
 
 /**
  * Where the accepted link would go: the source's CURRENT content with the
@@ -98,20 +125,7 @@ async function computeInsertion(db: any, shop: string, suggestion: SuggestionRec
     return { ok: false, code: "UNSUPPORTED", error: "Unsupported source resource type" };
   }
 
-  let currentHtml: string | null = null;
-  if (suggestion.fromResourceType === "Product") {
-    const row = await db.product.findFirst({ where: { id: suggestion.fromResourceId, shop }, select: { descriptionHtml: true } });
-    currentHtml = row?.descriptionHtml ?? null;
-  } else if (suggestion.fromResourceType === "Collection") {
-    const row = await db.collection.findFirst({ where: { id: suggestion.fromResourceId, shop }, select: { descriptionHtml: true } });
-    currentHtml = row?.descriptionHtml ?? null;
-  } else if (suggestion.fromResourceType === "Article") {
-    const row = await db.article.findFirst({ where: { id: suggestion.fromResourceId, shop }, select: { body: true } });
-    currentHtml = row?.body ?? null;
-  } else if (suggestion.fromResourceType === "Page") {
-    const row = await db.page.findFirst({ where: { id: suggestion.fromResourceId, shop }, select: { body: true } });
-    currentHtml = row?.body ?? null;
-  }
+  const currentHtml = await readSourceHtml(db, shop, suggestion);
 
   if (currentHtml === null) {
     return { ok: false, code: "SOURCE_MISSING", error: "Source content not found" };
@@ -130,9 +144,27 @@ async function computeInsertion(db: any, shop: string, suggestion: SuggestionRec
 
   const targetType = suggestion.toResourceType as "Product" | "Collection";
   const href = targetUrlPath({ resourceType: targetType, handle: targetHandle });
-  const result = insertLinkIntoHtml(currentHtml, suggestion.anchorText, href);
+  // The insertion runs in the analysis worker, never on this thread. The codes
+  // are worded by the page; `error` is the fallback for other callers.
+  let result: InsertLinkResult;
+  try {
+    result = await insertLinkInWorker(currentHtml, suggestion.anchorText, href, {
+      owner: shop,
+      interactive: true,
+    });
+  } catch (err: unknown) {
+    if (err instanceof HtmlAnalysisError && err.reason !== "unavailable") {
+      return { ok: false, code: "TOO_COMPLEX", error: "This content is too large or too nested to add the link automatically." };
+    }
+    return { ok: false, code: "TRY_AGAIN", error: "The content could not be processed right now. Please try again." };
+  }
   if (!result.inserted) {
     return { ok: false, code: "STALE", error: "Anchor text not found in current content" };
+  }
+  // The worker takes a while, and `after` replaces the whole field: an edit
+  // saved meanwhile must not be written over.
+  if ((await readSourceHtml(db, shop, suggestion)) !== currentHtml) {
+    return { ok: false, code: "TRY_AGAIN", error: "The content changed while the link was being added. Please try again." };
   }
 
   return {
@@ -430,7 +462,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (actionType === "previewAccept") {
     const insertion = await computeInsertion(db, shop, suggestion);
     if (!insertion.ok) {
-      const status = insertion.code === "STALE" ? 409 : insertion.code === "UNSUPPORTED" ? 400 : 404;
+      const status =
+        insertion.code === "STALE"
+          ? 409
+          : insertion.code === "UNSUPPORTED" || insertion.code === "TOO_COMPLEX"
+            ? 400
+            : insertion.code === "TRY_AGAIN"
+              ? 200
+              : 404;
       return json({ success: false, code: insertion.code, error: insertion.error }, { status });
     }
     return json({
@@ -447,7 +486,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const ctx = await loadApplyContext(db, shop, admin, carryTranslations);
     const result = await applySuggestion(db, shop, admin, session, ctx, suggestion);
     if (!result.ok) {
-      const status = result.code === "STALE" ? 409 : result.code ? 400 : 500;
+      const status = result.code === "STALE" ? 409 : result.code === "TRY_AGAIN" ? 200 : result.code ? 400 : 500;
       return json({ success: false, code: result.code, error: result.error }, { status });
     }
 

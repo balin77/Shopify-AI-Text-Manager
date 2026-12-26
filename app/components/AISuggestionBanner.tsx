@@ -4,6 +4,7 @@ import { useI18n } from "../contexts/I18nContext";
 import { useSingleLocaleHint } from "../contexts/LocaleAvailabilityContext";
 import { sanitizeHTML } from "../utils/sanitizer";
 import { useMemo } from "react";
+import { stripTags } from "../utils/text-bounds.js";
 
 interface AISuggestionBannerProps {
   fieldType: string;
@@ -54,7 +55,7 @@ export function AISuggestionBanner({
   // Calculate character count (strip HTML tags for accurate count) - memoized for performance
   const charCount = useMemo(() =>
     isHtml
-      ? suggestionText.replace(/<[^>]*>/g, '').length
+      ? stripTags(suggestionText, "").length
       : suggestionText.length,
     [isHtml, suggestionText]
   );

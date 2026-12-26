@@ -14,6 +14,7 @@
  */
 
 import { normalizeCrawlUrl, classifyLinkStatus } from "./crawl.service";
+import { snapshotKnowsParseState } from "./crawl.shared";
 import { deriveIndexability, type IndexabilityVerdict } from "./indexability.shared";
 import { localeVariants } from "./locale-path.shared";
 
@@ -403,18 +404,8 @@ export interface OnPageIssueRow {
   resourceId: string | null;
 }
 
-/**
- * True when this snapshot records WHETHER a page's body was parsed.
- *
- * `indexabilityKnown` is that marker (§2.2), and it is false on every row of a
- * snapshot crawled before the column existed. Which of the two it is decides
- * how the rules below may read the data, so it is asked once per snapshot
- * rather than per row: a single 404 legitimately has no answer, and requiring
- * every row to know would declare a perfectly current snapshot unusable.
- */
-export function snapshotKnowsParseState(pages: OnPageRow[]): boolean {
-  return pages.some((p) => p.indexabilityKnown);
-}
+// Defined in crawl.shared.ts so the head-drift candidates use the same rule.
+export { snapshotKnowsParseState };
 
 /**
  * Pages an on-page rule may judge.
@@ -566,7 +557,7 @@ function quantile(sortedAsc: number[], q: number): number {
  * Thin pages — RELATIVE to their own resource type, never against a fixed
  * word count.
  *
- * `countWords` (crawl.service.ts) strips `nav, footer, script, style,
+ * `countWords` (utils/html-analysis.js) strips `nav, footer, script, style,
  * noscript` but not `header`, `aside`, cookie banners or any other theme
  * boilerplate, so 300-600 "words" is normal on a Shopify product template no
  * matter how empty the description is. Screaming Frog's absolute 200-word

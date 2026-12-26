@@ -207,7 +207,10 @@ export function taskErrorText(raw: string | null | undefined, t: any): string | 
       return crawl.errorStorefrontPassword || null;
     case "invalid_domain":
     case "crawl_failed":
+    case "analysis_unavailable":
       return crawl.errorGeneric || null;
+    case "links_analysis_unavailable":
+      return t?.tasks?.linksAnalysisUnavailable || null;
     // The snapshot half of the same event, as written to SeoCrawlSnapshot.error.
     case "interrupted":
       return crawl.errorInterrupted || null;

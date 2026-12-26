@@ -911,6 +911,7 @@ export const guideDe: GuideCopy = {
           paragraphs: [
             "Der zweite Bericht liest denselben Crawl: Darf Google eine Seite indexieren (noindex, Canonical)? Hat sie eine H1, eine Meta-Beschreibung, genug Inhalt, Bilder mit Alt-Text? Gibt es doppelte Titel?",
             "Die Berichte filtern Fehlalarme heraus — etwa Richtlinien-Seiten, die sich technisch gar nicht mit einer Meta-Beschreibung versehen lassen, oder bewusst ausgeschlossene Seiten. Wo ein Befund zu einem Inhalt gehört, öffnet ein Klick den passenden Editor.",
+            "Seiten, die extrem gross oder extrem verschachtelt sind, wertet der Bericht nicht aus; sie fehlen dann in den Befunden, statt als in Ordnung zu gelten. Der Scan weist dann darauf hin und zeigt keine Liste der Seiten ohne interne Links.",
           ],
         },
         {
@@ -1005,7 +1006,7 @@ export const guideDe: GuideCopy = {
         {
           heading: "Übernehmen",
           paragraphs: [
-            "Vor dem Annehmen sehen Sie eine Vorschau des Textes mit dem neuen Link; nach Ihrer Bestätigung wird er eingefügt und in Shopify gespeichert. Abgelehnte Vorschläge tauchen bei späteren Scans nicht wieder auf. Interne Links helfen Besuchern weiter und zeigen Suchmaschinen, welche Seiten zusammengehören.",
+            "Vor dem Annehmen sehen Sie eine Vorschau des Textes mit dem neuen Link; nach Ihrer Bestätigung wird er eingefügt und in Shopify gespeichert. Abgelehnte Vorschläge tauchen bei späteren Scans nicht wieder auf. Interne Links helfen Besuchern weiter und zeigen Suchmaschinen, welche Seiten zusammengehören. Extrem grosse oder extrem verschachtelte Texte werden übersprungen; dort können Sie den Link von Hand im Editor setzen.",
           ],
         },
       ],

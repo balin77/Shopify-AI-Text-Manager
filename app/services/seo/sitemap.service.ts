@@ -125,12 +125,15 @@
  * exists.
  */
 
-import * as cheerio from "cheerio";
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 import type { PrismaClient } from "@prisma/client";
 import { stripHtml } from "../../utils/seo-score";
 import { METAFIELDS_SET, METAFIELDS_DELETE } from "../../graphql/content.mutations";
 import { MAX_AUDIT_ITEMS_PER_TYPE } from "./audit.service";
+import { SITEMAP_PAGE_URL_CAP } from "../../utils/html-analysis-limits";
+import { parseSitemapXmlInWorker, HtmlAnalysisError, type SitemapXml } from "./html-worker.server";
+import { readResponseCapped } from "./capped-body.server";
+import { logger } from "../../utils/logger.server";
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -150,9 +153,14 @@ const REQUEST_TIMEOUT_MS = 10_000;
  *  defensive cap, not a plan requirement, mirroring crawl.service.ts's
  *  MAX_SITEMAP_SEED_URLS-style guards. */
 const MAX_SUB_SITEMAPS = 25;
+/** Sub-sitemaps read and analysed at a time. */
+const SUB_SITEMAP_LANES = 8;
 /** Cap on URLs kept for the broken-links crossmatch (memory guard on very
  *  large catalogs — entryCount itself is never capped). */
-const MAX_SITEMAP_URLS = 5000;
+const MAX_SITEMAP_URLS = SITEMAP_PAGE_URL_CAP;
+/** Body cap per sitemap file. A cut-off file is treated as unreadable: a count
+ *  from half a file would be a wrong number. */
+const MAX_SITEMAP_BYTES = 8 * 1024 * 1024;
 /** Overall wall-clock budget for fetching a sitemap INDEX's sub-sitemaps
  *  (§ fix 10): fetched concurrently (bounded at MAX_SUB_SITEMAPS, each with
  *  its own REQUEST_TIMEOUT_MS abort) rather than sequentially — up to 25
@@ -343,7 +351,17 @@ export async function computeExclusionSuggestions(
   const crawledWordCountById = new Map<string, number>();
   if (latestSnapshot) {
     const collectionPages = await db.seoCrawlPage.findMany({
-      where: { shop, snapshotId: latestSnapshot.id, resourceType: "collection", resourceId: { not: null }, locale: "" },
+      where: {
+        shop,
+        snapshotId: latestSnapshot.id,
+        resourceType: "collection",
+        resourceId: { not: null },
+        locale: "",
+        // Only a page that answered and was actually read has a word count;
+        // any other row's 0 would suggest hiding a collection nobody saw.
+        statusCode: { gte: 200, lt: 300 },
+        indexabilityKnown: true,
+      },
       select: { resourceId: true, wordCount: true },
     });
     for (const cp of collectionPages) {
@@ -699,6 +717,8 @@ interface XmlFetchOutcome {
   status: number;
   /** Post-redirect URL — how the password redirect is detected. */
   finalUrl: string;
+  /** The body went past MAX_SITEMAP_BYTES (`xml` is then null). */
+  truncated?: boolean;
 }
 
 async function fetchXml(fetchImpl: typeof fetch, url: string): Promise<XmlFetchOutcome> {
@@ -718,10 +738,27 @@ async function fetchXml(fetchImpl: typeof fetch, url: string): Promise<XmlFetchO
 
   const finalUrl = res.url || url;
   if (!res.ok) return { xml: null, status: res.status, finalUrl };
+  const read = await readResponseCapped(res, MAX_SITEMAP_BYTES, controller).catch(() => null);
+  if (read === null) return { xml: null, status: res.status, finalUrl };
+  if (read.truncated) return { xml: null, status: res.status, finalUrl, truncated: true };
+  return { xml: read.text, status: res.status, finalUrl };
+}
+
+/** Parse in the worker; `null` = the same "parse failed" branches as before,
+ *  `"unavailable"` = no worker (our fault, not the file's). Someone is waiting
+ *  on this section, so the job is interactive; `owner` is the shop's domain. */
+async function parseSitemap(url: string, xml: string, owner: string): Promise<SitemapXml | "unavailable" | null> {
   try {
-    return { xml: await res.text(), status: res.status, finalUrl };
-  } catch {
-    return { xml: null, status: res.status, finalUrl };
+    return await parseSitemapXmlInWorker(xml, { owner, interactive: true });
+  } catch (err) {
+    const details = { url, error: err instanceof Error ? err.message : String(err) };
+    if (err instanceof HtmlAnalysisError && err.reason === "unavailable") {
+      logger.error("[Sitemap] Analysis unavailable", details);
+      return "unavailable";
+    } else {
+      logger.warn("[Sitemap] File could not be analysed", details);
+    }
+    return null;
   }
 }
 
@@ -752,6 +789,15 @@ function classifyRootFailure(outcome: XmlFetchOutcome): SitemapFailureReason {
 export async function fetchSitemapInfo(fetchImpl: typeof fetch, primaryDomain: string): Promise<SitemapFetchResult> {
   const sitemapUrl = `https://${primaryDomain}/sitemap.xml`;
   const root = await fetchXml(fetchImpl, sitemapUrl);
+  if (root.truncated) {
+    return {
+      sitemapUrl,
+      entryCount: 0,
+      urls: [],
+      ok: false,
+      failureReason: isPasswordRedirect(root.finalUrl) ? "password" : "notSitemap",
+    };
+  }
   if (!root.xml) {
     const failureReason = classifyRootFailure(root);
     return {
@@ -769,69 +815,76 @@ export async function fetchSitemapInfo(fetchImpl: typeof fetch, primaryDomain: s
     return { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "password" };
   }
 
-  let $: cheerio.CheerioAPI;
-  try {
-    $ = cheerio.load(root.xml, { xmlMode: true });
-  } catch {
+  const doc = await parseSitemap(sitemapUrl, root.xml, primaryDomain);
+  if (doc === "unavailable") {
+    return { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "network" };
+  }
+  // An HTML error/parking page parses happily and simply holds no sitemap
+  // nodes — without this check it would report a valid but empty sitemap
+  // ("Einträge: 0") instead of a fetch problem.
+  if (!doc || (!doc.isIndex && !doc.hasUrlset)) {
     return { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "notSitemap" };
   }
 
-  const subSitemapLocs: string[] = [];
-  $("sitemap > loc").each((_, el) => {
-    const loc = $(el).text().trim();
-    if (loc) subSitemapLocs.push(loc);
-  });
-  const isIndex = $("sitemapindex").length > 0 || subSitemapLocs.length > 0;
-
-  // cheerio in xmlMode parses an HTML error/parking page happily and simply
-  // finds no sitemap nodes — without this check that would report a valid but
-  // empty sitemap ("Einträge: 0") instead of a fetch problem.
-  if (!isIndex && $("urlset").length === 0) {
-    return { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "notSitemap" };
+  if (!doc.isIndex) {
+    return { sitemapUrl, entryCount: doc.urlCount, urls: doc.pageUrls.slice(0, MAX_SITEMAP_URLS), ok: true };
   }
+  const subSitemapLocs = doc.subSitemaps;
 
-  if (!isIndex) {
-    let entryCount = 0;
-    const urls: string[] = [];
-    $("url > loc").each((_, el) => {
-      entryCount += 1;
-      const loc = $(el).text().trim();
-      if (loc && urls.length < MAX_SITEMAP_URLS) urls.push(loc);
-    });
-    return { sitemapUrl, entryCount, urls, ok: true };
-  }
-
-  // Concurrent (§ fix 10), not sequential — each `fetchXml` call already has
-  // its own REQUEST_TIMEOUT_MS abort, so fetching all sub-sitemaps in
-  // parallel bounds the whole batch to roughly one fetch's worth of time
-  // instead of MAX_SUB_SITEMAPS × REQUEST_TIMEOUT_MS. The outer race against
-  // SUB_SITEMAP_FETCH_BUDGET_MS is a defensive backstop on top of that.
+  // Independent lanes, each taking the next file, so at most SUB_SITEMAP_LANES
+  // bodies are held at once and a slow file holds up its own lane only. Each
+  // `fetchXml` call has its own timeout; the budget covers all files and their
+  // analysis together, so their limits do not add up into minutes of a page load.
   const toFetch = subSitemapLocs.slice(0, MAX_SUB_SITEMAPS);
-  const fetchAll = Promise.all(toFetch.map((sub) => fetchXml(fetchImpl, sub)));
+  const deadline = Date.now() + SUB_SITEMAP_FETCH_BUDGET_MS;
   const budgetExceeded = Symbol("sub-sitemap fetch budget exceeded");
-  const budget = new Promise<typeof budgetExceeded>((resolve) =>
-    setTimeout(() => resolve(budgetExceeded), SUB_SITEMAP_FETCH_BUDGET_MS),
-  );
-  const raced = await Promise.race([fetchAll, budget]);
-  if (raced === budgetExceeded) {
-    return { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "budget" };
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<typeof budgetExceeded>((resolve) => {
+    budgetTimer = setTimeout(() => resolve(budgetExceeded), SUB_SITEMAP_FETCH_BUDGET_MS);
+  });
+  const overBudget: SitemapFetchResult = { sitemapUrl, entryCount: 0, urls: [], ok: false, failureReason: "budget" };
+
+  const results: Array<{ urlCount: number; pageUrls: string[] } | undefined> = [];
+  let next = 0;
+  let timedOut = false;
+  const lane = async () => {
+    while (next < toFetch.length && !timedOut) {
+      if (Date.now() > deadline) {
+        timedOut = true;
+        return;
+      }
+      const index = next++;
+      const sub = await fetchXml(fetchImpl, toFetch[index]);
+      // Cut off or unreadable: skipped, as a file that does not parse is.
+      if (!sub.xml) continue;
+      if (timedOut || Date.now() > deadline) {
+        timedOut = true;
+        return;
+      }
+      const subDoc = await parseSitemap(toFetch[index], sub.xml, primaryDomain);
+      if (!subDoc || subDoc === "unavailable") continue;
+      results[index] = subDoc;
+    }
+  };
+  try {
+    const lanes = Promise.all(Array.from({ length: SUB_SITEMAP_LANES }, lane));
+    if ((await Promise.race([lanes, budget])) === budgetExceeded || timedOut) {
+      timedOut = true;
+      return overBudget;
+    }
+  } finally {
+    clearTimeout(budgetTimer);
   }
 
   let entryCount = 0;
   const urls: string[] = [];
-  for (const sub of raced) {
-    if (!sub.xml) continue;
-    let $sub: cheerio.CheerioAPI;
-    try {
-      $sub = cheerio.load(sub.xml, { xmlMode: true });
-    } catch {
-      continue;
+  for (const subDoc of results) {
+    if (!subDoc) continue;
+    entryCount += subDoc.urlCount;
+    for (const loc of subDoc.pageUrls) {
+      if (urls.length >= MAX_SITEMAP_URLS) break;
+      urls.push(loc);
     }
-    $sub("url > loc").each((_, el) => {
-      entryCount += 1;
-      const loc = $sub(el).text().trim();
-      if (loc && urls.length < MAX_SITEMAP_URLS) urls.push(loc);
-    });
   }
 
   return { sitemapUrl, entryCount, urls, ok: true };

@@ -24,6 +24,7 @@ import {
   type RedirectableResource,
   type TranslatedHandleRedirectRequest,
 } from "./handle-redirect.shared";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 /**
  * What the merchant should be told, as a CODE — never as a sentence. This app
@@ -58,7 +59,7 @@ export interface HandleRedirectResult {
 /** Shopify matches redirect paths case-insensitively and slash-normalized, and
  *  so does this app's own chain derivation (`redirect-chains.ts`). */
 function samePath(a: string | null | undefined, b: string): boolean {
-  const norm = (s: string) => s.trim().replace(/\/+$/, "").toLowerCase();
+  const norm = (s: string) => stripTrailingSlashes(s.trim()).toLowerCase();
   return !!a && norm(a) === norm(b);
 }
 

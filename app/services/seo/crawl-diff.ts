@@ -71,7 +71,9 @@ export function diffCrawls(previous: DiffRow[], current: DiffRow[]): CrawlDiff {
   // be wrong: a 404 legitimately has no answer, so requiring every row would
   // mark a perfectly current snapshot as incomparable.
   const knows = (rows: DiffRow[]) => rows.some((r) => r.indexabilityKnown);
-  const indexabilityComparable = knows(previous) && knows(current);
+  const previousKnows = knows(previous);
+  const currentKnows = knows(current);
+  const indexabilityComparable = previousKnows && currentKnows;
 
   for (const row of current) {
     const before = prevByUrl.get(row.url);
@@ -82,7 +84,10 @@ export function diffCrawls(previous: DiffRow[], current: DiffRow[]): CrawlDiff {
     if (before.statusCode !== row.statusCode) {
       statusChanged.push({ url: row.url, from: before.statusCode, to: row.statusCode });
     }
-    if ((before.title ?? "") !== (row.title ?? "")) {
+    // A side that was not read (its snapshot records that) is a gap in the
+    // data, not a title change — a 200 → 404 is already in `statusChanged`.
+    const unread = (r: DiffRow, known: boolean) => known && !r.indexabilityKnown;
+    if (!unread(before, previousKnows) && !unread(row, currentKnows) && (before.title ?? "") !== (row.title ?? "")) {
       titleChanged.push({ url: row.url, from: before.title, to: row.title });
     }
     if (indexabilityComparable) {

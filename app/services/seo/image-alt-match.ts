@@ -26,6 +26,8 @@ const TRANSFORM_SUFFIX_RE = new RegExp(
   `(?:_(?:${NAMED_SIZE_SUFFIXES})|_\\d*x\\d*|_crop_[a-z]+|@\\dx)+$`,
   "i",
 );
+/** Longer than any run of size suffixes a CDN filename can carry. */
+const SUFFIX_SEARCH_CHARS = 300;
 
 /**
  * Normalize an image URL to its filename stem: path basename without the query
@@ -67,7 +69,10 @@ export function normalizeShopifyImageUrl(url: string): string | null {
   const extMatch = basename.match(/^(.*)\.([a-z0-9]+)$/);
   const rawStem = extMatch ? extMatch[1] : basename;
   const ext = extMatch ? extMatch[2] : "";
-  const stem = rawStem.replace(TRANSFORM_SUFFIX_RE, "");
+  // Only the tail is searched: the regex is unanchored on its left, so over an
+  // arbitrarily long name it would be quadratic.
+  const tail = rawStem.slice(-SUFFIX_SEARCH_CHARS);
+  const stem = rawStem.slice(0, rawStem.length - tail.length) + tail.replace(TRANSFORM_SUFFIX_RE, "");
   if (!stem) return null;
   return ext ? `${stem}.${ext}` : stem;
 }

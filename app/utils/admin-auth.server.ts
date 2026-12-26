@@ -10,6 +10,7 @@
  */
 import { createCookie } from "react-router";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { stripTrailingSlashes } from "./text-bounds.js";
 
 export const ADMIN_PASSWORD_MIN_LENGTH = 16;
 export const ADMIN_SESSION_MAX_AGE_MS = 8 * 60 * 60 * 1000;
@@ -106,7 +107,7 @@ export const ADMIN_SECURITY_HEADERS: Readonly<Record<string, string>> = {
  * document handler, so they are deliberately not listed.
  */
 export function isAdminPath(pathname: string): boolean {
-  return pathname.toLowerCase().replace(/\/+$/, "") === "/admin";
+  return stripTrailingSlashes(pathname.toLowerCase()) === "/admin";
 }
 
 /**

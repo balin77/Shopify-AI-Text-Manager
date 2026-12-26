@@ -62,9 +62,17 @@ export interface KeywordOnPageResult {
 }
 
 /** Extract the first H1's text from raw HTML (BEFORE stripping the whole body). */
-function extractH1(html: string): string {
-  const m = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  return m ? stripHtml(m[1]) : "";
+export function extractH1(html: string): string {
+  // Same match as `<h1[^>]*>([\s\S]*?)</h1>`, without rescanning: if the first
+  // "<h1" has no ">" or no closing tag after it, no later one has either.
+  const open = /<h1/i.exec(html);
+  if (!open) return "";
+  const gt = html.indexOf(">", open.index + 3);
+  if (gt < 0) return "";
+  const closing = /<\/h1>/gi;
+  closing.lastIndex = gt + 1;
+  const close = closing.exec(html);
+  return close ? stripHtml(html.slice(gt + 1, close.index)) : "";
 }
 
 function escapeRegExp(s: string): string {

@@ -14,6 +14,7 @@ import { data as json, type ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { db } from "../db.server";
 import { allowWebVitalSample, recordWebVitalSample } from "../services/seo/web-vitals.service";
+import { readBeaconBody } from "../utils/read-body-capped.server";
 
 export async function action({ request }: ActionFunctionArgs) {
   const { session } = await authenticate.public.appProxy(request);
@@ -28,11 +29,15 @@ export async function action({ request }: ActionFunctionArgs) {
     return json({ ok: true }, { status: 200, headers: { "Cache-Control": "no-store" } });
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false }, { status: 200, headers: { "Cache-Control": "no-store" } });
+  const { body, tooLarge } = await readBeaconBody(request);
+  if (!body) {
+    return json(
+      { ok: false },
+      {
+        status: 200,
+        headers: { "Cache-Control": "no-store", ...(tooLarge ? { Connection: "close" } : {}) },
+      },
+    );
   }
 
   try {

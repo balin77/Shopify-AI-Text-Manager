@@ -31,12 +31,13 @@ import {
 import { loadExpectedNoindexReasons } from "./crawl-snapshot.server";
 import {
   computeHeadDrift,
+  buildHeadDriftCandidates,
   groupDuplicateTitles,
   groupDuplicateValues,
   normalizeMetaDescription,
 } from "./crawl.service";
 import { fetchPrimaryDomain } from "../../utils/shop-domain.server";
-import { isAuditType, type AuditType } from "./resource-types.shared";
+import type { AuditType } from "./resource-types.shared";
 
 const UI_ROW_CAP = 100;
 
@@ -217,22 +218,7 @@ export async function buildOnPageReport(
   const metaDuplicates = withResources(metaDuplicatesAll.slice(0, UI_ROW_CAP));
 
   // §3.8 — head drift moved over from the crawl tab, comparison rule unchanged.
-  const headDriftCandidates = pages
-    .filter(
-      (p) =>
-        p.resourceId &&
-        // `isAuditType`, not `!== "unknown"`: a policy page resolves to a real
-        // id now, but ShopPolicy stores no SEO title to drift against.
-        isAuditType(p.resourceType) &&
-        p.locale === "" &&
-        p.statusCode >= 200 &&
-        p.statusCode < 300,
-    )
-    .map((p) => ({
-      resourceType: p.resourceType as AuditType,
-      resourceId: p.resourceId as string,
-      crawledTitle: p.title,
-    }));
+  const headDriftCandidates = buildHeadDriftCandidates(pages);
   // `count` is the TRUE total, `items` the capped slice — the tile must show
   // the former, or every shop past 100 findings reads exactly "100".
   const headDriftResult = await computeHeadDrift(db, shop, headDriftCandidates, shopName, UI_ROW_CAP);

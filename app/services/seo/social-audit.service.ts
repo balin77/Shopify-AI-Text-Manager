@@ -36,7 +36,7 @@
 import type { PrismaClient } from "@prisma/client";
 // APP_SOCIAL_TAGS lives in the shared module because the activation section
 // renders it in component scope — see the comment on it there.
-import { APP_SOCIAL_TAGS, type MarkupTypeStat } from "./markup-activation.shared";
+import { APP_SOCIAL_TAGS, limitMarkupNames, type MarkupTypeStat } from "./markup-activation.shared";
 export { APP_SOCIAL_TAGS };
 import { loadCrawlMarkupPages } from "./crawl-markup-rows.server";
 
@@ -82,6 +82,9 @@ export interface LiveSocialSummary {
   /** Every og:/twitter: property served anywhere, with pages serving it. */
   tagCounts: { tag: string; pages: number }[];
   duplicates: LiveSocialDuplicateRow[];
+  /** Further tag names left out of `tagCounts` / `duplicates`. */
+  tagCountsMore: number;
+  duplicatesMore: number;
   /** Per tag, everything the activation gate needs — see MarkupTypeStat. */
   typeStats: MarkupTypeStat[];
   /**
@@ -93,6 +96,8 @@ export interface LiveSocialSummary {
 }
 
 const MAX_LIVE_EXAMPLES = 5;
+
+const KNOWN_SOCIAL_TAGS: ReadonlySet<string> = new Set(APP_SOCIAL_TAGS);
 
 const COVERAGE_RESOURCE_TYPES: LiveSocialCoverageRow["resourceType"][] = [
   "product",
@@ -160,7 +165,7 @@ export async function summarizeLiveSocial(
   // reads these by name, and a missing entry would only accidentally coincide
   // with "nothing serves it".
   const statTags = new Set<string>([...APP_SOCIAL_TAGS, ...tagPages.keys()]);
-  const typeStats: MarkupTypeStat[] = [...statTags]
+  const allTypeStats: MarkupTypeStat[] = [...statTags]
     .map((tag) => ({
       type: tag,
       // The social block carries no page-type guard — it emits on every page,
@@ -177,6 +182,27 @@ export async function summarizeLiveSocial(
       repeatable: false,
     }))
     .sort((a, b) => b.pages - a.pages || a.type.localeCompare(b.type));
+
+  const typeStats = limitMarkupNames(allTypeStats, (s) => s.type, KNOWN_SOCIAL_TAGS).rows;
+  const tagCounts = limitMarkupNames(
+    [...tagPages.entries()]
+      .map(([tag, pages]) => ({ tag, pages }))
+      .sort((a, b) => b.pages - a.pages || a.tag.localeCompare(b.tag)),
+    (t) => t.tag,
+    KNOWN_SOCIAL_TAGS,
+  );
+  const duplicates = limitMarkupNames(
+    [...duplicateCounts.entries()]
+      .map(([tag, pages]) => ({
+        tag,
+        pages,
+        examples: duplicateExamples.get(tag) ?? [],
+        appIsOneCopy: duplicateAppCounts.get(tag) ?? 0,
+      }))
+      .sort((a, b) => b.pages - a.pages || a.tag.localeCompare(b.tag)),
+    (d) => d.tag,
+    KNOWN_SOCIAL_TAGS,
+  );
 
   const coverage: LiveSocialCoverageRow[] = [];
   for (const resourceType of COVERAGE_RESOURCE_TYPES) {
@@ -211,17 +237,10 @@ export async function summarizeLiveSocial(
     // "nothing found" report.
     notMeasured: measured.length === 0,
     coverage,
-    tagCounts: [...tagPages.entries()]
-      .map(([tag, pages]) => ({ tag, pages }))
-      .sort((a, b) => b.pages - a.pages || a.tag.localeCompare(b.tag)),
-    duplicates: [...duplicateCounts.entries()]
-      .map(([tag, pages]) => ({
-        tag,
-        pages,
-        examples: duplicateExamples.get(tag) ?? [],
-        appIsOneCopy: duplicateAppCounts.get(tag) ?? 0,
-      }))
-      .sort((a, b) => b.pages - a.pages || a.tag.localeCompare(b.tag)),
+    tagCounts: tagCounts.rows,
+    tagCountsMore: tagCounts.more,
+    duplicates: duplicates.rows,
+    duplicatesMore: duplicates.more,
     typeStats,
     appEmbedDetected: anyMarked ? true : null,
   };

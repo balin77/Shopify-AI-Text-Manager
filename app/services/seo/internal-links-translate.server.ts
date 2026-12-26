@@ -50,21 +50,23 @@
 import type { PrismaClient } from "@prisma/client";
 import type { ShopifyApiGateway } from "../shopify-api-gateway.service";
 import { logger } from "../../utils/logger.server";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
+import { eligibleAnchorTextInWorker, insertFirstCandidateInWorker } from "./html-worker.server";
 import {
   fetchDigestsForResource,
   registerAndVerify,
 } from "../translations/verified-translations.server";
-import {
-  eligibleAnchorText,
-  htmlAlreadyLinksTo,
-  insertLinkIntoHtml,
-  targetUrlPath,
-} from "./internal-links.service";
+import { targetUrlPath } from "./internal-links.service";
 
 /** Locales handled in one accept. Beyond this the aliased GraphQL queries grow
  *  without bound; a shop with more published languages than this simply carries
  *  the first N (the rest keep their untouched translation). */
 export const MAX_CARRY_LOCALES = 20;
+
+/** Time one carry step may spend waiting on the analysis worker; the merchant's
+ *  request is open meanwhile. Past it the remaining languages are treated like
+ *  "no anchor found". */
+export const CARRY_WORKER_BUDGET_MS = 60_000;
 
 export interface CarryOutcome {
   /** Locales whose translation was re-registered WITH the localized link. */
@@ -216,7 +218,7 @@ export async function loadLocalePathPrefixes(
     }
     // "/" (domain root) and "/de/" both normalize to a prefix that can be
     // concatenated with "/products/<handle>" without doubling the slash.
-    prefixes.set(locale, pathname.replace(/\/+$/, ""));
+    prefixes.set(locale, stripTrailingSlashes(pathname));
   }
   return prefixes;
 }
@@ -366,18 +368,30 @@ export async function carryLinkIntoTranslations(params: CarryParams): Promise<Ca
     // Pass 1: free candidates (translated target title, anchor verbatim).
     const pending = new Map<string, string>(); // locale -> foreign HTML
     const resolved = new Map<string, string>(); // locale -> foreign HTML WITH link
+    // A translation the worker cannot process is treated like one where no
+    // anchor was found: re-registered verbatim, without the link.
+    const unfit = new Set<string>();
+    let workerMs = 0;
+    const timed = async <T>(job: () => Promise<T>): Promise<T> => {
+      const started = Date.now();
+      try {
+        return await job();
+      } finally {
+        workerMs += Date.now() - started;
+      }
+    };
     for (const locale of withTranslation) {
       const html = sourceTranslations.get(locale)!.get(translationKey)!;
-      const linked = tryInsert({
-        html,
-        locale,
-        prefixes,
-        target,
-        targetTranslations,
-        anchorText,
-        aiAnchor: undefined,
-      });
-      if (linked) resolved.set(locale, linked);
+      if (workerMs >= CARRY_WORKER_BUDGET_MS) {
+        unfit.add(locale);
+        pending.set(locale, html);
+        continue;
+      }
+      const linked = await timed(() =>
+        tryInsert({ shop, html, locale, prefixes, target, targetTranslations, anchorText, aiAnchor: undefined }),
+      );
+      if (linked.failed) unfit.add(locale);
+      if (linked.html) resolved.set(locale, linked.html);
       else pending.set(locale, html);
     }
 
@@ -385,32 +399,41 @@ export async function carryLinkIntoTranslations(params: CarryParams): Promise<Ca
     // own text, not just the anchor, so it can return the wording that text
     // really uses ("portalápices"), not a dictionary translation of the anchor
     // ("portalápiz") that the whole-word matcher would never find.
-    if (pending.size > 0 && translateAnchor) {
-      const samples = Array.from(pending.entries()).map(([locale, html]) => ({
-        locale,
-        text: eligibleAnchorText(html),
-      }));
-      const aiAnchors = await translateAnchor(anchorText, primaryLocale, samples).catch((err: unknown) => {
-        logger.warn("[SEO-Links] Anchor lookup failed — links skipped for those locales", {
-          context: "SEO",
-          error: err instanceof Error ? err.message : String(err),
-        });
-        return {} as Record<string, string>;
-      });
-      for (const [locale, html] of Array.from(pending.entries())) {
+    const searchable = Array.from(pending.entries()).filter(([locale]) => !unfit.has(locale));
+    if (searchable.length > 0 && translateAnchor && workerMs < CARRY_WORKER_BUDGET_MS) {
+      const samples: { locale: string; text: string }[] = [];
+      for (const [locale, html] of searchable) {
+        if (workerMs >= CARRY_WORKER_BUDGET_MS) break;
+        try {
+          const text = await timed(() => eligibleAnchorTextInWorker(html, { owner: shop, interactive: true }));
+          samples.push({ locale, text });
+        } catch (err: unknown) {
+          logger.warn("[SEO-Links] Translation text could not be read for the anchor lookup", {
+            context: "SEO",
+            locale,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      // Reading the samples may have used up the budget: no answer could be applied.
+      const aiAnchors: Record<string, string> =
+        workerMs >= CARRY_WORKER_BUDGET_MS
+          ? {}
+          : await translateAnchor(anchorText, primaryLocale, samples).catch((err: unknown) => {
+              logger.warn("[SEO-Links] Anchor lookup failed — links skipped for those locales", {
+                context: "SEO",
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return {} as Record<string, string>;
+            });
+      for (const [locale, html] of searchable) {
         const aiAnchor = aiAnchors[locale];
-        if (!aiAnchor) continue;
-        const linked = tryInsert({
-          html,
-          locale,
-          prefixes,
-          target,
-          targetTranslations,
-          anchorText,
-          aiAnchor,
-        });
-        if (linked) {
-          resolved.set(locale, linked);
+        if (!aiAnchor || workerMs >= CARRY_WORKER_BUDGET_MS) continue;
+        const linked = await timed(() =>
+          tryInsert({ shop, html, locale, prefixes, target, targetTranslations, anchorText, aiAnchor }),
+        );
+        if (linked.html) {
+          resolved.set(locale, linked.html);
           pending.delete(locale);
         }
       }
@@ -486,8 +509,11 @@ export async function carryLinkIntoTranslations(params: CarryParams): Promise<Ca
 }
 
 /** First candidate wording that can actually be linked in this locale's HTML,
- *  wrapped in the LOCALIZED href, or null when none of them occurs in it. */
-function tryInsert(args: {
+ *  wrapped in the LOCALIZED href; `html: null` when none of them occurs in it
+ *  (or the worker could not process it, `failed`). The HTML work runs in the
+ *  analysis worker. */
+async function tryInsert(args: {
+  shop: string;
   html: string;
   locale: string;
   prefixes: Map<string, string>;
@@ -495,20 +521,13 @@ function tryInsert(args: {
   targetTranslations: Map<string, Map<string, string>>;
   anchorText: string;
   aiAnchor?: string;
-}): string | null {
-  const { html, locale, prefixes, target, targetTranslations, anchorText, aiAnchor } = args;
+}): Promise<{ html: string | null; failed?: boolean }> {
+  const { shop, html, locale, prefixes, target, targetTranslations, anchorText, aiAnchor } = args;
 
   const localized = targetTranslations.get(locale);
   // Shopify serves a translated resource under its translated handle when one
   // exists, so the link must use it — the primary handle would redirect at best.
   const handle = localized?.get("handle") || target.handle;
-
-  // A translation that already points at the target keeps its own link; adding
-  // a second one to the same page is noise, not internal linking. Both handles
-  // are checked because the translation may predate the handle translation.
-  for (const known of new Set([handle, target.handle])) {
-    if (htmlAlreadyLinksTo(html, { resourceType: target.resourceType, handle: known })) return null;
-  }
 
   const href = `${prefixes.get(locale) ?? ""}${targetUrlPath({ resourceType: target.resourceType, handle })}`;
 
@@ -519,9 +538,27 @@ function tryInsert(args: {
     aiAnchor,
   });
 
-  for (const candidate of candidates) {
-    const result = insertLinkIntoHtml(html, candidate, href);
-    if (result.inserted) return result.html;
+  try {
+    return {
+      html: await insertFirstCandidateInWorker(
+        {
+          html,
+          targetType: target.resourceType,
+          // A translation that already points at the target keeps its own link.
+          // Both handles are checked because it may predate the handle translation.
+          knownHandles: [...new Set([handle, target.handle])],
+          href,
+          candidates,
+        },
+        { owner: shop, interactive: true },
+      ),
+    };
+  } catch (err: unknown) {
+    logger.warn("[SEO-Links] Translation could not be processed for a link", {
+      context: "SEO",
+      locale,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { html: null, failed: true };
   }
-  return null;
 }

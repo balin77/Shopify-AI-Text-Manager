@@ -43,16 +43,30 @@ export interface SnapshotHeaderView {
   blockedBy: CrawlBlockSource | null;
   pagesCrawled: number;
   totalDiscovered: number;
+  /** Pages not or not completely evaluated (`PAGES_NOT_ANALYZED_CODE`). */
+  notAnalyzed?: number;
+  /** ...in a run that also hit the page cap. */
+  pageLimitHit?: boolean;
 }
 
+/** The snapshot `error` code of a `capped` run with unread pages. Not a failure. */
+export const PAGES_NOT_ANALYZED_CODE = "pages_not_analyzed";
+
 /**
- * Per-page cap on collected JSON-LD `@type` values, for `jsonLdTypes` and
- * `jsonLdAppTypes` alike.
- *
- * Shared rather than duplicated because two readers now depend on the SAME
- * number: the crawl truncates at it, and the live audit refuses to read an
- * equal app/total count as proof on a page that reached it — two truncated
- * lists can match without meaning it. A second copy of this number would make
- * that guard silently wrong the day one of them moved.
+ * Per-page cap on collected JSON-LD `@type` values — defined once, beside the
+ * worker that truncates at it, and re-exported here for the app's readers.
  */
-export const MAX_JSON_LD_TYPES_PER_PAGE = 50;
+export { MAX_JSON_LD_TYPES_PER_PAGE } from "../../utils/html-analysis-limits";
+
+/**
+ * True when this snapshot records WHETHER a page's body was parsed.
+ *
+ * `indexabilityKnown` is that marker (§2.2), and it is false on every row of a
+ * snapshot crawled before the column existed. Which of the two it is decides
+ * how rules may read the data, so it is asked once per snapshot rather than per
+ * row: a single 404 legitimately has no answer, and requiring every row to know
+ * would declare a perfectly current snapshot unusable.
+ */
+export function snapshotKnowsParseState(pages: { indexabilityKnown: boolean }[]): boolean {
+  return pages.some((p) => p.indexabilityKnown);
+}

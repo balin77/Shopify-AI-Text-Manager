@@ -527,3 +527,20 @@ export function statForSwitch(
     { type, resourceType: "", pages: 0, appPages: 0, duplicatePages: 0, appIsOneCopy: 0, repeatable: false },
   );
 }
+
+/** Names the app does not know itself that a report still lists. */
+export const MAX_OTHER_MARKUP_NAMES = 200;
+
+/**
+ * A list ordered by frequency, keeping every name the app knows and the most
+ * frequent others. `more` counts the names left out.
+ */
+export function limitMarkupNames<T>(
+  rows: T[],
+  nameOf: (row: T) => string,
+  known: ReadonlySet<string>,
+): { rows: T[]; more: number } {
+  let others = 0;
+  const kept = rows.filter((row) => known.has(nameOf(row)) || ++others <= MAX_OTHER_MARKUP_NAMES);
+  return { rows: kept, more: rows.length - kept.length };
+}

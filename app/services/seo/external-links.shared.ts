@@ -69,3 +69,6 @@ export interface ExternalCheckResult {
   sampleSources: string;
   anchor: string | null;
 }
+
+/** A normalised URL (internal or external) longer than this is dropped. */
+export const MAX_CRAWL_URL_LENGTH = 8192;

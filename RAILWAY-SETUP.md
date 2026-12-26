@@ -190,6 +190,10 @@ doppelt so oft und zahlen die Fehlversuche doppelt.
 
 Keine neuen Env-Variablen und keine neuen Logzeilen. Die Seite braucht weiter `ADMIN_PASSWORD` (mindestens 16 Zeichen) und `SHOPIFY_API_SECRET`; ein Passwortwechsel macht alle Sitzungen ungültig. Erfolgreiche Anmeldungen erscheinen als `[ADMIN] Erfolgreiche Anmeldung` (mit Client-IP), Fehlversuche als `[ADMIN] Falsches Passwort`. Die Tabelle liest aus der Datenbank mit einer festen Zahl von Abfragen; die Detailansicht und die DSGVO-Einträge laden erst auf Klick.
 
+### `NODE_OPTIONS`
+
+Kein `--max-old-space-size` in `NODE_OPTIONS` setzen: Es überschreibt die Speichergrenze der Seitenauswertung (Website-Crawl, Sitemap, interne Verlinkung).
+
 ### Env-Variablen für Managed AI
 
 Alle sind **optional**: ohne `MANAGED_AI_ENABLED=true` ist das Feature aus, und

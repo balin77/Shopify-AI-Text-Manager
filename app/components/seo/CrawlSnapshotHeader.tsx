@@ -23,6 +23,7 @@ import { useHydrated } from "../../hooks/useHydrated";
 import { formatDateTime } from "../../utils/format";
 import { BLOCK_SOURCE_TEXT_KEY } from "../../utils/task-error-text";
 import type { SnapshotHeaderView } from "../../services/seo/crawl.shared";
+import { PAGES_NOT_ANALYZED_CODE } from "../../services/seo/crawl.shared";
 
 export function CrawlSnapshotHeader({
   snapshot,
@@ -106,6 +107,8 @@ export function CrawlSnapshotHeader({
   }, [running, scanStarted]);
 
   const isCapped = snapshot?.status === "capped";
+  /** Incomplete because pages could not be evaluated. */
+  const isPartial = snapshot?.errorCode === PAGES_NOT_ANALYZED_CODE;
   /**
    * A run the orphan recovery closed because the process that owned it is gone
    * (orphan-run-recovery.js) — a redeploy, an OOM kill. Stored as a `failed`
@@ -175,9 +178,20 @@ export function CrawlSnapshotHeader({
         )}
         {isCapped && !scanInProgress && snapshot && (
           <Banner tone="warning">
-            {c.cappedBanner
-              .replace("{cap}", String(snapshot.pagesCrawled))
-              .replace("{discovered}", String(snapshot.totalDiscovered))}
+            <BlockStack gap="100">
+              {isPartial && (
+                <Text as="p" variant="bodyMd">
+                  {c.pagesNotAnalyzedBanner.replace("{count}", String(snapshot.notAnalyzed ?? 0))}
+                </Text>
+              )}
+              {(!isPartial || snapshot.pageLimitHit) && (
+                <Text as="p" variant="bodyMd">
+                  {c.cappedBanner
+                    .replace("{cap}", String(snapshot.pagesCrawled))
+                    .replace("{discovered}", String(snapshot.totalDiscovered))}
+                </Text>
+              )}
+            </BlockStack>
           </Banner>
         )}
 

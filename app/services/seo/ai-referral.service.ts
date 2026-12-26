@@ -28,6 +28,7 @@
 
 import { createHash } from "crypto";
 import type { PrismaClient } from "@prisma/client";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 /** Known AI assistants, mapped from referrer host / `utm_source` to a stable key. */
 const SOURCE_BY_HOST: Array<{ key: string; test: RegExp }> = [
@@ -48,8 +49,11 @@ const SOURCE_BY_HOST: Array<{ key: string; test: RegExp }> = [
 /** Stable list for the UI, so a report can show a zero row for a known source. */
 export const AI_REFERRAL_SOURCES = SOURCE_BY_HOST.map((s) => s.key);
 
+/** Beacon strings are cut to this before any other work on them. */
+const MAX_RAW_INPUT_CHARS = 8192;
+
 function hostOf(raw: string): string {
-  const value = (raw || "").trim();
+  const value = (raw || "").slice(0, MAX_RAW_INPUT_CHARS).trim();
   if (!value) return "";
   try {
     return new URL(value).hostname.toLowerCase();
@@ -89,7 +93,7 @@ export function classifyAiReferral(
  * into a row per visitor.
  */
 export function normalizeReferralPath(raw: string): string {
-  let path = (raw ?? "").trim();
+  let path = (raw ?? "").slice(0, MAX_RAW_INPUT_CHARS).trim();
   if (!path) return "";
   try {
     if (/^https?:\/\//i.test(path)) path = new URL(path).pathname;
@@ -101,7 +105,7 @@ export function normalizeReferralPath(raw: string): string {
   const hashIdx = path.indexOf("#");
   if (hashIdx >= 0) path = path.slice(0, hashIdx);
   if (!path.startsWith("/")) path = "/" + path;
-  if (path.length > 1 && path.endsWith("/")) path = path.replace(/\/+$/, "");
+  if (path.length > 1 && path.endsWith("/")) path = stripTrailingSlashes(path);
   return path.slice(0, 2000);
 }
 

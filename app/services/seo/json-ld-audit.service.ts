@@ -39,7 +39,7 @@ import {
 } from "../structured-data.service";
 import { MAX_AUDIT_ITEMS_PER_TYPE, MAX_PROBLEM_BUCKET_ITEMS } from "./audit.service";
 import type { GalleryVideoAudit } from "./gallery-video-audit.server";
-import type { MarkupTypeStat } from "./markup-activation.shared";
+import { JSON_LD_SWITCHES, limitMarkupNames, type MarkupTypeStat } from "./markup-activation.shared";
 import { loadCrawlMarkupPages } from "./crawl-markup-rows.server";
 import { MAX_JSON_LD_TYPES_PER_PAGE } from "./crawl.shared";
 
@@ -378,6 +378,15 @@ export function canonicalJsonLdType(type: string): string {
   return EQUIVALENT_TYPE[type] ?? type;
 }
 
+/** Types the report judges or the switches emit; always listed. */
+const KNOWN_JSON_LD_TYPES: ReadonlySet<string> = new Set([
+  ...Object.values(EXPECTED_TYPE_BY_RESOURCE).flat(),
+  ...Object.keys(EQUIVALENT_TYPE),
+  ...Object.values(EQUIVALENT_TYPE),
+  ...REPEATABLE_JSON_LD_TYPES,
+  ...JSON_LD_SWITCHES.map((s) => s.type),
+]);
+
 export interface LiveJsonLdCoverageRow {
   resourceType: "product" | "collection" | "article";
   /** Crawled, successfully served pages of this type. */
@@ -441,6 +450,9 @@ export interface LiveJsonLdSummary {
   coverage: LiveJsonLdCoverageRow[];
   /** Every @type served anywhere, with the number of pages serving it. */
   typeCounts: { type: string; pages: number }[];
+  /** Further type names left out of `typeCounts` / `duplicates`. */
+  typeCountsMore: number;
+  duplicatesMore: number;
   /**
    * The same pages counted by CANONICAL type, plus who emitted them. Feeds the
    * activation gate; `typeCounts` above stays raw because that is the list a
@@ -591,7 +603,7 @@ export async function summarizeLiveJsonLd(
     }
   }
 
-  const typeStats: LiveJsonLdTypeStat[] = [...canonicalPages.entries()]
+  const allTypeStats: LiveJsonLdTypeStat[] = [...canonicalPages.entries()]
     .map(([k, pages]) => {
       const [type, resourceType] = k.split("\n");
       return {
@@ -644,6 +656,28 @@ export async function summarizeLiveJsonLd(
     });
   }
 
+  // This limit counts rows (type x page kind); known types are all kept.
+  const typeStats = limitMarkupNames(allTypeStats, (s) => s.type, KNOWN_JSON_LD_TYPES).rows;
+  const typeCounts = limitMarkupNames(
+    [...pagesByType.entries()]
+      .map(([type, pages]) => ({ type, pages }))
+      .sort((a, b) => b.pages - a.pages || a.type.localeCompare(b.type)),
+    (t) => t.type,
+    KNOWN_JSON_LD_TYPES,
+  );
+  const duplicates = limitMarkupNames(
+    [...duplicateTotals.entries()]
+      .map(([type, acc]) => ({
+        type,
+        pages: acc.pages,
+        examples: duplicatePages.get(type) ?? [],
+        appIsOneCopy: acc.appIsOneCopy,
+      }))
+      .sort((a, b) => b.pages - a.pages || a.type.localeCompare(b.type)),
+    (d) => d.type,
+    KNOWN_JSON_LD_TYPES,
+  );
+
   return {
     crawledAt: (snapshot.finishedAt ?? snapshot.startedAt).toISOString(),
     crawlStatus: snapshot.status,
@@ -655,19 +689,12 @@ export async function summarizeLiveJsonLd(
     // handed the activation gate a green light for every switch.
     notMeasured: judged.length === 0 || judged.every((r) => !r.jsonLdTypes),
     coverage,
-    typeCounts: [...pagesByType.entries()]
-      .map(([type, pages]) => ({ type, pages }))
-      .sort((a, b) => b.pages - a.pages || a.type.localeCompare(b.type)),
+    typeCounts: typeCounts.rows,
+    typeCountsMore: typeCounts.more,
     typeStats,
     scopePages: Object.fromEntries(scopePages),
-    duplicates: [...duplicateTotals.entries()]
-      .map(([type, acc]) => ({
-        type,
-        pages: acc.pages,
-        examples: duplicatePages.get(type) ?? [],
-        appIsOneCopy: acc.appIsOneCopy,
-      }))
-      .sort((a, b) => b.pages - a.pages || a.type.localeCompare(b.type)),
+    duplicates: duplicates.rows,
+    duplicatesMore: duplicates.more,
     appEmbedDetected,
     catalogTotals,
   };

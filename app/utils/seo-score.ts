@@ -24,6 +24,7 @@
  */
 
 import { resolveSeoLimits, type SeoLimits } from "./character-limits";
+import { stripTags } from "./text-bounds.js";
 
 export type SeoSeverity = "error" | "warning" | "success";
 
@@ -142,8 +143,7 @@ function decodeCodePoint(code: number, original: string): string {
 
 export function stripHtml(html: string | null | undefined): string {
   if (!html) return "";
-  return html
-    .replace(/<[^>]*>/g, " ")
+  return stripTags(html, " ")
     .replace(/&#x([0-9a-fA-F]+);/g, (m, hex: string) => decodeCodePoint(parseInt(hex, 16), m))
     .replace(/&#(\d+);/g, (m, dec: string) => decodeCodePoint(parseInt(dec, 10), m))
     .replace(/&[a-zA-Z]+;/g, (entity) => NAMED_HTML_ENTITIES[entity] ?? entity)

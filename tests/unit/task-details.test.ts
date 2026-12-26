@@ -169,6 +169,15 @@ describe("summariseTaskResult — absent is not zero", () => {
     }
   });
 
+  it("names unread pages and skipped sources only when there are some", () => {
+    expect(keys(summariseTaskResult("seoCrawl", json({ pagesNotAnalyzed: 0 })))).toEqual([]);
+    expect(summariseTaskResult("seoCrawl", json({ pagesNotAnalyzed: 2 }))?.lines).toEqual([
+      { labelKey: "pagesNotAnalyzed", value: "2", tone: "warning" },
+    ]);
+    expect(keys(summariseTaskResult("seoInternalLinks", json({ sourcesSkipped: 0 })))).toEqual([]);
+    expect(keys(summariseTaskResult("seoInternalLinks", json({ sourcesSkipped: 1 })))).toEqual(["sourcesSkipped"]);
+  });
+
   it("blogArticleRedirects omits absent counts and shows a present 0", () => {
     const summary = summariseTaskResult("blogArticleRedirects", json({ created: 0, failed: 2 }));
     expect(keys(summary)).toEqual(["redirectsCreated", "failed"]);
@@ -1380,6 +1389,7 @@ describe("the emitted label vocabulary", () => {
         pagesBroken: 1,
         pagesServerError: 1,
         pagesBlocked: 1,
+        pagesNotAnalyzed: 1,
         orphanCount: 1,
         headDriftCount: 1,
         externalFound: 1,
@@ -1410,6 +1420,7 @@ describe("the emitted label vocabulary", () => {
       "seoInternalLinks",
       {
         sourcesScanned: 1,
+        sourcesSkipped: 1,
         targetsConsidered: 1,
         created: 1,
         updated: 1,
@@ -1496,6 +1507,7 @@ describe("the emitted label vocabulary", () => {
     "pagesBroken",
     "pagesCrawled",
     "pagesDiscovered",
+    "pagesNotAnalyzed",
     "pagesOk",
     "pagesServerError",
     "purged",
@@ -1509,6 +1521,7 @@ describe("the emitted label vocabulary", () => {
     "skippedHandles",
     "skippedOverCap",
     "sourcesScanned",
+    "sourcesSkipped",
     "succeeded",
     "suggestionsCreated",
     "suggestionsUpdated",

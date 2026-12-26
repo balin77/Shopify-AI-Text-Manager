@@ -39,7 +39,7 @@ import {
   list404Hits,
   set404Status,
   validateRedirect,
-  suggestRedirectTarget,
+  suggestRedirectTargets,
   type Hit404,
 } from "../services/seo/redirects.service";
 import {
@@ -135,9 +135,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     after ? Promise.resolve({ chains: [], capped: false }) : scanRedirectChains(admin, session.shop),
   ]);
 
-  const enrichedHits: HitWithSuggestion[] = hits.map((h) => ({
+  // Every listed hit shows its suggestion; computed in slices, see the service.
+  const targets = await suggestRedirectTargets(handles, hits.map((h) => h.path));
+  const enrichedHits: HitWithSuggestion[] = hits.map((h, i) => ({
     ...h,
-    suggestedTarget: suggestRedirectTarget(handles, h.path),
+    suggestedTarget: targets[i],
   }));
 
   return json({

@@ -1,7 +1,7 @@
 /**
  * Reads a request body with a hard byte cap, for routes any storefront visitor
- * can reach (the app proxy endpoints). Shared by proxy.direct-add and
- * proxy.collect-strings so both bound what an anonymous caller can make the
+ * can reach (the app proxy endpoints). Shared by the app proxy
+ * routes that take a body, so all of them bound what an anonymous caller can make the
  * server buffer.
  */
 
@@ -59,4 +59,29 @@ export async function readBodyCapped(request: Request, maxBytes: number): Promis
     offset += c.byteLength;
   }
   return { ok: true, text: new TextDecoder().decode(buf) };
+}
+
+/** Body cap of the small storefront beacons (ai-referral, seo-404, web-vitals). */
+export const MAX_BEACON_BODY_BYTES = 16 * 1024;
+
+/**
+ * A beacon's JSON body as a plain object, read under the cap. `null` for
+ * everything that is not one: unreadable, unparsable, not an object, or over
+ * the cap (`tooLarge`, then answer with `Connection: close`).
+ */
+export async function readBeaconBody(
+  request: Request,
+): Promise<{ body: Record<string, unknown> | null; tooLarge: boolean }> {
+  if (declaresBodyLargerThan(request, MAX_BEACON_BODY_BYTES)) return { body: null, tooLarge: true };
+  const raw = await readBodyCapped(request, MAX_BEACON_BODY_BYTES);
+  if (!raw.ok) return { body: null, tooLarge: raw.tooLarge };
+  try {
+    const parsed: unknown = JSON.parse(raw.text);
+    return {
+      body: parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null,
+      tooLarge: false,
+    };
+  } catch {
+    return { body: null, tooLarge: false };
+  }
 }

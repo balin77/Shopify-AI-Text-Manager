@@ -17,7 +17,7 @@ import { computeSeoScore, type SeoSeverity } from "../../utils/seo-score";
 import { PLAN_CONFIG, type Plan, type ContentType } from "../../config/plans";
 import { AUDIT_TYPE_TO_PLAN_CONTENT_TYPE } from "../../config/audit-plan-types.shared";
 import { getSeoScoreHistoryDays } from "../../utils/planUtils";
-import { computeHeadDrift, classifyLinkStatus } from "./crawl.service";
+import { computeHeadDrift, buildHeadDriftCandidates, classifyLinkStatus } from "./crawl.service";
 import {
   analyzeIndexability,
   analyzeCanonicals,
@@ -714,20 +714,7 @@ async function buildCrawlProblemBuckets(
   // (§3.1) — same comparison rule the crawl runner used for
   // SeoCrawlSnapshot.headDriftCount (crawl.service.ts's computeHeadDrift),
   // reused here so there is exactly one drift rule, not two.
-  const headDriftCandidates = pages
-    .filter(
-      (p) =>
-        p.resourceId &&
-        isAuditType(p.resourceType) &&
-        p.locale === "" &&
-        p.statusCode >= 200 &&
-        p.statusCode < 300,
-    )
-    .map((p) => ({
-      resourceType: p.resourceType as AuditType,
-      resourceId: p.resourceId as string,
-      crawledTitle: p.title,
-    }));
+  const headDriftCandidates = buildHeadDriftCandidates(pages);
   const headDrift = await computeHeadDrift(db, shop, headDriftCandidates, shopName, MAX_PROBLEM_BUCKET_ITEMS);
   if (headDrift.count > 0) {
     buckets.push({

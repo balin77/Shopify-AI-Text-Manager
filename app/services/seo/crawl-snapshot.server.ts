@@ -33,6 +33,8 @@ export interface LatestSnapshot {
   /** `error` split into its code and the bot-block attribution (§ parseCrawlError). */
   errorCode: string | null;
   blockedBy: BlockSource | null;
+  notAnalyzed: number;
+  pageLimitHit: boolean;
 }
 
 export async function loadLatestSnapshot(db: PrismaClient, shop: string): Promise<LatestSnapshot> {
@@ -58,7 +60,14 @@ export async function loadLatestSnapshot(db: PrismaClient, shop: string): Promis
   ]);
 
   const parsed = parseCrawlError(row?.error ?? null);
-  return { row: row ?? null, running: !!runningTask, errorCode: parsed.code, blockedBy: parsed.blockedBy };
+  return {
+    row: row ?? null,
+    running: !!runningTask,
+    errorCode: parsed.code,
+    blockedBy: parsed.blockedBy,
+    notAnalyzed: parsed.notAnalyzed ?? 0,
+    pageLimitHit: parsed.pageLimitHit ?? false,
+  };
 }
 
 /** The serializable header view both routes hand to `CrawlSnapshotHeader`
@@ -71,6 +80,8 @@ export function toHeaderView(snapshot: LatestSnapshot): SnapshotHeaderView | nul
     status: snapshot.row.status,
     errorCode: snapshot.errorCode,
     blockedBy: snapshot.blockedBy,
+    notAnalyzed: snapshot.notAnalyzed,
+    pageLimitHit: snapshot.pageLimitHit,
     pagesCrawled: snapshot.row.pagesCrawled,
     totalDiscovered: snapshot.row.totalDiscovered,
   };

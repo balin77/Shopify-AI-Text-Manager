@@ -13,6 +13,8 @@
  * (built from native Liquid objects) — this service is the in-app mirror.
  */
 
+import { stripTags } from "../utils/text-bounds.js";
+
 export type JsonLd = Record<string, unknown>;
 
 const SCHEMA_CTX = "https://schema.org";
@@ -40,8 +42,7 @@ export function slugify(value: string): string {
 /** Strips HTML tags + collapses whitespace; truncates to a sane length. */
 export function plainText(html: string | null | undefined, max = 5000): string {
   if (!html) return "";
-  const text = String(html)
-    .replace(/<[^>]+>/g, " ")
+  const text = stripTags(String(html), " ", true)
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")

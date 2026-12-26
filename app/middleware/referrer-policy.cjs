@@ -12,8 +12,15 @@
  */
 const APP_REFERRER_POLICY = "strict-origin-when-cross-origin";
 
+// A loop, not `/\/+$/`: that regex is quadratic on a long run of slashes.
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 function isAdminRequestPath(pathname) {
-  const p = String(pathname || "").toLowerCase().replace(/\/+$/, "");
+  const p = stripTrailingSlashes(String(pathname || "").toLowerCase());
   return p === "/admin" || p === "/admin.data";
 }
 

@@ -51,6 +51,7 @@
  *     `task-labels.shared.ts`, which owns it.
  */
 
+import { PAGES_NOT_ANALYZED_CODE } from "../seo/crawl.shared";
 import { TASK_TYPE_ALIASES } from "./task-labels.shared";
 
 export interface TaskSummaryLine {
@@ -246,7 +247,15 @@ const seoCrawl: Summariser = (blob) => {
   num(lines, blob, "pagesBroken", "pagesBroken", criticalWhenPositive);
   num(lines, blob, "pagesServerError", "pagesServerError", criticalWhenPositive);
   num(lines, blob, "pagesBlocked", "pagesBlocked", warningWhenPositive);
-  num(lines, blob, "orphanCount", "orphanPages");
+  // `pages_not_analyzed:<n>[:page_limit]`: n counts the unread AND the partly
+  // read pages; such a run states no orphan number.
+  const [partialCode, partialCount, partialLimit] = typeof blob.error === "string" ? blob.error.split(":") : [];
+  const partial = partialCode === PAGES_NOT_ANALYZED_CODE;
+  const notAnalyzed = partial ? Number(partialCount) : blob.pagesNotAnalyzed;
+  if (typeof notAnalyzed === "number" && notAnalyzed > 0) {
+    lines.push({ labelKey: "pagesNotAnalyzed", value: String(notAnalyzed), tone: "warning" });
+  }
+  if (!partial) num(lines, blob, "orphanCount", "orphanPages");
   num(lines, blob, "headDriftCount", "headDrift");
   // The external-link pass is OPT-OUT (`AISettings.seoCrawlExternalLinks`,
   // crawl-run.server.ts L161-172). With it off the crawl still writes honest
@@ -278,7 +287,7 @@ const seoCrawl: Summariser = (blob) => {
   flag(lines, blob, "externalTimedOut", "externalTimedOut");
   // `status: "capped"` is otherwise invisible — the crawl stopped at its page
   // limit, so every number above describes a prefix of the storefront.
-  if (blob.status === "capped") {
+  if (blob.status === "capped" && (!partial || partialLimit === "page_limit")) {
     lines.push({ labelKey: "crawlCapped", value: "", tone: "warning" });
   }
   return { lines, failures: [] };
@@ -520,6 +529,9 @@ const altTextTemplateApply: Summariser = (blob) => {
 const seoInternalLinks: Summariser = (blob) => {
   const lines: TaskSummaryLine[] = [];
   num(lines, blob, "sourcesScanned", "sourcesScanned");
+  if (typeof blob.sourcesSkipped === "number" && blob.sourcesSkipped > 0) {
+    num(lines, blob, "sourcesSkipped", "sourcesSkipped", warningWhenPositive);
+  }
   num(lines, blob, "targetsConsidered", "targetsConsidered");
   num(lines, blob, "created", "suggestionsCreated");
   num(lines, blob, "updated", "suggestionsUpdated");

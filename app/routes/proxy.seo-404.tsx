@@ -13,6 +13,7 @@ import { data as json, type ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { db } from "../db.server";
 import { record404Hit, allow404Hit } from "../services/seo/redirects.service";
+import { readBeaconBody } from "../utils/read-body-capped.server";
 
 export async function action({ request }: ActionFunctionArgs) {
   const { session } = await authenticate.public.appProxy(request);
@@ -26,20 +27,26 @@ export async function action({ request }: ActionFunctionArgs) {
     return json({ ok: true }, { status: 200, headers: { "Cache-Control": "no-store" } });
   }
 
-  let body: { path?: string; referrer?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false }, { status: 200, headers: { "Cache-Control": "no-store" } });
+  const { body, tooLarge } = await readBeaconBody(request);
+  if (!body) {
+    return json(
+      { ok: false },
+      {
+        status: 200,
+        headers: { "Cache-Control": "no-store", ...(tooLarge ? { Connection: "close" } : {}) },
+      },
+    );
   }
 
-  const path = String(body.path ?? "");
+  // Only strings are read: a beacon sends nothing else.
+  const path = typeof body.path === "string" ? body.path : "";
+  const referrer = typeof body.referrer === "string" ? body.referrer : null;
   if (!path) {
     return json({ ok: false }, { status: 200, headers: { "Cache-Control": "no-store" } });
   }
 
   try {
-    await record404Hit(db, session.shop, { path, referrer: body.referrer ?? null });
+    await record404Hit(db, session.shop, { path, referrer });
   } catch {
     // Never surface a collector error to the storefront.
     return json({ ok: false }, { status: 200, headers: { "Cache-Control": "no-store" } });

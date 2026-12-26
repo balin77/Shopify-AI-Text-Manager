@@ -24,6 +24,7 @@ import {
   URL_REDIRECT_UPDATE,
   URL_REDIRECT_DELETE,
 } from "../../graphql/content.mutations";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 /** Max distinct 404 rows kept per shop (lowest-count, then oldest, pruned). */
 export const MAX_404_HITS_PER_SHOP = 1000;
@@ -66,7 +67,8 @@ export function validateRedirect({ path, target }: RedirectInput): string | null
  * can be case-sensitive on some storefronts).
  */
 export function normalize404Path(raw: string): string {
-  let path = (raw ?? "").trim();
+  // The beacon's string: cut before any other work on it.
+  let path = (raw ?? "").slice(0, 8192).trim();
   if (!path) return "";
   // Strip an accidental absolute URL down to just the path.
   try {
@@ -82,7 +84,7 @@ export function normalize404Path(raw: string): string {
   if (queryIdx >= 0) path = path.slice(0, queryIdx);
   if (!path.startsWith("/")) path = "/" + path;
   // Collapse trailing slash (except root) so "/x" and "/x/" are one row.
-  if (path.length > 1 && path.endsWith("/")) path = path.replace(/\/+$/, "");
+  if (path.length > 1 && path.endsWith("/")) path = stripTrailingSlashes(path);
   return path.slice(0, 2000);
 }
 
@@ -350,7 +352,14 @@ export async function deleteRedirect(
 const SUGGEST_THRESHOLD = 0.6;
 const SUGGEST_PREFIXES = ["/products/", "/collections/", "/pages/", "/blogs/"];
 
-function levenshtein(a: string, b: string): number {
+/** A Shopify handle has at most 255 characters; twice that leaves room for lower-casing. */
+const MAX_COMPARED_HANDLE = 510;
+
+/**
+ * Edit distance, or null as soon as it is certain to exceed `limit` (the
+ * smallest value of a row never goes down in later rows).
+ */
+function levenshteinWithin(a: string, b: string, limit: number, tally: { cells: number }): number | null {
   if (a === b) return 0;
   if (!a.length) return b.length;
   if (!b.length) return a.length;
@@ -359,16 +368,25 @@ function levenshtein(a: string, b: string): number {
   for (let j = 0; j <= b.length; j++) prev[j] = j;
   for (let i = 1; i <= a.length; i++) {
     curr[0] = i;
+    let rowMin = i;
     for (let j = 1; j <= b.length; j++) {
       const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
-      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      const value = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      curr[j] = value;
+      if (value < rowMin) rowMin = value;
     }
+    tally.cells += b.length;
+    if (rowMin > limit) return null;
     [prev, curr] = [curr, prev];
   }
   return prev[b.length];
 }
 
-export function suggestRedirectTarget(handles: string[], hitPath: string): string | null {
+/**
+ * The search for one hit; yields after every compared handle, with the number
+ * of cells that comparison computed, so a caller can pause or stop.
+ */
+function* suggestionSteps(handles: string[], hitPath: string): Generator<number, string | null> {
   if (!handles || handles.length === 0) return null;
   const path = (hitPath ?? "").trim();
   if (!path) return null;
@@ -376,18 +394,80 @@ export function suggestRedirectTarget(handles: string[], hitPath: string): strin
   const prefix = SUGGEST_PREFIXES.find((p) => path.startsWith(p));
   if (!prefix) return null;
 
-  const guessed = path.slice(prefix.length).replace(/\/+$/, "").toLowerCase();
-  if (!guessed) return null;
+  const guessed = stripTrailingSlashes(path.slice(prefix.length)).toLowerCase();
+  if (!guessed || guessed.length > MAX_COMPARED_HANDLE / SUGGEST_THRESHOLD) return null;
 
   let best: { full: string; score: number } | null = null;
   for (const full of handles) {
     if (!full.startsWith(prefix)) continue;
     const candidate = full.slice(prefix.length).toLowerCase();
-    if (!candidate) continue;
+    if (!candidate || candidate.length > MAX_COMPARED_HANDLE) continue;
     const maxLen = Math.max(guessed.length, candidate.length);
-    const score = 1 - levenshtein(guessed, candidate) / maxLen;
+    // A distance is at least the length difference, so this pair cannot reach
+    // the threshold when the lengths alone are too far apart.
+    if (1 - (maxLen - Math.min(guessed.length, candidate.length)) / maxLen < SUGGEST_THRESHOLD) continue;
+    // One more than the largest distance that could still win (rounding room).
+    const needed = Math.max(SUGGEST_THRESHOLD, best?.score ?? 0);
+    const tally = { cells: 0 };
+    const distance = levenshteinWithin(guessed, candidate, (1 - needed) * maxLen + 1, tally);
+    yield tally.cells;
+    if (distance === null) continue;
+    const score = 1 - distance / maxLen;
     if (!best || score > best.score) best = { full, score };
   }
   if (!best || best.score < SUGGEST_THRESHOLD) return null;
   return best.full;
+}
+
+export function suggestRedirectTarget(handles: string[], hitPath: string): string | null {
+  const steps = suggestionSteps(handles, hitPath);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Longest stretch of comparisons before the event loop gets a turn; several
+ *  page loads at once each take one such slice per turn. */
+const SUGGEST_SLICE_MS = 5;
+/**
+ * Total work of one call, in compared cells (deterministic, unlike a clock).
+ * 100 hits against 250 handles of 60 characters need at most 90 million. Hits
+ * that are not finished within it get no suggestion.
+ */
+export const SUGGEST_CELL_BUDGET = 200_000_000;
+
+/** `suggestRedirectTarget` for many hits, without one long block on the event loop. */
+export async function suggestRedirectTargets(
+  handles: string[],
+  hitPaths: string[],
+  cellBudget: number = SUGGEST_CELL_BUDGET,
+): Promise<Array<string | null>> {
+  const targets: Array<string | null> = [];
+  let cells = 0;
+  let sliceStart = Date.now();
+  const pauseIfDue = async () => {
+    if (Date.now() - sliceStart < SUGGEST_SLICE_MS) return;
+    await new Promise((resolve) => setImmediate(resolve));
+    sliceStart = Date.now();
+  };
+  for (const hitPath of hitPaths) {
+    let target: string | null = null;
+    if (cells < cellBudget) {
+      const steps = suggestionSteps(handles, hitPath);
+      for (;;) {
+        const step = steps.next();
+        if (step.done) {
+          target = step.value;
+          break;
+        }
+        cells += step.value;
+        if (cells > cellBudget) break;
+        await pauseIfDue();
+      }
+    }
+    targets.push(target);
+    await pauseIfDue();
+  }
+  return targets;
 }

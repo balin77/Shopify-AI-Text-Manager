@@ -24,6 +24,7 @@ import {
   classifyAiReferral,
   recordAiReferral,
 } from "../services/seo/ai-referral.service";
+import { readBeaconBody } from "../utils/read-body-capped.server";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -38,17 +39,20 @@ export async function action({ request }: ActionFunctionArgs) {
     return json({ ok: true }, { status: 200, headers: NO_STORE });
   }
 
-  let body: { path?: string; referrer?: string; utmSource?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false }, { status: 200, headers: NO_STORE });
+  const { body, tooLarge } = await readBeaconBody(request);
+  if (!body) {
+    return json(
+      { ok: false },
+      { status: 200, headers: tooLarge ? { ...NO_STORE, Connection: "close" } : NO_STORE },
+    );
   }
 
-  const path = String(body.path ?? "");
+  // Only strings are read: a beacon sends nothing else.
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  const path = text(body.path);
   if (!path) return json({ ok: false }, { status: 200, headers: NO_STORE });
 
-  const source = classifyAiReferral(body.referrer ?? null, body.utmSource ?? null);
+  const source = classifyAiReferral(text(body.referrer), text(body.utmSource));
   // Not an AI referral: nothing to record. The beacon should not have fired,
   // but a direct POST can claim anything.
   if (!source) return json({ ok: false }, { status: 200, headers: NO_STORE });

@@ -497,6 +497,9 @@ export default function SeoStructuredData() {
   const warningCopy = (s as any).warnings as Record<string, string>;
   const live = (s as any).live as Record<string, string>;
   const soc = (s as any).social as Record<string, any>;
+  /** "+N more" for a shortened list of names; nothing when it is complete. */
+  const moreNames = (count: number) =>
+    count > 0 ? [live.moreNames.replace("{count}", String(count))] : [];
 
   /** Every app embed is activated in Settings → Setup, not from here. */
   // Straight to the switch, not to Settings. The activation card is where the
@@ -1026,12 +1029,13 @@ export default function SeoStructuredData() {
                       ? [{
                           tone: "critical" as const,
                           text: (live.sumDuplicates as string)
-                            .replace("{count}", String(liveJsonLd.duplicates.length))
+                            .replace("{count}", String(liveJsonLd.duplicates.length + liveJsonLd.duplicatesMore))
                             .replace(
                               "{names}",
-                              liveJsonLd.duplicates
-                                .map((d) => `${d.type} (${d.pages})`)
-                                .join(", "),
+                              [
+                                ...liveJsonLd.duplicates.map((d) => `${d.type} (${d.pages})`),
+                                ...moreNames(liveJsonLd.duplicatesMore),
+                              ].join(", "),
                             ),
                         }]
                       : []),
@@ -1116,6 +1120,9 @@ export default function SeoStructuredData() {
                             ))}
                           </BlockStack>
                         ))}
+                        {moreNames(liveJsonLd.duplicatesMore).map((text) => (
+                          <Text as="p" variant="bodySm" key="more">{text}</Text>
+                        ))}
                       </BlockStack>
                     </Banner>
                   )}
@@ -1136,6 +1143,9 @@ export default function SeoStructuredData() {
                           <Badge key={tc.type}>
                             {live.typeCount.replace("{type}", tc.type).replace("{pages}", String(tc.pages))}
                           </Badge>
+                        ))}
+                        {moreNames(liveJsonLd.typeCountsMore).map((text) => (
+                          <Badge key="more">{text}</Badge>
                         ))}
                       </InlineStack>
                     )}
@@ -1184,10 +1194,13 @@ export default function SeoStructuredData() {
                       ? [{
                           tone: "critical" as const,
                           text: (soc.sumDuplicates as string)
-                            .replace("{count}", String(liveSocial.duplicates.length))
+                            .replace("{count}", String(liveSocial.duplicates.length + liveSocial.duplicatesMore))
                             .replace(
                               "{names}",
-                              liveSocial.duplicates.map((d) => `${d.tag} (${d.pages})`).join(", "),
+                              [
+                                ...liveSocial.duplicates.map((d) => `${d.tag} (${d.pages})`),
+                                ...moreNames(liveSocial.duplicatesMore),
+                              ].join(", "),
                             ),
                         }]
                       : []),
@@ -1267,6 +1280,9 @@ export default function SeoStructuredData() {
                             ))}
                           </BlockStack>
                         ))}
+                        {moreNames(liveSocial.duplicatesMore).map((text) => (
+                          <Text as="p" variant="bodySm" key="more">{text}</Text>
+                        ))}
                       </BlockStack>
                     </Banner>
                   )}
@@ -1287,6 +1303,9 @@ export default function SeoStructuredData() {
                           <Badge key={tc.tag}>
                             {live.typeCount.replace("{type}", tc.tag).replace("{pages}", String(tc.pages))}
                           </Badge>
+                        ))}
+                        {moreNames(liveSocial.tagCountsMore).map((text) => (
+                          <Badge key="more">{text}</Badge>
                         ))}
                       </InlineStack>
                     )}

@@ -5,6 +5,7 @@ import {
   MARKETING_DEFAULT_LOCALE,
   type MarketingLocale,
 } from "../services/marketing-locale.shared";
+import { stripTrailingSlashes } from "./text-bounds.js";
 
 /**
  * The `($lang)` gate every public route loader runs first.
@@ -67,6 +68,6 @@ export function marketingOrigin(url: URL): string {
  */
 export function redirectTrailingSlash(url: URL): void {
   if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
-    throw redirect(`${url.pathname.replace(/\/+$/, "") || "/"}${url.search}`, 301);
+    throw redirect(`${stripTrailingSlashes(url.pathname) || "/"}${url.search}`, 301);
   }
 }

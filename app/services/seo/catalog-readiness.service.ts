@@ -27,6 +27,7 @@
  */
 
 import { attributesKnown } from "../attribute-sync.shared";
+import { stripTags } from "../../utils/text-bounds.js";
 
 /** Scan cap, mirroring analyzeStore's MAX_AUDIT_ITEMS_PER_TYPE. */
 export const MAX_CATALOG_PRODUCTS = 1000;
@@ -107,8 +108,7 @@ interface ProductRow {
 /** Visible text length of an HTML description. */
 export function descriptionTextLength(html: string | null | undefined): number {
   if (!html) return 0;
-  return html
-    .replace(/<[^>]*>/g, " ")
+  return stripTags(html, " ")
     .replace(/&nbsp;/g, " ")
     .replace(/\s+/g, " ")
     .trim().length;

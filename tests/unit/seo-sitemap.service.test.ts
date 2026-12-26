@@ -118,7 +118,12 @@ function makeSuggestionDb(opts: {
   archivedProducts?: { id: string; title: string; handle: string; status: string }[];
   collections?: CollectionRow[];
   latestSnapshotId?: string | null;
-  collectionCrawlPages?: { resourceId: string; wordCount: number }[];
+  collectionCrawlPages?: {
+    resourceId: string;
+    wordCount: number;
+    statusCode?: number;
+    indexabilityKnown?: boolean;
+  }[];
   existingExclusions?: { resourceType: string; resourceId: string }[];
 }) {
   const created: any[] = [];
@@ -128,7 +133,18 @@ function makeSuggestionDb(opts: {
     collection: { findMany: async () => opts.collections ?? [] },
     seoCrawlSnapshot: { findFirst: async () => (opts.latestSnapshotId ? { id: opts.latestSnapshotId } : null) },
     seoCrawlPage: {
-      findMany: async () => opts.collectionCrawlPages?.map((p) => ({ resourceId: p.resourceId, wordCount: p.wordCount })) ?? [],
+      // Applies the status / read-state filter the query asks for.
+      findMany: async ({ where }: any) =>
+        (opts.collectionCrawlPages ?? [])
+          .filter((p) => {
+            const status = p.statusCode ?? 200;
+            const read = p.indexabilityKnown ?? true;
+            return (
+              (where.statusCode === undefined || (status >= where.statusCode.gte && status < where.statusCode.lt)) &&
+              (where.indexabilityKnown === undefined || read === where.indexabilityKnown)
+            );
+          })
+          .map((p) => ({ resourceId: p.resourceId, wordCount: p.wordCount })),
     },
     seoSitemapExclusion: {
       findMany: async () => opts.existingExclusions ?? [],
@@ -203,6 +219,22 @@ describe("computeExclusionSuggestions", () => {
     });
     const result = await computeExclusionSuggestions("shop.myshopify.com", { db });
     expect(result.map((r) => r.reason).sort()).toEqual(["emptyCollection", "thinContent"]);
+  });
+
+  it("never calls a collection page that did not answer, or was never read, empty", async () => {
+    const { db } = makeSuggestionDb({
+      collections: [
+        { id: "gid-failed", title: "F", handle: "f" },
+        { id: "gid-unread", title: "U", handle: "u" },
+      ],
+      latestSnapshotId: "snap-1",
+      collectionCrawlPages: [
+        { resourceId: "gid-failed", wordCount: 0, statusCode: 500, indexabilityKnown: false },
+        { resourceId: "gid-unread", wordCount: 0, statusCode: 200, indexabilityKnown: false },
+      ],
+    });
+    const result = await computeExclusionSuggestions("shop.myshopify.com", { db });
+    expect(result).toEqual([]);
   });
 
   it("never suggests an archived product any more — Shopify already excludes those", async () => {
@@ -658,6 +690,26 @@ describe("fetchSitemapInfo", () => {
     }) as unknown as typeof fetch;
     const result = await fetchSitemapInfo(fetchImpl, "shop.example.com");
     expect(result.failureReason).toBe("network");
+  });
+
+  it("treats a sitemap cut off at the size cap as unreadable, never as a partial count", async () => {
+    const huge = `<urlset>${" ".repeat(8 * 1024 * 1024)}<url><loc>https://shop.example.com/a</loc></url></urlset>`;
+    const root = fakeFetch({ "https://shop.example.com/sitemap.xml": { status: 200, body: huge } });
+    expect(await fetchSitemapInfo(root, "shop.example.com")).toMatchObject({
+      ok: false,
+      failureReason: "notSitemap",
+      entryCount: 0,
+    });
+
+    const sub = fakeFetch({
+      "https://shop.example.com/sitemap.xml": {
+        status: 200,
+        body: "<sitemapindex><sitemap><loc>https://shop.example.com/big.xml</loc></sitemap><sitemap><loc>https://shop.example.com/ok.xml</loc></sitemap></sitemapindex>",
+      },
+      "https://shop.example.com/big.xml": { status: 200, body: huge },
+      "https://shop.example.com/ok.xml": { status: 200, body: URLSET_XML },
+    });
+    expect(await fetchSitemapInfo(sub, "shop.example.com")).toMatchObject({ ok: true, entryCount: 2 });
   });
 
   it("classifies a 200 HTML page as notSitemap instead of reporting 0 entries", async () => {

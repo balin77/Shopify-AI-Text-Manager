@@ -18,6 +18,7 @@
 import { PLAN_REFUSED, isPlanRefusal, saveAnswerFailed } from "./per-locale-saves.shared";
 // Import-free leaf too; sends the session token and retries one auth bounce.
 import { appFetch } from "../../utils/app-fetch";
+import { stripTrailingSlashes } from "../../utils/text-bounds.js";
 
 export const CONTENT_EDITOR_ACTION_ENDPOINT = "/api/content-editor-action";
 
@@ -92,7 +93,7 @@ export type ContentEditorActionPage = (typeof CONTENT_EDITOR_ACTION_PAGES)[numbe
 
 /** The page path without a trailing slash, or null for a page not listed. */
 export function contentEditorActionPage(pathname: string): ContentEditorActionPage | null {
-  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  const normalized = pathname.length > 1 ? stripTrailingSlashes(pathname) : pathname;
   return (CONTENT_EDITOR_ACTION_PAGES as readonly string[]).includes(normalized)
     ? (normalized as ContentEditorActionPage)
     : null;

@@ -898,6 +898,7 @@ export const guideEn: GuideCopy = {
           paragraphs: [
             "The second report reads the same crawl: may Google index a page (noindex, canonical)? Does it have an H1, a meta description, enough content, images with alt text? Are there duplicate titles?",
             "The reports filter out false alarms — policy pages that technically cannot carry a meta description, for example, or pages you deliberately excluded. Where a finding belongs to a piece of content, one click opens the matching editor.",
+            "Pages that are extremely large or extremely nested are not evaluated by the report; they are then missing from the findings rather than counted as fine. The scan then says so and shows no list of pages without internal links.",
           ],
         },
         {
@@ -992,7 +993,7 @@ export const guideEn: GuideCopy = {
         {
           heading: "Applying",
           paragraphs: [
-            "Before accepting you see a preview of the text with the new link; once you confirm, it is inserted and saved to Shopify. Rejected suggestions do not come back in later scans. Internal links help visitors along and show search engines which pages belong together.",
+            "Before accepting you see a preview of the text with the new link; once you confirm, it is inserted and saved to Shopify. Rejected suggestions do not come back in later scans. Internal links help visitors along and show search engines which pages belong together. Texts that are extremely large or extremely nested are skipped; you can set the link there by hand in the editor.",
           ],
         },
       ],
