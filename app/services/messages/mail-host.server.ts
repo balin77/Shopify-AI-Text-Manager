@@ -60,8 +60,8 @@ export function normalizeMailHost(input: unknown): NormalizedMailHost {
 
 /**
  * Ranges that are not publicly routable and that `isPrivateOrLoopbackHost` does
- * not cover. Kept here and not added there: that module also guards the
- * crawler, whose behaviour this file must not change.
+ * not cover. Checked on top of it by `isPubliclyRoutableAddress`, which needs a
+ * resolved address or an IP literal.
  */
 const extra = new BlockList();
 for (const [net, prefix] of [

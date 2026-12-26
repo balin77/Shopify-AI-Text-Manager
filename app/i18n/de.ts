@@ -1698,6 +1698,8 @@ export const de = {
     aiInstructionsReadOnly: "KI-Anweisungen sind im Free- und Basic-Plan schreibgeschützt",
     aiInstructionsReadOnlyDescription: "Upgrade auf Pro-Plan, um KI-Generierungsanweisungen für Ihre Produkte und Inhalte anzupassen.",
     defaultInstructionsReadOnly: "Standard-KI-Anweisungen (schreibgeschützt im Free- und Basic-Plan)",
+    formatNotProcessed: "Der Inhalt konnte nicht verarbeitet werden. Es wurde nichts gespeichert. Bitte kürzen oder vereinfachen Sie das Formatbeispiel.",
+    formatUnavailable: "Das Speichern ist vorübergehend nicht möglich. Bitte versuchen Sie es erneut.",
     unsavedChangesMessage: "Sie haben ungespeicherte Änderungen. Möchten Sie wirklich fortfahren? Ihre Änderungen gehen verloren.",
     resetAllFields: "Alle Felder zurücksetzen",
     resetField: "Zurücksetzen",

@@ -97,6 +97,7 @@
  * what the in-app save path (`reconcileAfterPrimarySave`) has always done.
  */
 
+import { upToLastGt } from "../../utils/text-bounds.js";
 import { isThemeMediaValue } from "../../utils/theme-image-reference.shared";
 
 /**
@@ -688,7 +689,7 @@ export function survivesValuePrompt(value: string): boolean {
   // is markup the prompt has no rule to preserve, and matching only `<a…>`
   // let `…</a>` and `&amp;` straight through into the flattening batch — the
   // corruption this exists to prevent. A plain `&` is not markup and passes.
-  if (/<\/?[a-zA-Z][^>]*>/.test(value)) return false;
+  if (/<\/?[a-zA-Z][^>]*>/.test(upToLastGt(value))) return false;
   return !/&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31});/.test(value);
 }
 

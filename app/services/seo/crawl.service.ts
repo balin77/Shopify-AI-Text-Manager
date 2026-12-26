@@ -34,6 +34,7 @@ import { parseRobots, type RobotsGroup } from "./aeo.service";
 import { resolveGscPagePath, resolvePathsToResources } from "./url-resolver.server";
 import { isPrivateOrLoopbackHost } from "../../utils/private-host";
 import { logger } from "../../utils/logger.server";
+import { createPublicFetch } from "../../utils/public-fetch.server";
 import { stripLocalePrefix } from "./locale-path.shared";
 import {
   normalizeExternalUrl,
@@ -1203,7 +1204,7 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     myshopifyDomain,
     shopName,
     appUrl,
-    fetchImpl = fetch,
+    fetchImpl: injectedFetch,
     analyzePageImpl = analyzeStorefrontPageInWorker,
     parseSitemapImpl: parseSitemapInput,
     resolveNsImpl,
@@ -1221,6 +1222,9 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     externalLookupImpl,
   } = deps;
 
+  // Every request below goes to an address the shop decides; a refused host
+  // reads like an unreachable one.
+  const fetchImpl = injectedFetch ?? createPublicFetch({ allowHttp: true });
   const userAgent = crawlUserAgent(appUrl);
   const bodyBudget: BodyReadBudget = { idleMs: bodyTimeoutMs, totalMs: bodyTotalTimeoutMs };
   const origin = `https://${primaryDomain}`;
@@ -1918,7 +1922,8 @@ export async function runCrawl(snapshotId: string, deps: RunCrawlDeps): Promise<
     try {
       const pass = await runExternalLinkPass(Array.from(externalTargets.values()), {
         userAgent,
-        fetchImpl,
+        // Not the crawl's wrapped fetch: the pass runs its own check per hop.
+        fetchImpl: injectedFetch,
         budgetMs: externalBudgetMs,
         timeoutMs: externalTimeoutMs,
         lookupImpl: externalLookupImpl,

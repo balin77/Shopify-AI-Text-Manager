@@ -34,6 +34,9 @@ function plainSuggestion(handles: string[], hit: string): string | null {
   return best && best.score >= 0.6 ? best.full : null;
 }
 
+// The made-up storefront hosts below resolve to a public address.
+vi.mock("node:dns", () => ({ promises: { lookup: async () => [{ address: "93.184.216.34" }] } }));
+
 describe("redirect suggestions", () => {
   it("agree with the plain search on random handles", async () => {
     let seed = 5;
@@ -87,6 +90,19 @@ describe("the robots.txt and discovery files", () => {
     const wildcard = (text: string) => auditRobotsTxt(text).find((s) => s.matchedBy === "wildcard");
     expect(wildcard(`User-agent: otherbot\n${other}\n\n${all}`)).toEqual(wildcard(all));
     expect(wildcard(all)?.rules).toHaveLength(1);
+  });
+
+  it("shows an excerpt only from the host asked for or the shop's own", async () => {
+    const answer = (url: string) =>
+      vi.stubGlobal("fetch", async () => Object.defineProperty(new Response("served text"), "url", { value: url }));
+    try {
+      answer("https://elsewhere.example/llms.txt");
+      expect((await probeAiDiscoveryDelivery("https://s.example/llms.txt", "x")).excerpt).toBe("");
+      answer("https://s.myshopify.com/llms.txt");
+      expect((await probeAiDiscoveryDelivery("https://s.example/llms.txt", "x", ["s.myshopify.com"])).excerpt).toBe("served text");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("treats a file over 512 KB as not read", async () => {

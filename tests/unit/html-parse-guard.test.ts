@@ -3,7 +3,8 @@
  * The process is shared by every merchant, and parsing foreign HTML can take
  * far longer than its size suggests. So parsing happens in the worker
  * (`html-worker.server.ts`); a new `cheerio.load` belongs there, not beside a
- * request. Each entry below carries its reason.
+ * request. The same holds for DOMPurify on the server. Each entry below carries
+ * its reason.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -16,7 +17,7 @@ const ROOT = path.resolve(__dirname, "../..");
 /** The worker side: the only modules that may load a parser. */
 const ALLOWED_TO_PARSE = ["app/utils/html-analysis.js", "app/utils/internal-links-html.js"];
 
-const PARSER_NAMES = /cheerio|parse5|htmlparser2|css-select/;
+const PARSER_NAMES = /cheerio|parse5|htmlparser2|css-select|dompurify|jsdom/;
 const PARSERS = /^(cheerio|parse5|htmlparser2|css-select)(\/|$)/;
 
 /** Whole-document operations: called by the worker side only. */
@@ -75,5 +76,40 @@ describe("HTML parsing stays in the worker", () => {
   it("only the worker side calls the whole-document operations", { timeout: 30_000 }, () => {
     const callers = files.filter((f) => !f.endsWith(".d.ts") && WORKER_ONLY.test(code(f)));
     expect(callers.sort()).toEqual([...ALLOWED_TO_PARSE.slice(0, 1), "app/utils/html-analysis.worker.js", ...ALLOWED_TO_PARSE.slice(1)]);
+  });
+});
+
+/** Loads DOMPurify: run by the worker on the server, and by the browser. */
+const DOM_LIBRARY = /^(isomorphic-dompurify|dompurify|jsdom)(\/|$)/;
+const ALLOWED_TO_SANITIZE = ["app/utils/html-sanitize.js", "app/utils/richtext-normalize.js"];
+
+const SANITIZER = /\b(sanitizeHTML|sanitizeFormatExample|stripHTML|normalizeShopifyRichtext)\b/;
+/** Called or handed on as a value; an import or re-export alone does not count. */
+const usesSanitizer = (file: string) =>
+  SANITIZER.test(code(file).replace(/^(?:import|export)\s[^;]*?\sfrom\s*["'][^"']+["'];?/gm, ""));
+
+/** Every place that calls a sanitiser on the main side, and why it never runs on the server. */
+const BROWSER_CALLERS: Record<string, string> = {
+  "app/components/AIEditableHTMLField.tsx": "inside effects",
+  "app/components/AIInstructionFieldGroup.tsx": "inside an effect",
+  "app/hooks/useHtmlFormatting.ts": "inside an undo/redo event handler",
+  "app/components/AISuggestionBanner.tsx":
+    "in render, but only for a suggestion, which exists only after a client action (client-side store, empty on the server)",
+  "app/routes/app.seo.internal-links.tsx":
+    "in render, but only for a preview answer of a client-submitted fetcher (undefined on the server)",
+};
+
+describe("sanitising stays out of the server's main thread", () => {
+  const files = [...sources("app"), ...sources("src")].filter((f) => !f.endsWith(".d.ts"));
+
+  it("only the two plain-JS modules load a DOM library", { timeout: 30_000 }, () => {
+    const importing = files.filter((f) => valueImports(f).some((m) => DOM_LIBRARY.test(m)));
+    expect(importing.sort()).toEqual(ALLOWED_TO_SANITIZE);
+  });
+
+  it("only known browser-side places call a sanitiser", { timeout: 30_000 }, () => {
+    const workerSide = [...ALLOWED_TO_SANITIZE, "app/utils/html-analysis.worker.js"];
+    const callers = files.filter((f) => !workerSide.includes(f) && usesSanitizer(f));
+    expect(callers.sort()).toEqual(Object.keys(BROWSER_CALLERS).sort());
   });
 });

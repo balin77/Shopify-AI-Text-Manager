@@ -6,6 +6,8 @@
 import { createHmac } from "node:crypto";
 import { data as json } from "react-router";
 import { fetchPrimaryDomain } from "../../../utils/shop-domain.server";
+import { publicFetch } from "../../../utils/public-fetch.server";
+import { readResponseCapped } from "../../seo/capped-body.server";
 import {
   DELAY_SECONDS,
   PROBE_COOKIE,
@@ -64,11 +66,27 @@ export function directUrl(appUrl: string, shop: string, secret: string, nowMs: n
   return `${appUrl.replace(/\/+$/, "")}/proxy/dynamic-translations?${signProxyParams(params, secret)}`;
 }
 
+/** Most that is read of a probe answer. */
+const MAX_PROBE_BODY_BYTES = 256 * 1024;
+
+/** The `<title>` text, found in one pass over the start of the page. */
+function pageTitle(body: string): string {
+  const head = body.slice(0, 64 * 1024);
+  const open = /<title\b/i.exec(head);
+  const from = open ? head.indexOf(">", open.index) + 1 : 0;
+  if (!from) return "";
+  const close = /<\/title>/gi;
+  close.lastIndex = from;
+  const end = close.exec(head);
+  return end ? head.slice(from, end.index).trim() : "";
+}
+
 export async function measure(
   url: string,
   base: Pick<ProxyMeasurement, "step" | "delaySeconds" | "localePrefix">,
   domain: string,
   timeoutMs: number,
+  fetchImpl?: typeof fetch,
 ): Promise<ProxyMeasurement> {
   const at = Date.now();
   const result: ProxyMeasurement = {
@@ -85,12 +103,13 @@ export async function measure(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, {
+    const response = await (fetchImpl ?? fetch)(url, {
       redirect: "manual",
       signal: controller.signal,
       headers: { "User-Agent": "ContentPilot-ProxyProbe", Cookie: `${PROBE_COOKIE}=1` },
     });
     result.status = response.status;
+    // Includes the address check of `publicFetch` (normally a few ms).
     result.firstByteMs = Date.now() - at;
     result.contentEncoding = response.headers.get("content-encoding");
     const location = response.headers.get("location");
@@ -102,17 +121,23 @@ export async function measure(
         : `redirect (${response.status}) to path ${mask(path)}`;
       return result;
     }
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-    let body = "";
-    while (reader) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      result.chunkArrivalsMs.push(Date.now() - at);
-      body += decoder.decode(value, { stream: true });
-    }
+    // The arrival times are taken on the way into the capped read.
+    const timed = response.body?.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, out) {
+          result.chunkArrivalsMs.push(Date.now() - at);
+          out.enqueue(chunk);
+        },
+      }),
+    );
+    const read = await readResponseCapped(new Response(timed ?? null), MAX_PROBE_BODY_BYTES, controller, {
+      idleMs: timeoutMs,
+      totalMs: timeoutMs,
+    });
+    if (!read) throw new Error("the connection ended before the answer was complete");
+    const body = read.text;
     if (response.status !== 200) {
-      const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(body)?.[1]?.trim() ?? "";
+      const title = pageTitle(body);
       result.note = `status ${response.status}${title ? `: ${mask(title).slice(0, 120)}` : ""}`;
       return result;
     }
@@ -210,6 +235,8 @@ export async function runProxyTimingProbe({
     { step, delaySeconds, localePrefix },
     domain,
     ((delaySeconds ?? STREAM_CHUNKS) + 30) * 1000,
+    // The storefront address is the shop's; `direct` above is our own app.
+    publicFetch,
   );
   return json({ measurement });
 }

@@ -1,5 +1,6 @@
 /**
- * The ONLY way main-thread code gets foreign HTML / XML analysed.
+ * The ONLY way main-thread code gets foreign HTML / XML analysed, and the only
+ * way the server runs DOMPurify (sanitising, richtext normalisation).
  *
  * Parsing runs in a small pool of worker threads shared by the whole process: a
  * document that cannot be analysed within the limit is stopped by terminating
@@ -24,7 +25,7 @@
  * and background jobs use at most `HTML_WORKER_POOL_SIZE - 1` workers, so an
  * interactive one always finds a slot. That reserved slot holds between shops;
  * one shop's own jobs run one after another, whatever their kind. Within these
- * rules first come, first served.
+ * rules interactive jobs go first, then first come, first served.
  */
 
 import { Worker } from "node:worker_threads";
@@ -70,7 +71,9 @@ interface Job {
     | "matchSource"
     | "insertLink"
     | "eligibleAnchorText"
-    | "insertFirstCandidate";
+    | "insertFirstCandidate"
+    | "sanitizeHtmlValues"
+    | "normalizeRichtextValues";
   input: unknown;
   timeoutMs: number;
   owner?: string;
@@ -298,7 +301,9 @@ function pump(): void {
   for (const slot of [...slots]) {
     if (!slot.ready || slot.job || slot.gone) continue;
     const load = runningLoad();
-    const index = queue.findIndex((job) => admit(job, { owners: new Set(load.owners), background: load.background }));
+    const startable = (job: Job) => admit(job, { owners: new Set(load.owners), background: load.background });
+    let index = queue.findIndex((job) => job.interactive && startable(job));
+    if (index === -1) index = queue.findIndex(startable);
     if (index === -1) continue;
     assign(slot, queue.splice(index, 1)[0]);
   }
@@ -378,6 +383,24 @@ export function insertFirstCandidateInWorker(
   opts?: HtmlJobOptions,
 ): Promise<string | null> {
   return run("insertFirstCandidate", input, opts);
+}
+
+/** A job for a list of values; no worker for a list with nothing in it. */
+function runOnValues(
+  op: "sanitizeHtmlValues" | "normalizeRichtextValues",
+  values: string[],
+  opts: HtmlJobOptions | undefined,
+): Promise<string[]> {
+  if (values.every((value) => !value)) return Promise.resolve(values.map(() => ""));
+  return run(op, { values }, opts);
+}
+
+export function sanitizeHtmlValuesInWorker(values: string[], opts?: HtmlJobOptions): Promise<string[]> {
+  return runOnValues("sanitizeHtmlValues", values, opts);
+}
+
+export function normalizeRichtextValuesInWorker(values: string[], opts?: HtmlJobOptions): Promise<string[]> {
+  return runOnValues("normalizeRichtextValues", values, opts);
 }
 
 /** Terminates every worker and rejects what is waiting (tests, shutdown). */

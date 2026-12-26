@@ -8,7 +8,8 @@ import { resolveSelectedThemeId } from "~/services/theme-selection.server";
 import { TRANSLATE_CONTENT, UPSERT_THEME_FILES } from "~/graphql/content.mutations";
 import { GET_THEME_FILES, GET_SHOP_LOCALES } from "~/graphql/content.queries";
 import { keyToFilename, replaceValuesInJson, countStringOccurrences, LOCALE_CONTENT_RESOURCE_TYPES, SETTINGS_DATA_RESOURCE_TYPES, resolveKeyJsonPaths, maskStructuralStrings, getAtPath, setAtPath, settingsDataLiveBase } from "~/utils/templates/templates.utils";
-import { normalizeShopifyRichtext, hasHtmlTags, isRichtextTopLevelError } from "~/utils/richtext-normalize.server";
+import { hasHtmlTags, isRichtextTopLevelError } from "~/utils/richtext-normalize.server";
+import { HtmlAnalysisError, normalizeRichtextValuesInWorker } from "~/services/seo/html-worker.server";
 import type { TemplatesActionContext, TranslatableField } from "./shared";
 import type { DataResponse } from "~/types/data-response";
 import { MAX_ISSUE_FIELDS, type ThemeSaveIssue } from "~/services/editor/theme-save-errors.shared";
@@ -835,13 +836,13 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
         // Build one themeFilesUpsert entry for a file. Kept free of outer failure
         // side-effects so it can be re-run for the autofix retry (it re-parses the
         // original Shopify content each call, so it is idempotent). When
-        // `normalizeSettings` is set, richtext values destined for
-        // config/settings_data.json are rewritten to satisfy Shopify's
+        // `normalized` is given, its richtext values replace the submitted ones in
+        // config/settings_data.json, rewritten to satisfy Shopify's
         // top-level-node rule (plain-text values are left untouched by the normalizer).
         const buildFileEntry = (
           filename: string,
           keys: string[],
-          normalizeSettings: boolean,
+          normalized: ReadonlyMap<string, string> | null,
           // A locale-file group already resolved PER KEY by JSON path (see
           // `assignLocaleKeysByPath`): the node to write, and replace by path.
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -908,9 +909,7 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
           for (const key of keys) {
             const oldValue = oldValueMap.get(key) || "";
             let newValue = updatedFields[key];
-            if (normalizeSettings && filename === SETTINGS_DATA_FILE && hasHtmlTags(newValue)) {
-              newValue = normalizeShopifyRichtext(newValue);
-            }
+            if (filename === SETTINGS_DATA_FILE) newValue = normalized?.get(key) ?? newValue;
             const keyParts = key.split(".");
             const keyHint = keyParts[keyParts.length - 1];
             replacements.set(key, { oldValue, newValue, keyHint });
@@ -1010,7 +1009,7 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
             replacedCount: replacedKeys.size,
             replacedKeys: Array.from(replacedKeys),
             missedKeys,
-            normalizeSettings,
+            normalizeSettings: normalized !== null,
           });
 
           const entry =
@@ -1027,6 +1026,27 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
               : undefined;
 
           return { entry, replacedKeys: Array.from(replacedKeys), missedKeys, pushedValues };
+        };
+
+        // The HTML-bearing settings values, rewritten in ONE worker job: all of
+        // them or none. Null = the job failed, nothing is rewritten.
+        const normalizeSettingsValues = async (): Promise<Map<string, string> | null> => {
+          const keys = (keysByFilename.get(SETTINGS_DATA_FILE) ?? []).filter((key) => hasHtmlTags(updatedFields[key]));
+          try {
+            const values = await normalizeRichtextValuesInWorker(
+              keys.map((key) => updatedFields[key]),
+              { owner: session.shop, interactive: true },
+            );
+            return new Map(keys.map((key, index) => [key, values[index]]));
+          } catch (error) {
+            if (!(error instanceof HtmlAnalysisError)) throw error;
+            logger.warn("[TEMPLATES] Richtext values could not be normalised; left as typed", {
+              context: "Templates",
+              reason: error.reason,
+              keys: keys.length,
+            });
+            return null;
+          }
         };
 
         const runUpsert = async (
@@ -1079,8 +1099,9 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
           }
         }
         let imageBlock: string | null = null;
+        const upfront = richtextMode === "normalize" ? await normalizeSettingsValues() : null;
         for (const { filename, keys, resolved } of passes) {
-          const result = buildFileEntry(filename, keys, richtextMode === "normalize", resolved);
+          const result = buildFileEntry(filename, keys, upfront, resolved);
           // An ambiguous key (text or image) blocks the WHOLE save, and so does
           // an image key that is missed or sits in an unreadable file: for these
           // a partial push is not acceptable (nothing has been written yet).
@@ -1156,8 +1177,11 @@ export async function handleUpdateContent(ctx: TemplatesActionContext): Promise<
                 context: "Templates",
                 errors,
               });
-              const rebuilt = buildFileEntry(SETTINGS_DATA_FILE, keysByFilename.get(SETTINGS_DATA_FILE)!, true);
-              if (rebuilt.entry) {
+              const normalized = await normalizeSettingsValues();
+              const rebuilt = normalized
+                ? buildFileEntry(SETTINGS_DATA_FILE, keysByFilename.get(SETTINGS_DATA_FILE)!, normalized)
+                : null;
+              if (rebuilt?.entry) {
                 const retryEntry = rebuilt.entry;
                 const retryFiles = filesToUpsert.map((f) =>
                   f.filename === retryEntry.filename ? retryEntry : f

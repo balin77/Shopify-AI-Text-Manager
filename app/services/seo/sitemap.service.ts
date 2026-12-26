@@ -134,6 +134,7 @@ import { SITEMAP_PAGE_URL_CAP } from "../../utils/html-analysis-limits";
 import { parseSitemapXmlInWorker, HtmlAnalysisError, type SitemapXml } from "./html-worker.server";
 import { readResponseCapped } from "./capped-body.server";
 import { logger } from "../../utils/logger.server";
+import { publicFetch } from "../../utils/public-fetch.server";
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -1131,7 +1132,7 @@ async function resolveExclusionTitles(
  * and the live fetch is TTL-cached.
  */
 export async function analyze(shop: string, deps: SitemapAnalyzeDeps): Promise<SitemapAnalysis> {
-  const { db, primaryDomain, fetchImpl = fetch } = deps;
+  const { db, primaryDomain, fetchImpl = publicFetch } = deps;
 
   const candidates = await computeExclusionSuggestions(shop, { db });
   await upsertExclusionSuggestions(db, shop, candidates);

@@ -24,15 +24,24 @@ const OPS = {
   insertLink: ({ html, anchorText, href }) => insertLinkIntoHtml(html, anchorText, href),
   eligibleAnchorText: ({ html }) => eligibleAnchorText(html),
   insertFirstCandidate,
+  // Loaded on first use: a worker that only analyses pages never pays for jsdom.
+  sanitizeHtmlValues: async ({ values }) => {
+    const { sanitizeHTML } = await import("./html-sanitize.js");
+    return values.map((value) => sanitizeHTML(value));
+  },
+  normalizeRichtextValues: async ({ values }) => {
+    const { normalizeShopifyRichtext } = await import("./richtext-normalize.js");
+    return values.map((value) => normalizeShopifyRichtext(value));
+  },
 };
 
-parentPort?.on("message", (message) => {
+parentPort?.on("message", async (message) => {
   const { id, op, input } = message;
   const started = performance.now();
   try {
     const run = OPS[op];
     if (!run) throw new Error(`Unknown op: ${op}`);
-    const result = run(input);
+    const result = await run(input);
     parentPort?.postMessage({ id, ok: true, result, ms: performance.now() - started });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

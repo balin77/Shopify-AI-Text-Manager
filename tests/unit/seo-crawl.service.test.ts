@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import * as cheerio from "cheerio";
@@ -38,6 +38,12 @@ import {
 } from "~/services/seo/crawl.service";
 import { parseRobots } from "~/services/seo/aeo.service";
 import { resolveGscPagePath } from "~/services/seo/url-resolver.server";
+
+// The fixture hosts resolve to a public address; the fetch check needs one.
+vi.mock("node:dns", async (original) => {
+  const actual = await original<typeof import("node:dns")>();
+  return { ...actual, promises: { ...actual.promises, lookup: async () => [{ address: "93.184.216.34" }] } };
+});
 
 /**
  * Phase 1 (PLAN_SEO_SUITE_COMPLETION.md §3, §9): URL normalization, robots

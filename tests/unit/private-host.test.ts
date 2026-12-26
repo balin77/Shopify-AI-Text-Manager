@@ -47,6 +47,15 @@ describe("isPrivateOrLoopbackHost — IPv4", () => {
   });
 });
 
+describe("isPrivateOrLoopbackHost — 192.0.0.0/24 only", () => {
+  it("refuses the /24 and nothing beside it, also in the mapped form", () => {
+    expect(isPrivateOrLoopbackHost("192.0.0.8")).toBe(true);
+    expect(isPrivateOrLoopbackHost("::ffff:192.0.0.8")).toBe(true);
+    expect(isPrivateOrLoopbackHost("192.0.78.24")).toBe(false);
+    expect(isPrivateOrLoopbackHost("::ffff:192.0.78.24")).toBe(false);
+  });
+});
+
 describe("isPrivateOrLoopbackHost — IPv6", () => {
   it("blocks loopback in every spelling", () => {
     expect(isPrivateOrLoopbackHost("::1")).toBe(true);

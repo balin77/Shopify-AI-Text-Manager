@@ -35,6 +35,7 @@ import {
 import { stripTags } from "../../utils/text-bounds.js";
 import { readResponseCapped } from "./capped-body.server";
 import { logger } from "../../utils/logger.server";
+import { publicFetch } from "../../utils/public-fetch.server";
 
 // Re-exported so the service stays the one import for everything about these
 // files; the editor imports them from the shared module directly.
@@ -1396,7 +1397,7 @@ export interface RobotsApplyResult {
  */
 async function fetchLiveRobots(shop: string): Promise<string | null> {
   try {
-    const res = await fetch(`https://${shop}/robots.txt?cp=${encodeURIComponent(String(Date.now()))}`, {
+    const res = await publicFetch(`https://${shop}/robots.txt?cp=${encodeURIComponent(String(Date.now()))}`, {
       redirect: "follow",
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -1628,6 +1629,18 @@ export async function auditLiveRobots(
 /** How much of the served file is carried to the UI as evidence. */
 const LIVE_EXCERPT_CHARS = 700;
 
+/** The excerpt shows what the SHOP serves, so only from the host asked for or
+ *  one of the shop's own domains. */
+function excerptHostAllowed(finalUrl: string, requestedUrl: string, ownHosts: string[]): boolean {
+  try {
+    const host = new URL(finalUrl).hostname;
+    const allowed = [new URL(requestedUrl).hostname, ...ownHosts.map((h) => h.toLowerCase())];
+    return allowed.includes(host);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetch one AI-discovery URL and decide whether it serves OUR content. Read-only
  * and never throws — an unreachable storefront degrades to "unknown", which the
@@ -1636,10 +1649,12 @@ const LIVE_EXCERPT_CHARS = 700;
 export async function probeAiDiscoveryDelivery(
   url: string,
   freshContent: string,
+  /** The shop's own domains; see `excerptHostAllowed`. */
+  ownHosts: string[] = [],
 ): Promise<{ available: boolean; servedByUs: boolean; excerpt: string }> {
   if (!url) return { available: false, servedByUs: false, excerpt: "" };
   try {
-    const res = await fetch(url, {
+    const res = await publicFetch(url, {
       redirect: "follow",
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -1653,7 +1668,7 @@ export async function probeAiDiscoveryDelivery(
       // are the defanged content verbatim — the same predicate the theme
       // comparison uses.
       servedByUs: llmsTxtMatches(body, freshContent),
-      excerpt: body.slice(0, LIVE_EXCERPT_CHARS),
+      excerpt: excerptHostAllowed(res.url || url, url, ownHosts) ? body.slice(0, LIVE_EXCERPT_CHARS) : "",
     };
   } catch {
     return { available: false, servedByUs: false, excerpt: "" };
@@ -1716,7 +1731,7 @@ export async function analyzeAeo(
         status.overridden = !!existing && unwrapLlmsTxtFromTheme(existing).trim().length > 0;
         status.upToDate = status.overridden && llmsTxtMatches(existing!, freshFor[file]);
       }
-      const live = await probeAiDiscoveryDelivery(status.url, freshFor[file]);
+      const live = await probeAiDiscoveryDelivery(status.url, freshFor[file], [llms.domain, shop]);
       status.liveAvailable = live.available;
       status.liveServedByUs = live.servedByUs;
       status.liveExcerpt = live.excerpt;
@@ -1734,7 +1749,7 @@ export async function analyzeAeo(
   let crawlerGroups: RobotsCrawlerGroup[] = [];
   let robotsAuditAvailable = false;
   try {
-    const res = await fetch(`https://${shop}/robots.txt`, {
+    const res = await publicFetch(`https://${shop}/robots.txt`, {
       redirect: "follow",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });

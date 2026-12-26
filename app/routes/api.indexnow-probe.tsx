@@ -44,11 +44,15 @@ import {
   KEY_PROXY_PATH,
 } from "../services/seo/index-now.service";
 import { keyFilePath } from "../services/seo/index-now-key-file.server";
+import { readResponseCapped } from "../services/seo/capped-body.server";
+import { publicFetch, PublicFetchRefused } from "../utils/public-fetch.server";
 
 const INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
 const PROBE_TIMEOUT_MS = 15_000;
 const MAX_REDIRECT_HOPS = 3;
 const MAX_BODY_CHARS = 300;
+/** Most that is read of a response body. A key file is a few dozen characters. */
+const MAX_BODY_BYTES = 4096;
 
 interface KeyFetchHop {
   url: string;
@@ -77,7 +81,9 @@ export interface IndexNowProbeReport {
     finalStatus: number | null;
     hops: KeyFetchHop[];
     bodyMatchesKey: boolean | null;
-    body: string | null;
+    contentType: string | null;
+    /** Characters read, or "more than N". Never the body itself. */
+    contentLength: string | null;
     error?: string;
   };
   submitTest: {
@@ -98,27 +104,37 @@ function hostOf(url: string): string {
   }
 }
 
+type KeyFileReport = IndexNowProbeReport["keyFile"];
+
+const unreachable = (hops: KeyFetchHop[], finalStatus: number | null, error: string): KeyFileReport => ({
+  reachable: false,
+  finalStatus,
+  hops,
+  bodyMatchesKey: null,
+  contentType: null,
+  contentLength: null,
+  error,
+});
+
 /** Fetch the key file the way a search engine would, recording every redirect hop. */
-async function probeKeyFile(keyLocation: string, expectedKey: string, declaredHost: string) {
+async function probeKeyFile(keyLocation: string, expectedKey: string, declaredHost: string): Promise<KeyFileReport> {
   const hops: KeyFetchHop[] = [];
   let current = keyLocation;
 
   for (let i = 0; i <= MAX_REDIRECT_HOPS; i++) {
     let res: Response;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
     try {
-      res = await fetch(current, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-      });
+      res = await publicFetch(current, { redirect: "manual", signal });
     } catch (err) {
-      return {
-        reachable: false,
-        finalStatus: null,
-        hops,
-        bodyMatchesKey: null,
-        body: null,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      const error =
+        err instanceof PublicFetchRefused
+          ? `${i === 0 ? "The address" : "Redirect target"} is not a public https address (or could not be resolved): ${err.host}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      return unreachable(hops, null, error);
     }
 
     const location = res.headers.get("location");
@@ -130,42 +146,29 @@ async function probeKeyFile(keyLocation: string, expectedKey: string, declaredHo
     });
 
     if (res.status >= 300 && res.status < 400 && location) {
+      void res.body?.cancel().catch(() => {});
       try {
         current = new URL(location, current).toString();
       } catch {
         // A malformed Location header must produce a REPORT, not a 500 — the
         // whole point of this route is to explain what went wrong.
-        return {
-          reachable: false,
-          finalStatus: res.status,
-          hops,
-          bodyMatchesKey: null,
-          body: null,
-          error: `Unparseable redirect target: ${location}`,
-        };
+        return unreachable(hops, res.status, `Unparseable redirect target: ${location}`);
       }
       continue;
     }
 
-    const raw = await res.text().catch(() => "");
-    const body = raw.trim();
+    const read = await readResponseCapped(res, MAX_BODY_BYTES, controller);
     return {
       reachable: res.ok,
       finalStatus: res.status,
       hops,
-      bodyMatchesKey: res.ok ? body === expectedKey : null,
-      body: body.slice(0, MAX_BODY_CHARS),
+      bodyMatchesKey: res.ok ? !!read && !read.truncated && read.text.trim() === expectedKey : null,
+      contentType: res.headers.get("content-type"),
+      contentLength: !read ? null : read.truncated ? `more than ${MAX_BODY_BYTES}` : String(read.text.length),
     };
   }
 
-  return {
-    reachable: false,
-    finalStatus: null,
-    hops,
-    bodyMatchesKey: null,
-    body: null,
-    error: `More than ${MAX_REDIRECT_HOPS} redirects`,
-  };
+  return unreachable(hops, null, `More than ${MAX_REDIRECT_HOPS} redirects`);
 }
 
 /** One real submission against the real endpoint — the only way to see the status code. */
@@ -177,7 +180,7 @@ async function probeSubmit(host: string, key: string, keyLocation: string, url: 
       body: JSON.stringify(buildSubmitBody(host, key, keyLocation, [url])),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
-    const body = await res.text().catch(() => "");
+    const body = (await readResponseCapped(res, MAX_BODY_BYTES))?.text ?? "";
     return {
       url,
       status: res.status,
@@ -319,7 +322,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         keyLocation: config?.keyLocation ?? "",
         keyPath: config ? keyFilePath(config.key) : "",
         keyRedirectPresent: !!config?.keyRedirectId,
-        keyFile: { reachable: false, finalStatus: null, hops: [], bodyMatchesKey: null, body: null },
+        keyFile: { reachable: false, finalStatus: null, hops: [], bodyMatchesKey: null, contentType: null, contentLength: null },
         submitTest: { url: "", status: null, kind: "networkError" as const, responseBody: null },
         verdict: [
           config

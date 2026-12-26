@@ -1697,6 +1697,8 @@ export const en: Translation = {
     aiInstructionsReadOnly: "AI Instructions are read-only in the Free and Basic plans",
     aiInstructionsReadOnlyDescription: "Upgrade to Pro plan to customize AI generation instructions for your products and content.",
     defaultInstructionsReadOnly: "Default AI Instructions (read-only in Free and Basic plans)",
+    formatNotProcessed: "The content could not be processed. Nothing was saved. Please shorten or simplify the format example.",
+    formatUnavailable: "Saving is temporarily not possible. Please try again.",
     unsavedChangesMessage: "You have unsaved changes. Do you really want to continue? Your changes will be lost.",
     resetAllFields: "Reset all fields",
     resetField: "Reset",

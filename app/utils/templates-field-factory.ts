@@ -4,6 +4,7 @@
  * Generates FieldDefinition[] dynamically from template translatableContent
  */
 
+import { upToLastGt } from "./text-bounds.js";
 import type { FieldDefinition, FieldType } from "../types/content-editor.types";
 import { isThemeImageReference, isThemeMediaValue } from "./theme-image-reference.shared";
 
@@ -50,7 +51,7 @@ export function createTemplateFieldDefinitions(
 export function detectFieldType(value: string): FieldType {
   if (!value) return "text";
   if (isThemeImageReference(value)) return "themeImage";
-  return /<(p|h[1-6]|div|span|ul|ol|li|br|strong|em|a|b|i|u)\b[^>]*>/i.test(value)
+  return /<(p|h[1-6]|div|span|ul|ol|li|br|strong|em|a|b|i|u)\b[^>]*>/i.test(upToLastGt(value))
     ? "html"
     : "text";
 }

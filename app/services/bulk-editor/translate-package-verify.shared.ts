@@ -10,6 +10,7 @@
  */
 
 import { TRANSLATION_BATCH } from "~/config/constants";
+import { upToLastGt } from "~/utils/text-bounds.js";
 import type { PackageItem, PackageKind } from "./translate-packages.shared";
 
 export type VerifyFailure =
@@ -43,8 +44,58 @@ export interface VerifyOptions {
 // (the model rightly translates those), and a bare "%s" matched "50%sale".
 // Shortcodes are lowercase-underscore names ([gallery id="1"]); printf tokens
 // must not touch a word character.
-const PROTECTED_TOKEN =
-  /\{\{[^}]*\}\}|\{%[^%]*%\}|(?<![A-Za-z0-9%])%[sd](?![A-Za-z0-9])|%\([a-z_]+\)s|\[[a-z][a-z_]*(?:\s[^\]]*)?\]|\{\d+\}/g;
+// The tokens, as one regex:
+//   \{\{[^}]*\}\} | \{%[^%]*%\} | (?<![A-Za-z0-9%])%[sd](?![A-Za-z0-9])
+//   | %\([a-z_]+\)s | \[[a-z][a-z_]*(?:\s[^\]]*)?\] | \{\d+\}
+// Matched by hand in one pass (`protectedTokens`).
+const SHORT_TOKEN = /(?<![A-Za-z0-9%])%[sd](?![A-Za-z0-9])|%\([a-z_]+\)s|\{\d+\}/y;
+const SHORTCODE_NAME = /\[[a-z][a-z_]*/y;
+const SPACE = /\s/;
+
+/** `indexOf` for a position that only ever grows: each stretch is scanned once. */
+function nextOf(text: string, ch: string): (from: number) => number {
+  let found = -2;
+  return (from) => {
+    if (found === -2 || (found !== -1 && found < from)) found = text.indexOf(ch, from);
+    return found;
+  };
+}
+
+export function protectedTokens(text: string): string[] {
+  const out: string[] = [];
+  const brace = nextOf(text, "}");
+  const percent = nextOf(text, "%");
+  const bracket = nextOf(text, "]");
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    let end = -1;
+    if (ch === "{" && (text[i + 1] === "{" || text[i + 1] === "%")) {
+      const close = text[i + 1] === "{" ? brace(i + 2) : percent(i + 2);
+      if (close >= 0 && text[close + 1] === "}") end = close + 2;
+    } else if (ch === "[") {
+      SHORTCODE_NAME.lastIndex = i;
+      if (SHORTCODE_NAME.test(text)) {
+        const after = SHORTCODE_NAME.lastIndex;
+        if (text[after] === "]") end = after + 1;
+        else if (SPACE.test(text[after] ?? "")) {
+          const close = bracket(after + 1);
+          if (close >= 0) end = close + 1;
+        }
+      }
+    }
+    if (end < 0 && (ch === "%" || ch === "{")) {
+      SHORT_TOKEN.lastIndex = i;
+      if (SHORT_TOKEN.test(text)) end = SHORT_TOKEN.lastIndex;
+    }
+    if (end < 0) i += 1;
+    else {
+      out.push(text.slice(i, end));
+      i = end;
+    }
+  }
+  return out;
+}
 const SKU_LIKE = /\b[A-Z0-9]{2,}(?:[-_./][A-Z0-9]+)+\b/g;
 const DIGIT_RUN = /\d+/g;
 const HTML_TAG = /<\/?([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>/g;
@@ -61,7 +112,7 @@ const matchAll = (text: string, re: RegExp): string[] => {
 };
 
 export function hasHtml(text: string): boolean {
-  return /<\/?[a-zA-Z][^>]*>/.test(text);
+  return /<\/?[a-zA-Z][^>]*>/.test(upToLastGt(text));
 }
 
 /** `null` = the translation passes; otherwise the first check it fails. */
@@ -80,7 +131,7 @@ export function verifyTranslation(opts: VerifyOptions): VerifyFailure | null {
 
   if (
     checkProtectedTokens &&
-    multiset(matchAll(src, PROTECTED_TOKEN)) !== multiset(matchAll(out, PROTECTED_TOKEN))
+    multiset(protectedTokens(src)) !== multiset(protectedTokens(out))
   ) {
     return "protectedTokens";
   }
@@ -96,7 +147,7 @@ export function verifyTranslation(opts: VerifyOptions): VerifyFailure | null {
   if (kind === "long") {
     if (hasHtml(src)) {
       const tags = (text: string) =>
-        [...text.matchAll(new RegExp(HTML_TAG.source, "g"))].map(
+        [...upToLastGt(text).matchAll(new RegExp(HTML_TAG.source, "g"))].map(
           (m) => `${m[0].startsWith("</") ? "/" : ""}${m[1].toLowerCase()}`,
         );
       if (multiset(tags(src)) !== multiset(tags(out))) return "htmlSkeleton";

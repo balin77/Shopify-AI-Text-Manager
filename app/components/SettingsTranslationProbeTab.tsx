@@ -436,7 +436,8 @@ interface IndexNowProbeReport {
     finalStatus: number | null;
     hops: Array<{ url: string; status: number; location: string | null; crossHost: boolean }>;
     bodyMatchesKey: boolean | null;
-    body: string | null;
+    contentType: string | null;
+    contentLength: string | null;
     error?: string;
   };
   submitTest: {
@@ -465,6 +466,9 @@ function formatIndexNowMarkdown(r: IndexNowProbeReport): string {
   lines.push(``);
   lines.push(`- Reachable: ${r.keyFile.reachable ? "yes" : "no"} (final status ${r.keyFile.finalStatus ?? "none"})`);
   lines.push(`- Content matches key: ${r.keyFile.bodyMatchesKey === null ? "n/a" : r.keyFile.bodyMatchesKey ? "yes" : "NO"}`);
+  if (r.keyFile.contentLength !== null) {
+    lines.push(`- Content type: ${r.keyFile.contentType ?? "none"}, characters: ${r.keyFile.contentLength}`);
+  }
   if (r.keyFile.error) lines.push(`- Error: ${r.keyFile.error}`);
   if (r.keyFile.hops.length > 0) {
     lines.push(``);

@@ -81,3 +81,26 @@ export function stripDelimited(value, start, end, replacement) {
   }
   return copied === 0 ? value : out + value.slice(copied);
 }
+
+/**
+ * The part of `value` up to its last `>`. A tag regex such as `<[a-z][^>]*>`
+ * can only match inside it, and there every opener finds a `>`, so it cannot
+ * rescan the rest of the string once per opener. Same matches as on `value`.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function upToLastGt(value) {
+  const end = value.lastIndexOf(">") + 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
+ * Does the value contain any HTML tag at all (`/<[a-z][\s\S]*?>/i`)?
+ *
+ * @param {string} value
+ * @returns {boolean}
+ */
+export function hasHtmlTags(value) {
+  return /<[a-z][\s\S]*?>/i.test(upToLastGt(value || ""));
+}

@@ -7,12 +7,16 @@ import {
   analyzeStorefrontPageInWorker,
   configureHtmlWorkersForTests,
   matchSourceInWorker,
+  normalizeRichtextValuesInWorker,
+  sanitizeHtmlValuesInWorker,
   htmlWorkerDetails,
   htmlWorkerStats,
   HtmlAnalysisError,
   parseSitemapXmlInWorker,
   terminateHtmlWorkers,
 } from "~/services/seo/html-worker.server";
+import { sanitizeHTML } from "~/utils/sanitizer";
+import { normalizeShopifyRichtext } from "~/utils/richtext-normalize.js";
 
 /** A page that takes far longer to analyse than any limit used here. */
 const SLOW_PAGE = Array.from({ length: 4000 }, (_, i) => `<p><b a=${i}></p>`).join("");
@@ -143,6 +147,15 @@ describe("html worker pool", () => {
     expect(done).toHaveLength(5);
   });
 
+  it("takes an owner's interactive job before its waiting background ones", async () => {
+    await analyzeStorefrontPageInWorker("<p/>");
+    const done: string[] = [];
+    const job = (name: string, interactive: boolean) =>
+      analyzeStorefrontPageInWorker("<p/>", { owner: "a", interactive }).then(() => done.push(name));
+    await Promise.all([job("b1", false), job("b2", false), job("b3", false), job("i1", true)]);
+    expect(done).toEqual(["b1", "i1", "b2", "b3"]);
+  });
+
   it("reports the time an op took and matches sources in the worker", async () => {
     let ms = -1;
     const matches = await matchSourceInWorker(
@@ -156,6 +169,28 @@ describe("html worker pool", () => {
     );
     expect(matches.map((m) => m.toResourceId)).toEqual(["v"]);
     expect(ms).toBeGreaterThanOrEqual(0);
+  });
+
+  const VALUES = [
+    "",
+    "<p>ok <a href=\"https://e.example\" target=\"_blank\">l</a></p><script>x()</script>",
+    "<img src=\"{{ 'a.png' | asset_url }}\" alt=\"a\">",
+    "text<div>line</div><p></p>",
+    "plain",
+  ];
+
+  it("cleans and rewrites values like the direct calls, without a worker for empty ones", async () => {
+    expect(await sanitizeHtmlValuesInWorker(["", ""])).toEqual(["", ""]);
+    expect(await normalizeRichtextValuesInWorker([])).toEqual([]);
+    expect(htmlWorkerStats().spawned).toBe(0);
+    expect(await sanitizeHtmlValuesInWorker(VALUES)).toEqual(VALUES.map((v) => sanitizeHTML(v)));
+    expect(await normalizeRichtextValuesInWorker(VALUES)).toEqual(VALUES.map((v) => normalizeShopifyRichtext(v)));
+  });
+
+  it("rejects a value that cannot be cleaned within the limit and serves the next job", { timeout: 30_000 }, async () => {
+    await sanitizeHtmlValuesInWorker(["<p>boot</p>"]);
+    expect(await reasonOf(sanitizeHtmlValuesInWorker([SLOW_PAGE], { timeoutMs: 800 }))).toBe("timeout");
+    await expect(sanitizeHtmlValuesInWorker(["<p>next</p>"])).resolves.toEqual(["<p>next</p>"]);
   });
 
   it("cuts strings into well-formed ones", async () => {

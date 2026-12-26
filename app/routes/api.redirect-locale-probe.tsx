@@ -49,6 +49,7 @@ import { data as json, type ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { logger } from "~/utils/logger.server";
 import { db } from "~/db.server";
+import { publicFetch } from "~/utils/public-fetch.server";
 import { fetchPrimaryDomain } from "~/utils/shop-domain.server";
 import { createRedirect, deleteRedirect } from "~/services/seo/redirects.service";
 import { meetsPlan } from "~/utils/planUtils";
@@ -76,7 +77,7 @@ export interface RedirectLocaleProbeReport {
 /** Non-redirecting fetch — the first response IS the evidence. */
 async function probeOnce(url: string): Promise<Hop> {
   try {
-    const response = await fetch(url, { redirect: "manual", headers: { "User-Agent": "ContentPilot-RedirectProbe" } });
+    const response = await publicFetch(url, { redirect: "manual", headers: { "User-Agent": "ContentPilot-RedirectProbe" } });
     return { url, status: response.status, location: response.headers.get("location") };
   } catch (error) {
     return { url, status: null, location: null, error: error instanceof Error ? error.message : String(error) };

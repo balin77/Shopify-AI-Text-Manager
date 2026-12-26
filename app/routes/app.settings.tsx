@@ -26,7 +26,7 @@ import { useI18n } from "../contexts/I18nContext";
 import { useInfoBox } from "../contexts/InfoBoxContext";
 import { useItemSelector } from "../contexts/ItemSelectorContext";
 import { confirmNavigation } from "../hooks/useSaveBar";
-import { sanitizeHTML } from "../utils/sanitizer";
+import { HtmlAnalysisError, sanitizeHtmlValuesInWorker } from "../services/seo/html-worker.server";
 import { AISettingsSchema, AIInstructionsSchema, parseFormData, isValidLocale } from "../utils/validation";
 import { getFormString } from "../utils/form-data.utils";
 import { toSafeErrorResponse } from "../utils/error-handler";
@@ -966,7 +966,46 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         }
       }
 
-      // Sanitize HTML content in format examples (for description fields)
+      // Sanitize HTML content in format examples (for description fields), in one
+      // worker job and BEFORE the first write of this request: an uncleaned value
+      // is never stored. Only the fields this request carries are written.
+      const sentFormats = (
+        [
+          "productDescriptionFormat",
+          "collectionDescriptionFormat",
+          "blogDescriptionFormat",
+          "pageDescriptionFormat",
+          "policyDescriptionFormat",
+        ] as const
+      ).filter((key) => formData.has(key) && data[key]);
+      let cleanedFormats: string[];
+      try {
+        cleanedFormats = await sanitizeHtmlValuesInWorker(
+          sentFormats.map((key) => data[key] as string),
+          { owner: session.shop, interactive: true },
+        );
+      } catch (error) {
+        if (!(error instanceof HtmlAnalysisError)) throw error;
+        logger.warn("[Settings] Format examples could not be cleaned; nothing saved", {
+          context: "Settings",
+          shop: session.shop,
+          reason: error.reason,
+        });
+        const temporary = error.reason === "unavailable";
+        return json(
+          {
+            success: false,
+            error: temporary
+              ? "Saving is temporarily not possible. Please try again."
+              : "The format example could not be processed. Nothing was saved.",
+            errorCode: temporary ? "formatUnavailable" : "formatNotProcessed",
+            actionType,
+          },
+          { status: temporary ? 503 : 422 },
+        );
+      }
+      const cleaned = (key: (typeof sentFormats)[number]) => cleanedFormats[sentFormats.indexOf(key)] ?? null;
+
       const sanitizedData = {
         // General (Writing Style Instructions)
         writingStyleInstructions: data.writingStyleInstructions || null,
@@ -978,7 +1017,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         // Products
         productTitleFormat: data.productTitleFormat || null,
         productTitleInstructions: data.productTitleInstructions || null,
-        productDescriptionFormat: data.productDescriptionFormat ? sanitizeHTML(data.productDescriptionFormat) : null,
+        productDescriptionFormat: cleaned("productDescriptionFormat"),
         productDescriptionInstructions: data.productDescriptionInstructions || null,
         productHandleFormat: data.productHandleFormat || null,
         productHandleInstructions: data.productHandleInstructions || null,
@@ -992,7 +1031,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         // Collections
         collectionTitleFormat: data.collectionTitleFormat || null,
         collectionTitleInstructions: data.collectionTitleInstructions || null,
-        collectionDescriptionFormat: data.collectionDescriptionFormat ? sanitizeHTML(data.collectionDescriptionFormat) : null,
+        collectionDescriptionFormat: cleaned("collectionDescriptionFormat"),
         collectionDescriptionInstructions: data.collectionDescriptionInstructions || null,
         collectionHandleFormat: data.collectionHandleFormat || null,
         collectionHandleInstructions: data.collectionHandleInstructions || null,
@@ -1004,7 +1043,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         // Blogs
         blogTitleFormat: data.blogTitleFormat || null,
         blogTitleInstructions: data.blogTitleInstructions || null,
-        blogDescriptionFormat: data.blogDescriptionFormat ? sanitizeHTML(data.blogDescriptionFormat) : null,
+        blogDescriptionFormat: cleaned("blogDescriptionFormat"),
         blogDescriptionInstructions: data.blogDescriptionInstructions || null,
         blogHandleFormat: data.blogHandleFormat || null,
         blogHandleInstructions: data.blogHandleInstructions || null,
@@ -1016,7 +1055,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         // Pages
         pageTitleFormat: data.pageTitleFormat || null,
         pageTitleInstructions: data.pageTitleInstructions || null,
-        pageDescriptionFormat: data.pageDescriptionFormat ? sanitizeHTML(data.pageDescriptionFormat) : null,
+        pageDescriptionFormat: cleaned("pageDescriptionFormat"),
         pageDescriptionInstructions: data.pageDescriptionInstructions || null,
         pageHandleFormat: data.pageHandleFormat || null,
         pageHandleInstructions: data.pageHandleInstructions || null,
@@ -1026,7 +1065,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         pageMetaDescInstructions: data.pageMetaDescInstructions || null,
 
         // Policies
-        policyDescriptionFormat: data.policyDescriptionFormat ? sanitizeHTML(data.policyDescriptionFormat) : null,
+        policyDescriptionFormat: cleaned("policyDescriptionFormat"),
         policyDescriptionInstructions: data.policyDescriptionInstructions || null,
       };
 
@@ -2118,7 +2157,14 @@ export default function SettingsPage() {
       showInfoBox(t.common.settingsSaved, "success");
       revalidator.revalidate();
     } else if (fetcher.data && !fetcher.data.success && 'error' in fetcher.data) {
-      showInfoBox(fetcher.data.error as string, "critical");
+      const code = "errorCode" in fetcher.data ? fetcher.data.errorCode : undefined;
+      const worded =
+        code === "formatNotProcessed"
+          ? t.settings.formatNotProcessed
+          : code === "formatUnavailable"
+            ? t.settings.formatUnavailable
+            : undefined;
+      showInfoBox(worded ?? (fetcher.data.error as string), "critical");
     }
   }, [fetcher.data, showInfoBox, t]);
 

@@ -4494,6 +4494,12 @@ ${JSON.stringify(jsonStructure, null, 2)}`;
     }
   }
 
+  /** Redirects followed for an image; each target passes `validateImageUrl`. */
+  private static readonly IMAGE_MAX_REDIRECTS = 3;
+
+  /** Above Shopify's own image upload limit. */
+  private static readonly MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+
   /**
    * Fetch image from URL and convert to base64 (for Gemini)
    */
@@ -4503,19 +4509,57 @@ ${JSON.stringify(jsonStructure, null, 2)}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
     try {
-      const response = await fetch(imageUrl, { signal: controller.signal });
+      let current = imageUrl;
+      let response: Response;
+      for (let hop = 0; ; hop++) {
+        response = await fetch(current, { signal: controller.signal, redirect: 'manual' });
+        if (response.status < 300 || response.status >= 400) break;
+        void response.body?.cancel().catch(() => {});
+        const location = response.headers.get('location');
+        if (!location || hop >= AIService.IMAGE_MAX_REDIRECTS) {
+          throw new Error(`Failed to fetch image: HTTP ${response.status}`);
+        }
+        current = new URL(location, current).toString();
+        this.validateImageUrl(current);
+      }
       if (!response.ok) {
         throw new Error(`Failed to fetch image: HTTP ${response.status}`);
       }
-      const arrayBuffer = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      return buffer.toString('base64');
+      return (await this.readImageCapped(response)).toString('base64');
     } catch (error) {
       loggers.ai('error', '[AI-SERVICE] Failed to fetch image', { imageUrl, error });
       throw new Error('Failed to fetch image for vision AI');
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /** The body as bytes; throws past `MAX_IMAGE_BYTES`, declared or delivered. */
+  private async readImageCapped(response: Response): Promise<Buffer> {
+    const tooLarge = () => new Error('Image is too large');
+    if (Number(response.headers?.get('content-length')) > AIService.MAX_IMAGE_BYTES) {
+      void response.body?.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    const reader = response.body?.getReader?.();
+    if (!reader) {
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.byteLength > AIService.MAX_IMAGE_BYTES) throw tooLarge();
+      return buffer;
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > AIService.MAX_IMAGE_BYTES) {
+        void reader.cancel().catch(() => {});
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks);
   }
 
   /**

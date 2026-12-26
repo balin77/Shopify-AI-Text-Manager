@@ -1677,6 +1677,8 @@ export const es: Translation = {
     aiInstructionsReadOnly: "Las instrucciones de IA son de solo lectura en los planes Free y Basic",
     aiInstructionsReadOnlyDescription: "Actualiza al plan Pro para personalizar las instrucciones de generación de IA para tus productos y contenido.",
     defaultInstructionsReadOnly: "Instrucciones de IA predeterminadas (solo lectura en los planes Free y Basic)",
+    formatNotProcessed: "No se pudo procesar el contenido. No se ha guardado nada. Acorta o simplifica el ejemplo de formato.",
+    formatUnavailable: "No es posible guardar en este momento. Vuelve a intentarlo.",
     unsavedChangesMessage: "Tienes cambios sin guardar. ¿Realmente quieres continuar? Tus cambios se perderán.",
     resetAllFields: "Restablecer todos los campos",
     resetField: "Restablecer",

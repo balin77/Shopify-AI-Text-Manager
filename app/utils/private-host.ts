@@ -11,9 +11,9 @@
  * SCOPE — read this before trusting it. This is a LEXICAL check on a hostname.
  * It cannot see what a NAME resolves to, so `postgres.railway.internal` or any
  * other host whose A/AAAA record points inside the network passes it. Callers
- * that fetch genuinely arbitrary URLs (the external-link checker; NOT the
- * same-origin crawl) must additionally resolve the host and re-check the
- * addresses — see `assertPublicHost` in external-links.server.ts.
+ * that fetch URLs someone else decides must additionally resolve the host and
+ * re-check the addresses — see `isPublicHost` / `publicFetch` in
+ * public-fetch.server.ts.
  */
 
 /** Expand an IPv6 address (compressed or not) to its 8 numeric groups, or null
@@ -60,9 +60,9 @@ function expandIpv6(raw: string): number[] | null {
   return [...head, ...Array(fill).fill(0), ...tail];
 }
 
-/** True when the four octets fall in a range that never belongs on the public
- *  internet. Split out so the IPv4-mapped IPv6 forms run the SAME rules. */
-function isPrivateIpv4(a: number, b: number): boolean {
+/** True when the address (its first three octets decide) falls in a range that
+ *  never belongs on the public internet. Split out so the IPv4-mapped IPv6 forms run the SAME rules. */
+function isPrivateIpv4(a: number, b: number, c: number): boolean {
   // 0.0.0.0/8 — "this network". NOT a harmless placeholder: on Linux a connect
   // to 0.0.0.0 lands on loopback, so `http://0.0.0.0:5432/` reaches a local
   // service. Missing this was a real bypass of everything below.
@@ -73,7 +73,7 @@ function isPrivateIpv4(a: number, b: number): boolean {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 169 && b === 254) return true; // link-local, incl. cloud metadata
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 192 && b === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
   return false;
 }
 
@@ -101,7 +101,7 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
   if (dotted) {
     const octets = [1, 2, 3, 4].map((i) => parseInt(dotted[i], 10));
     if (octets.some((o) => o > 255)) return false; // not an IP at all
-    return isPrivateIpv4(octets[0], octets[1]);
+    return isPrivateIpv4(octets[0], octets[1], octets[2]);
   }
 
   if (stripped.includes(":")) {
@@ -113,7 +113,7 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true;
     // ::ffff:0:0/96 — an IPv4 address wearing an IPv6 spelling.
     if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
-      return isPrivateIpv4(groups[6] >> 8, groups[6] & 0xff);
+      return isPrivateIpv4(groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8);
     }
     const highByte = groups[0] >> 8;
     if (highByte === 0xfc || highByte === 0xfd) return true; // fc00::/7 unique-local

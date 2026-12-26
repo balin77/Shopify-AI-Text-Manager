@@ -20,6 +20,7 @@
  */
 
 import { isPrivateOrLoopbackHost } from "../../utils/private-host";
+import { isPublicHost } from "../../utils/public-fetch.server";
 import {
   MAX_EXTERNAL_TARGETS,
   MAX_SAMPLE_SOURCES,
@@ -123,49 +124,15 @@ interface CheckDeps {
 const DNS_LOOKUP_TIMEOUT_MS = 2_000;
 
 /**
- * True when `hostname` is safe to fetch — LEXICALLY and by RESOLUTION.
- *
- * `isPrivateOrLoopbackHost` can only judge literals, so a plain NAME pointing
- * inside the network walks straight past it. That is not hypothetical here:
- * this app deploys on Railway, where `*.railway.internal` names resolve to
- * private addresses, and an external link is by definition attacker-influenced
- * — anyone who can get an `<a href>` into the storefront (the merchant, but
- * also a reviews/UGC app) would otherwise have a blind SSRF oracle whose
- * results this feature helpfully persists and exports as CSV.
- *
- * Fails CLOSED: an unresolvable or slow name is refused. That costs nothing —
- * the fetch would have failed too — and keeps a resolver hiccup from becoming
- * a hole. DNS rebinding (a name that resolves differently between this check
- * and the fetch) is explicitly out of scope; closing it needs connection-level
- * control this runtime does not offer.
+ * `isPublicHost` (public-fetch.server) with this pass's resolver and budget,
+ * remembered per host. An external link points wherever its author chose, so
+ * every hop must be a public address.
  */
-async function isPublicHost(hostname: string, deps: CheckDeps): Promise<boolean> {
-  if (isPrivateOrLoopbackHost(hostname)) return false;
-  const cache = deps.resolvedHostCache;
-  const cached = cache?.get(hostname);
+async function isPublicTarget(hostname: string, deps: CheckDeps): Promise<boolean> {
+  const cached = deps.resolvedHostCache?.get(hostname);
   if (cached !== undefined) return cached;
-
-  const lookup =
-    deps.lookupImpl ??
-    (async (host: string) => {
-      const { promises } = await import("node:dns");
-      const records = await promises.lookup(host, { all: true });
-      return records.map((r) => r.address);
-    });
-
-  let ok: boolean;
-  try {
-    const addresses = await Promise.race([
-      lookup(hostname),
-      new Promise<string[]>((_, reject) =>
-        setTimeout(() => reject(new Error("dns_timeout")), DNS_LOOKUP_TIMEOUT_MS),
-      ),
-    ]);
-    ok = addresses.length > 0 && addresses.every((address) => !isPrivateOrLoopbackHost(address));
-  } catch {
-    ok = false;
-  }
-  cache?.set(hostname, ok);
+  const ok = await isPublicHost(hostname, { lookupImpl: deps.lookupImpl, timeoutMs: DNS_LOOKUP_TIMEOUT_MS });
+  deps.resolvedHostCache?.set(hostname, ok);
   return ok;
 }
 
@@ -195,7 +162,7 @@ export async function checkExternalUrl(url: string, deps: CheckDeps): Promise<{ 
       return false;
     }
     if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-    return isPublicHost(u.hostname, deps);
+    return isPublicTarget(u.hostname, deps);
   };
 
   const run = async (method: "HEAD" | "GET"): Promise<{ statusCode: number; finalUrl: string | null }> => {
