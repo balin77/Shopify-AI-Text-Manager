@@ -1,6 +1,10 @@
 # Dependency update PRs. They target `develop`, where every change lands first
 # (develop -> master is merged after review); the default branch is `master`,
 # so the target is stated explicitly. CI (.github/workflows/ci.yml) gates them.
+#
+# A package that is a direct dependency AND in `overrides` in package.json must be
+# overridden as "$<name>" (it then follows the direct entry). With a version of its
+# own there, npm refuses every bump of it (EOVERRIDE) and the whole run turns red.
 version: 2
 updates:
   - package-ecosystem: "npm"
