@@ -268,6 +268,9 @@ Dieses Repo ist öffentlich: Sicherheitsrelevante Details gehören nicht in dies
 - Crawl: Kann auf einem ganzen Shop keine einzige Seite ausgewertet werden (alle zu gross oder zu verschachtelt), erkennt der On-Page-Bericht diesen Stand nicht von einem alten Scan ohne Lesevermerk und kann die Seiten als "ohne Meta-Beschreibung" auflisten; auch das Dashboard und der On-Page-Bericht können dann für jedes Produkt einen abweichenden Titel melden. Selten, gering.
 - Crawl: Nach einem unvollständigen Lauf kann der Vergleich unter "Nicht mehr gefunden" Seiten aufführen, die nur von einer nicht ausgewerteten Seite aus verlinkt waren (wie beim Seitenlimit). Gering.
 - Sitemap-Abschnitt: Acht Teil-Sitemaps werden gleichzeitig gelesen. Braucht ein Shop mehr als etwa 5 Sekunden pro Datei, wird bei 25 Dateien das Zeitbudget von 20 Sekunden überschritten und der Abschnitt meldet das. Selten, gering.
+- Sitemap-Abschnitt: Eine Teil-Sitemap über 8 MB wird ausgelassen, ohne dass der Abschnitt es sagt; die Zahl der Einträge ist dann zu tief. Sitemaps von Shopify bleiben deutlich darunter (rund 2.7 MB bei 5000 Einträgen). Sehr selten, gering.
+- Sitemap-Abschnitt und interne Verlinkung: Auswertungen desselben Shops laufen nacheinander. Während eines eigenen Scans kann der Sitemap-Abschnitt deshalb etwas länger laden. Andere Shops sind nicht betroffen. Gering.
+- KI-Suche: Eine robots.txt, llms.txt oder agents.md über 512 KB erscheint als nicht erreichbar, obwohl der Shop sie ausliefert. Sehr selten, gering.
 
 ## Bekannt: Tests
 - Die Tests der enthaltenen KI (Marge, Probierkontingent, Zugangsdaten, Zähler) rechnen noch mit `gpt-5-nano` als festem Modell. Für `gpt-6-luna` gibt es keinen eigenen Margentest; bei ihm kostet das Probierkontingent etwa 0.17 € statt 0.12 €, die Grenze von 0.375 € hält. `PRICES_CHECKED_ON` steht noch auf 2026-09-17.
